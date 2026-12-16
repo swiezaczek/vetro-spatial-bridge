@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '0.3.0-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '0.3.1-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -304,6 +304,7 @@ function renderPage(version) {
         '    setMsg("Enabling Phase 2b System-Wide Eclipsa Audio...");\n' +
         '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked }).then(function(st){\n' +
         '      renderStatus(st);\n' +
+        '      $("diagOut").textContent = JSON.stringify(st.systemWideState || st, null, 2);\n' +
         '      setMsg("System-Wide Eclipsa Audio ENABLED.");\n' +
         '    }, function(e){ setMsg("Enable blocked/failed: " + e.message); return loadStatus(); });\n' +
         '  });\n' +

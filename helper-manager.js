@@ -11,6 +11,7 @@ var DLL_PATH = WORK_DIR + '/spatial-bridge.dll';
 var RUNTIME_CFG_PATH = WORK_DIR + '/spatial-bridge.runtimeconfig.json';
 var VERSION_PATH = WORK_DIR + '/version.txt';
 var STATUS_PATH = WORK_DIR + '/status.json';
+var LOG_PATH = WORK_DIR + '/helper.log';
 var SHM_PATH = '/dev/shm/vetro_spatial_shm';
 var UNIT_NAME = 'vetro-spatial-bridge';
 var DOTNET_BIN = '/usr/bin/dotnet';
@@ -60,10 +61,10 @@ function parseJsonLine(stdout) {
 function buildStopUnitOnlyCommand() {
     var unit = UNIT_NAME + '.service';
     return 'u=' + unit + '; ' +
-        'st=$(systemctl is-active $u 2>/dev/null || echo inactive); ' +
+        'st=$(systemctl is-active $u 2>/dev/null); [ -n "$st" ] || st=inactive; ' +
         'case "$st" in active*|activating*|reloading*) systemctl stop --no-block $u >/dev/null 2>&1 || true ;; esac; ' +
         'i=0; while [ $i -lt 15 ]; do ' +
-        'st=$(systemctl is-active $u 2>/dev/null || echo inactive); ' +
+        'st=$(systemctl is-active $u 2>/dev/null); [ -n "$st" ] || st=inactive; ' +
         'case "$st" in inactive*|failed*|unknown*|"") break ;; esac; ' +
         '(sleep 0.1 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
         'systemctl reset-failed $u >/dev/null 2>&1 || true; ' +
@@ -127,7 +128,7 @@ function delayMs(ms) {
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
-    var expectedVersion = String(opts.version || '0.3.0-beta.1');
+    var expectedVersion = String(opts.version || '0.3.1-beta.1');
     var execFn = opts.execute;
     var healthFn = typeof opts.probeHealth === 'function' ? opts.probeHealth : probeHelperHealth;
     var log = typeof opts.log === 'function' ? opts.log : function () {};
@@ -260,7 +261,7 @@ function createHelperManager(opts) {
     }
 
     function runRestoreSystemWide() {
-        return runOneShot(['--restore-system-wide'], 12000, 'restoreSystemWide');
+        return runOneShot(['--restore-system-wide', '--log-file', LOG_PATH], 12000, 'restoreSystemWide');
     }
 
     function readPpWhitelistStatus() {
@@ -332,11 +333,11 @@ function createHelperManager(opts) {
 
     function readStatus() {
         return ensureExec().then(function () {
-            var cmd = 'u=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null || echo inactive); echo "UNIT=${u:-inactive}"; ' +
-                'a=$(systemctl is-active vetro-audio-bridge.service 2>/dev/null || echo inactive); ' +
-                'apid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null || echo 0); ' +
-                'amnt=$(grep -c -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null || echo 0); ' +
-                'echo "AUDIO=${a:-inactive} AUDIO_PID=${apid:-0} AUDIO_MNT=${amnt:-0}"; ' +
+            var cmd = 'u=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null); [ -n "$u" ] || u=inactive; echo "UNIT=$u"; ' +
+                'a=$(systemctl is-active vetro-audio-bridge.service 2>/dev/null); [ -n "$a" ] || a=inactive; ' +
+                'apid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null); [ -n "$apid" ] || apid=0; ' +
+                'amnt=$(grep -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null | grep -cv "vetro-spatial-bridge" 2>/dev/null); [ -n "$amnt" ] || amnt=0; ' +
+                'echo "AUDIO=$a AUDIO_PID=$apid AUDIO_MNT=$amnt"; ' +
                 'sver=$(cat ' + VERSION_PATH + ' 2>/dev/null || true); ' +
                 'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ] && [ "$sver" = ' + shellQuote(expectedVersion) + ' ]; then echo "STAGED=1"; else echo "STAGED=0"; fi; ' +
                 'if [ -f ' + STATUS_PATH + ' ]; then cat ' + STATUS_PATH + '; fi';
@@ -374,6 +375,17 @@ function createHelperManager(opts) {
         });
     }
 
+    // Stops the systemd unit & removes SHM + status.json while preserving /tmp/vetro-spatial-bridge/helper.log
+    // (<= 64 KiB) so post-disable diagnostics still capture the full run trace on Tizen 9+ without journald.
+    function stopHelperPreserveLog() {
+        return ensureExec().then(function () {
+            return execChecked(buildStopUnitOnlyCommand() + '; rm -f ' + STATUS_PATH + ' ' + SHM_PATH, 8000, 'stopHelperPreserveLog').then(function (r) {
+                log('helper unit stopped (helper.log preserved for diagnostics)');
+                return { ok: true, output: String((r && r.stdout) || '').trim() };
+            });
+        });
+    }
+
     function startSystemWideHelper(cfg) {
         var norm = configLib.normalize(cfg);
         return extractBinary(true).then(function () {
@@ -400,7 +412,8 @@ function createHelperManager(opts) {
                 '--test-duration', String(norm.testDurationSec),
                 '--video', norm.includeTestVideo ? '1' : '0',
                 '--upmix', norm.upmixMode,
-                '--status-file', STATUS_PATH
+                '--status-file', STATUS_PATH,
+                '--log-file', LOG_PATH
             ];
             if (norm.systemWideAllSw) {
                 args.push('--system-wide-all-sw');
@@ -522,6 +535,7 @@ function createHelperManager(opts) {
         startSystemWideHelper: startSystemWideHelper,
         readStatus: readStatus,
         stopHelper: stopHelper,
+        stopHelperPreserveLog: stopHelperPreserveLog,
         ensureServerRunning: ensureServerRunning
     };
 }
@@ -530,6 +544,7 @@ module.exports = {
     WORK_DIR: WORK_DIR,
     DLL_PATH: DLL_PATH,
     STATUS_PATH: STATUS_PATH,
+    LOG_PATH: LOG_PATH,
     UNIT_NAME: UNIT_NAME,
     RUNTIME_CONFIG_JSON: RUNTIME_CONFIG_JSON,
     shellQuote: shellQuote,

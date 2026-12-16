@@ -37,6 +37,8 @@ namespace SpatialBridge.Tests
             Run("v0.3.0 Phase 2b SpatialShmSidecar handles 40/512/1024-sample PCM chunks, monotonic 20ms PTS, and FlushGen/StreamGen seek reset", TestSpatialShmSidecarProtocol);
             Run("v0.3.0 Phase 2b Thumb2Emitter branch/call encoders round-trip cleanly", TestThumb2EmitterRoundTrip);
             Run("v0.3.0 Phase 2b SystemWidePatcher verifies S95H real binaries, applies + restores byte-for-byte, and fails closed on OTA mismatch", TestS95hSystemWidePatchAndRestoreOffline);
+            Run("v0.3.1 Phase 2b SystemWidePatcher resolves prelinked S95H libc-2.30.so (vaddr=0x42e10000) from real muse-server-maps.txt with exact VAs", TestS95hRealMuseMapsAndPrelinkedLibc230);
+            Run("v0.3.1 HelperLogger enforces 64 KiB bounded RAM rotation without throwing", TestHelperLoggerBoundedRotation);
             await RunAsync("v0.3.0 Phase 2b LocalHttpServer exposes /internal/system-wide-status and stays alive in SystemWideMode", TestSystemWideServerMode);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
@@ -1016,6 +1018,121 @@ namespace SpatialBridge.Tests
             badFf[plan.FfPatches[0].FileOffset - 2] ^= 0xFF;
             var badPlan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, badFf);
             Assert(!badPlan.Ok && badPlan.OtaBlocked, "Corrupted binary MUST fail closed with OtaBlocked=true");
+        }
+
+        private static void TestS95hRealMuseMapsAndPrelinkedLibc230()
+        {
+            // Unit-verify library family matching (must match libc-2.30.so/libc.so.6 and reject all libcap/libcrypt/libcapi/etc.)
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libc-2.30.so", "libc"), "libc-2.30.so must match libc");
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libc.so.6", "libc"), "libc.so.6 must match libc");
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libc.so", "libc"), "libc.so must match libc");
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libpthread-2.30.so", "libpthread"), "libpthread-2.30.so must match");
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libdl-2.30.so", "libdl"), "libdl-2.30.so must match");
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libgstreamer-1.0.so.0.2208.0", "libgstreamer-1.0"), "libgstreamer must match");
+            Assert(SystemWidePatcher.IsLibraryFamilyMatch("libglib-2.0.so.0.8000.5", "libglib-2.0"), "libglib must match");
+            string[] mustRejectLibc =
+            {
+                "libcap.so.2.69", "libcrypt-2.30.so", "libcapi-network-connection.so.1.0.139_20260106+tv",
+                "libcairo.so.2.11400.2", "libcrypto.so.1.1", "libcynara-storage.so.0.19.7",
+                "libcurl.so.4.8.0", "libcdmbase.so.0.1.0", "libclearkey.so.0.1.0", "libcomss-api.so",
+                "libcontext-aware-common.so"
+            };
+            foreach (string fake in mustRejectLibc)
+                Assert(!SystemWidePatcher.IsLibraryFamilyMatch(fake, "libc"), $"False positive libc match: {fake}");
+
+            string run1Dir = @"E:\tmp\s95h-phase2b-run1\s95h-p2b";
+            string mapsPath = Path.Combine(run1Dir, "muse-server-maps.txt");
+            string libcPath = Path.Combine(run1Dir, "libc-2.30.so");
+            string pthreadPath = Path.Combine(run1Dir, "libpthread-2.30.so");
+            string dlPath = Path.Combine(run1Dir, "libdl-2.30.so");
+            if (!File.Exists(mapsPath) || !File.Exists(libcPath))
+            {
+                Console.WriteLine("  (skipped real S95H run1 maps/libc test: local dump not present)");
+                return;
+            }
+
+            var maps = SystemWidePatcher.ParseProcMapsRxpLines(File.ReadLines(mapsPath));
+            Assert(maps.TryGetValue("libc-2.30.so", out var libcMap), "Real muse-server-maps must contain libc-2.30.so");
+            Assert(libcMap.Start == 0xf7bdf000u && libcMap.End == 0xf7d0a000u, $"Unexpected libc range: 0x{libcMap.Start:x}..0x{libcMap.End:x}");
+            Assert(maps.ContainsKey("libgstreamer-1.0.so.0.2208.0"), "Real maps must contain libgstreamer-1.0.so.0.2208.0");
+            Assert(maps.ContainsKey("libglib-2.0.so.0.8000.5"), "Real maps must contain libglib-2.0.so.0.8000.5");
+            Assert(maps.ContainsKey("libmmfplayer.so.0.0.0"), "Real maps must contain libmmfplayer.so.0.0.0");
+            Assert(maps.ContainsKey("libgstffmpeg.so"), "Real maps must contain libgstffmpeg.so");
+
+            // Ensure ONLY libc-2.30.so in real 194 KiB muse-server-maps.txt matches "libc"
+            var libcMatches = maps.Keys.Where(k => SystemWidePatcher.IsLibraryFamilyMatch(k, "libc")).ToList();
+            Assert(libcMatches.Count == 1 && libcMatches[0] == "libc-2.30.so", $"Expected exactly [libc-2.30.so], got [{string.Join(",", libcMatches)}]");
+
+            byte[] libcBytes = File.ReadAllBytes(libcPath);
+            byte[] pthreadBytes = File.Exists(pthreadPath) ? File.ReadAllBytes(pthreadPath) : Array.Empty<byte>();
+            byte[] dlBytes = File.Exists(dlPath) ? File.ReadAllBytes(dlPath) : Array.Empty<byte>();
+
+            string[] libcSyms = { "open", "close", "mmap", "munmap", "syscall", "memcpy", "strcmp", "strstr" };
+            var resolved = SystemWidePatcher.ResolveRuntimeSymbols(
+                maps,
+                p =>
+                {
+                    string bn = Path.GetFileName(p);
+                    if (bn == "libc-2.30.so") return libcBytes;
+                    if (bn == "libpthread-2.30.so") return pthreadBytes;
+                    if (bn == "libdl-2.30.so") return dlBytes;
+                    return null;
+                },
+                out var missing,
+                out var rejectedIfunc,
+                out var diagNotes,
+                libcSyms);
+
+            Assert(missing.Count == 0, "Missing libc symbols on real S95H maps: " + string.Join(",", missing));
+            Assert(rejectedIfunc.Count == 0, "Unexpected IFUNC symbols: " + string.Join(",", rejectedIfunc));
+            Assert(resolved.Count == 8, $"Expected 8 resolved libc symbols, got {resolved.Count}");
+            Assert(diagNotes.Any(n => n.Contains("libc-2.30.so") && n.Contains("rxp_vaddr=0x42e10000")), "Expected prelinked rxp_vaddr diag note: " + string.Join("; ", diagNotes));
+
+            // Verify EXACT prelinked load-biased VAs inside [0xf7bdf000, 0xf7d0a000) (libc-2.30.so wins over libpthread!)
+            var expectedVAs = new Dictionary<string, uint>
+            {
+                ["open"]    = 0xf7ca2ef0u,
+                ["close"]   = 0xf7ca3f3cu,
+                ["mmap"]    = 0xf7cafed0u,
+                ["munmap"]  = 0xf7caffe0u,
+                ["syscall"] = 0xf7cafd60u,
+                ["memcpy"]  = 0xf7c5abe0u,
+                ["strcmp"]  = 0xf7c58a98u,
+                ["strstr"]  = 0xf7c59d4cu
+            };
+            foreach (var kv in expectedVAs)
+            {
+                uint got = resolved[kv.Key];
+                Assert(got == kv.Value, $"Prelinked VA mismatch for {kv.Key}: expected 0x{kv.Value:x8}, got 0x{got:x8}");
+                Assert(got >= libcMap.Start && got < libcMap.End, $"Resolved VA out of libc r-xp bounds for {kv.Key}: 0x{got:x8}");
+            }
+        }
+
+        private static void TestHelperLoggerBoundedRotation()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), $"vsb_log_{Guid.NewGuid():N}");
+            string logPath = Path.Combine(tmpDir, "helper.log");
+            try
+            {
+                HelperLogger.Configure(logPath);
+                string payload = new string('A', 500);
+                for (int i = 0; i < 160; i++)
+                    HelperLogger.Info($"line={i} {payload}");
+
+                Assert(File.Exists(logPath), "helper.log must exist");
+                Assert(File.Exists(logPath + ".1"), "helper.log.1 backup must exist after >64 KiB rotation");
+                long curLen = new FileInfo(logPath).Length;
+                long bakLen = new FileInfo(logPath + ".1").Length;
+                Assert(curLen > 0 && curLen < HelperLogger.MaxLogBytes + 2048, $"Current log out of bounds: {curLen}");
+                Assert(bakLen >= HelperLogger.MaxLogBytes && bakLen < HelperLogger.MaxLogBytes + 4096, $"Backup log out of bounds: {bakLen}");
+                string tail = File.ReadAllText(logPath);
+                Assert(tail.Contains("line=159"), "Latest log entry must be in active helper.log");
+            }
+            finally
+            {
+                HelperLogger.Configure(null);
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
         }
 
         private static async Task TestSystemWideServerMode()

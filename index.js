@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.3.0-beta.1';
+var VERSION = '0.3.1-beta.1';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 
@@ -431,24 +431,36 @@ module.exports = function (ctx) {
             lastPpWhitelist = pp;
             return helper.startSystemWideHelper(cfg);
         }).then(function (health) {
-            lastSystemWideState = (health && health.body && health.body.systemWide) || null;
-            log('Phase 2b System-Wide Eclipsa Audio enabled (muse-server COW + /dev/shm sidecar)');
+            var sw = (health && health.body && health.body.systemWide) || null;
+            var patch = sw && sw.patch;
+            if (!patch || !patch.ok) {
+                var reason = (patch && patch.message) ? String(patch.message) : 'muse-server-patch-not-applied';
+                log('Phase 2b System-Wide patch refused (' + reason + ') — rolling back sidecar & whitelist');
+                return disableSystemWide(true).then(function () {
+                    lastSystemWideState = sw;
+                    var err = new Error('system-wide-patch-refused: ' + reason);
+                    err.patch = patch || null;
+                    throw err;
+                });
+            }
+            lastSystemWideState = sw;
+            log('Phase 2b System-Wide Eclipsa Audio enabled (' + String(patch.message || 'ok') + ')');
             return refreshLiveStatus();
         });
     }
 
-    function disableSystemWide() {
+    function disableSystemWide(preserveState) {
         if (typeof ctx.execute !== 'function') {
-            lastSystemWideState = null;
+            if (!preserveState) lastSystemWideState = null;
             return Promise.resolve(status());
         }
         return helper.runRestoreSystemWide().catch(function () { return null; }).then(function () {
-            return helper.stopHelper().catch(function () { return null; });
+            return helper.stopHelperPreserveLog().catch(function () { return null; });
         }).then(function () {
             return helper.uninstallPpWhitelist().catch(function () { return null; });
         }).then(function () {
-            lastSystemWideState = null;
-            lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
+            if (!preserveState) lastSystemWideState = null;
+            lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: helper.isStaged(), helper: null };
             log('Phase 2b System-Wide Eclipsa Audio disabled & stock muse-server/whitelist restored');
             return refreshLiveStatus();
         });
@@ -686,7 +698,7 @@ module.exports = function (ctx) {
                 sendJson(res, 200, st);
             }, function (err) {
                 lastError = String(err && err.message || err);
-                sendJson(res, 400, { ok: false, error: lastError });
+                sendJson(res, 400, { ok: false, error: lastError, patch: (err && err.patch) || null });
             });
             return true;
         }
@@ -734,6 +746,7 @@ module.exports = function (ctx) {
                         version: VERSION,
                         timestamp: new Date().toISOString(),
                         enabled: st.enabled,
+                        systemWideMode: st.systemWideMode,
                         proxyListening: st.proxyListening,
                         listenPort: st.listenPort,
                         helperUnitState: st.helperUnitState,
@@ -747,6 +760,7 @@ module.exports = function (ctx) {
                         opusLibraryPath: pf.opusLibraryPath,
                         decoderBackend: pf.decoderBackend,
                         decodersSummary: decSummary,
+                        lastError: st.lastError,
                         probeOutput: String(r && r.stdout || '')
                     });
                     lastDiagnosticReport = report;

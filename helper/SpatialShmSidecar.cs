@@ -113,6 +113,7 @@ namespace SpatialBridge
                 _nextOutPtsNs = 0;
                 _lastStreamGen = streamGen;
                 _lastFlushGen = flushGen;
+                HelperLogger.Info($"sidecar stream/flush transition streamGen={streamGen} flushGen={flushGen} in={inCh}ch@{inRate}Hz");
             }
 
             if (inRate != _curRate || inCh != _curChannels)
@@ -187,6 +188,8 @@ namespace SpatialBridge
             }
 
             Interlocked.Add(ref _totalRequests, 1L);
+            if (Volatile.Read(ref _totalRequests) == 1L)
+                HelperLogger.Info($"sidecar first PCM slice processed: {inCh}ch@{inRate}Hz frames={frames} tusOut={respCount}");
             BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_RESP_COUNT, 4), (uint)respCount);
             BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_RESP_STATUS, 4), 0u);
             BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_TOTAL_FRAMES_IN, 8), (ulong)Volatile.Read(ref _totalFramesIn));
@@ -218,6 +221,7 @@ namespace SpatialBridge
                 Priority = ThreadPriority.AboveNormal
             };
             _workerThread.Start();
+            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} iacb={_iacbBytes.Length}B");
         }
 
         private void WorkerLoop()
@@ -250,6 +254,7 @@ namespace SpatialBridge
                     catch (Exception ex)
                     {
                         _lastError = ex.Message;
+                        HelperLogger.Error("sidecar request error: " + ex.Message);
                         BinaryPrimitives.WriteUInt32LittleEndian(region.AsSpan().Slice(SpatialShmProtocol.OFF_RESP_COUNT, 4), 0u);
                         BinaryPrimitives.WriteUInt32LittleEndian(region.AsSpan().Slice(SpatialShmProtocol.OFF_RESP_STATUS, 4), 1u);
                     }
@@ -293,6 +298,7 @@ namespace SpatialBridge
             _running = false;
             if (_shmRegion != null)
             {
+                HelperLogger.Info($"sidecar stopped reqs={Volatile.Read(ref _totalRequests)} framesIn={Volatile.Read(ref _totalFramesIn)} tusOut={Volatile.Read(ref _totalTusOut)}");
                 _shmRegion.Dispose();
                 _shmRegion = null;
             }

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.1-beta.1 (2026-12-16) — S95H Prelinked `libc-2.30.so` Symbol Resolver, Bounded `helper.log` & Atomic Rollback
+
+- **Prelinked glibc (`libc-2.30.so`) Symbol Resolver + Exact Load-Bias & Fail-Closed VMA Guards (`SystemWidePatcher.cs`):**
+  - Fixed runtime symbol lookup for S95H `/proc/<muse_pid>/maps`, which maps versioned glibc libraries (`/usr/lib/libc-2.30.so`, `/usr/lib/libpthread-2.30.so`, `/usr/lib/libdl-2.30.so`) instead of `libc.so.6`, using strict family matching (`libc-2.30.so` / `libc.so*` with zero false matches on `libcap`/`libcrypt`/`libcapi`/`libcairo`/`libcrypto`/`libcynara`/`libcurl`).
+  - Caught & fixed **prelinked ELF load-bias**: S95H's `libc-2.30.so` has `PT_LOAD[rxp].p_vaddr = 0x42e10000` (non-zero!). Runtime symbol addresses are now computed via exact `map.Start + ((symVaddr - elf.RxpVAddr) + elf.RxpOffset - map.FileOff) | thumbBit` with strict `[map.Start, map.End)` VMA bounds validation and fail-closed `STT_GNU_IFUNC` rejection.
+  - Verified all 8 libc runtime symbols (`open`, `close`, `mmap`, `munmap`, `syscall`, `memcpy`, `strcmp`, `strstr`) against real S95H `muse-server-maps.txt` + `libc-2.30.so` (`0xf7bdf000..0xf7d0a000`) with exact Capstone-verified ARM32 entry points.
+- **Bounded RAM Helper Log (`/tmp/vetro-spatial-bridge/helper.log`) for Journal-less Tizen 9+:**
+  - Added `HelperLogger.cs` (`--log-file /tmp/vetro-spatial-bridge/helper.log`, atomic 64 KiB rotation with single `.1` backup <= 128 KiB in tmpfs), logging patch discovery, resolved libraries + `rxp_vaddr`, applied/restored sites, sidecar first-frame/flush transitions, and errors.
+  - Preserved `helper.log` across `Disable & Restore Stock` and appended `=== HELPER_LOG_TAIL ===` (last 120 lines) to `diagnostics/report`.
+- **Atomic Fail-Closed Rollback & Coexistence Mount Isolation:**
+  - `POST /system-wide/enable` now inspects `health.body.systemWide.patch.ok` and automatically rolls back the `/dev/shm` sidecar, `plusplayer_whitelist_conf.ini` bind mount, and `systemWideMode = false` if `muse-server` patching is refused.
+  - Excluded `vetro-spatial-bridge`'s own `plusplayer_whitelist` bind mount from the `vetro-audio-bridge` mount check (and fixed `|| echo` newline duplication in `systemctl is-active` / `grep -c` probes) so enabling Phase 2b no longer flips the Audio Bridge coexistence chip to `failed`.
+
 ## 0.3.0-beta.1 (2026-12-16) — Phase 2b System-Wide Eclipsa Audio (S95H Opt-In) + Preserved Phase 1.5 Proxy
 
 - **Phase 2b System-Wide Eclipsa Audio for Samsung S95H (`muse-server` COW + `/dev/shm` `.NET` Opus/IAMF Sidecar):**

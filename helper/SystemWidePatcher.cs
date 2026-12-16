@@ -191,12 +191,29 @@ namespace SpatialBridge
             public bool IsExec => (Flags & 1u) != 0;
         }
 
+        internal readonly struct ProcMapEntry
+        {
+            public readonly uint Start;
+            public readonly uint End;
+            public readonly uint FileOff;
+            public readonly string Path;
+            public uint BaseVa => Start - FileOff;
+
+            public ProcMapEntry(uint start, uint end, uint fileOff, string path)
+            {
+                Start = start;
+                End = end;
+                FileOff = fileOff;
+                Path = path;
+            }
+        }
+
         private sealed class Elf32Mini
         {
             public byte[] Data = Array.Empty<byte>();
             public List<ElfLoadSeg> Loads = new List<ElfLoadSeg>();
-            public uint RxpStart, RxpEnd, CaveStart, CaveEnd;
-            public Dictionary<string, uint> DynSyms = new Dictionary<string, uint>(StringComparer.Ordinal);
+            public uint RxpStart, RxpEnd, RxpVAddr, RxpOffset, RxpFileSz, CaveStart, CaveEnd;
+            public Dictionary<string, (uint Value, byte Type)> DynSyms = new Dictionary<string, (uint, byte)>(StringComparer.Ordinal);
             public Dictionary<string, uint> PltByName = new Dictionary<string, uint>(StringComparer.Ordinal);
 
             public static Elf32Mini? TryParse(byte[] data, out string err)
@@ -238,6 +255,9 @@ namespace SpatialBridge
                 if (rxp == null) { err = "no-rxp-segment"; return null; }
                 elf.RxpStart = rxp.Offset;
                 elf.RxpEnd = rxp.Offset + rxp.FileSz;
+                elf.RxpVAddr = rxp.VAddr;
+                elf.RxpOffset = rxp.Offset;
+                elf.RxpFileSz = rxp.FileSz;
 
                 // Find zero-padded single-page cave right after r-xp PT_LOAD
                 uint pageEnd = (elf.RxpEnd + 0xFFFu) & ~0xFFFu;
@@ -282,11 +302,13 @@ namespace SpatialBridge
                             if (o + 16 > data.Length) break;
                             uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
                             uint stVal = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4));
+                            byte stInfo = data[o + 12];
+                            byte stType = (byte)(stInfo & 0x0F);
                             ushort stShndx = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(o + 14, 2));
                             if (stShndx == 0 || stVal == 0 || stName >= dynstrSize) continue;
                             string name = ReadCString(data, (int)(dynstrOff + stName));
                             if (!string.IsNullOrEmpty(name) && !elf.DynSyms.ContainsKey(name))
-                                elf.DynSyms[name] = stVal;
+                                elf.DynSyms[name] = (stVal, stType);
                         }
 
                         if (relpltOff > 0 && pltAddr > 0)
@@ -332,8 +354,12 @@ namespace SpatialBridge
 
             var mmfElf = Elf32Mini.TryParse(mmfBytes, out string mmfErr);
             if (mmfElf == null) { plan.OtaBlocked = true; plan.Error = $"mmf-elf:{mmfErr}"; return plan; }
+            if (mmfElf.RxpVAddr != 0 || mmfElf.RxpOffset != 0)
+            { plan.OtaBlocked = true; plan.Error = $"mmf-prelinked-unsupported(vaddr=0x{mmfElf.RxpVAddr:x})"; return plan; }
             var ffElf = Elf32Mini.TryParse(ffBytes, out string ffErr);
             if (ffElf == null) { plan.OtaBlocked = true; plan.Error = $"ff-elf:{ffErr}"; return plan; }
+            if (ffElf.RxpVAddr != 0 || ffElf.RxpOffset != 0)
+            { plan.OtaBlocked = true; plan.Error = $"ff-prelinked-unsupported(vaddr=0x{ffElf.RxpVAddr:x})"; return plan; }
 
             bool isVerifiedS95H =
                 string.Equals(plan.MmfSha256, S95H_MMF_SHA256, StringComparison.OrdinalIgnoreCase) &&
@@ -1348,10 +1374,10 @@ namespace SpatialBridge
             return 0;
         }
 
-        private static Dictionary<string, (uint BaseVa, string Path)> ParseProcMapsRxp(int pid)
+        internal static Dictionary<string, ProcMapEntry> ParseProcMapsRxpLines(IEnumerable<string> lines)
         {
-            var result = new Dictionary<string, (uint, string)>(StringComparer.Ordinal);
-            foreach (string line in File.ReadLines($"/proc/{pid}/maps"))
+            var result = new Dictionary<string, ProcMapEntry>(StringComparer.Ordinal);
+            foreach (string line in lines)
             {
                 if (!line.Contains(" r-xp ")) continue;
                 string[] parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -1359,48 +1385,149 @@ namespace SpatialBridge
                 string[] range = parts[0].Split('-');
                 if (range.Length != 2) continue;
                 if (!uint.TryParse(range[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint start)) continue;
+                if (!uint.TryParse(range[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint end)) continue;
+                if (end <= start) continue;
                 if (!uint.TryParse(parts[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint fileOff)) continue;
                 string libPath = parts[parts.Length - 1];
+                if (!libPath.StartsWith("/", StringComparison.Ordinal)) continue;
                 string baseName = Path.GetFileName(libPath);
                 if (!result.ContainsKey(baseName))
-                    result[baseName] = (start - fileOff, libPath);
+                    result[baseName] = new ProcMapEntry(start, end, fileOff, libPath);
             }
             return result;
         }
 
-        private static Dictionary<string, uint> ResolveRuntimeSymbols(Dictionary<string, (uint BaseVa, string Path)> maps, out List<string> missing)
+        private static Dictionary<string, ProcMapEntry> ParseProcMapsRxp(int pid)
+            => ParseProcMapsRxpLines(File.ReadLines($"/proc/{pid}/maps"));
+
+        internal static bool IsLibraryFamilyMatch(string baseName, string family)
+        {
+            if (string.IsNullOrEmpty(baseName)) return false;
+            switch (family)
+            {
+                case "libgstreamer-1.0":
+                    return baseName.Equals("libgstreamer-1.0.so", StringComparison.Ordinal)
+                        || baseName.StartsWith("libgstreamer-1.0.so.", StringComparison.Ordinal);
+                case "libglib-2.0":
+                    return baseName.Equals("libglib-2.0.so", StringComparison.Ordinal)
+                        || baseName.StartsWith("libglib-2.0.so.", StringComparison.Ordinal);
+                case "libc":
+                    // Match libc.so, libc.so.6, libc-2.30.so — NEVER libcap/libcrypt/libcapi/libcairo/libcrypto/libcynara/libcurl!
+                    return baseName.Equals("libc.so", StringComparison.Ordinal)
+                        || baseName.StartsWith("libc.so.", StringComparison.Ordinal)
+                        || (baseName.StartsWith("libc-", StringComparison.Ordinal)
+                            && baseName.Length > 8
+                            && char.IsDigit(baseName[5])
+                            && (baseName.EndsWith(".so", StringComparison.Ordinal) || baseName.Contains(".so.")));
+                case "libpthread":
+                    return baseName.Equals("libpthread.so", StringComparison.Ordinal)
+                        || baseName.StartsWith("libpthread.so.", StringComparison.Ordinal)
+                        || (baseName.StartsWith("libpthread-", StringComparison.Ordinal)
+                            && baseName.Length > 14
+                            && char.IsDigit(baseName[11])
+                            && (baseName.EndsWith(".so", StringComparison.Ordinal) || baseName.Contains(".so.")));
+                case "libdl":
+                    return baseName.Equals("libdl.so", StringComparison.Ordinal)
+                        || baseName.StartsWith("libdl.so.", StringComparison.Ordinal)
+                        || (baseName.StartsWith("libdl-", StringComparison.Ordinal)
+                            && baseName.Length > 9
+                            && char.IsDigit(baseName[6])
+                            && (baseName.EndsWith(".so", StringComparison.Ordinal) || baseName.Contains(".so.")));
+                case "libmmfplayer":
+                    return baseName.Equals("libmmfplayer.so", StringComparison.Ordinal)
+                        || baseName.StartsWith("libmmfplayer.so.", StringComparison.Ordinal);
+                default:
+                    return false;
+            }
+        }
+
+        internal static Dictionary<string, uint> ResolveRuntimeSymbols(
+            Dictionary<string, ProcMapEntry> maps,
+            Func<string, byte[]?> readFileBytes,
+            out List<string> missing,
+            out List<string> rejectedIfunc,
+            out List<string> diagNotes,
+            IEnumerable<string>? requestedSymbols = null)
         {
             var resolved = new Dictionary<string, uint>(StringComparer.Ordinal);
-            var needed = new HashSet<string>(RequiredRuntimeSymbols, StringComparer.Ordinal);
-            string[] searchLibs = { "libgstreamer-1.0.so.0", "libglib-2.0.so.0", "libc.so.6", "libmmfplayer.so.0.0.0" };
+            var needed = new HashSet<string>(requestedSymbols ?? RequiredRuntimeSymbols, StringComparer.Ordinal);
+            var ifuncSet = new HashSet<string>(StringComparer.Ordinal);
+            diagNotes = new List<string>();
 
-            foreach (var kv in maps)
+            // Deterministic priority order so glibc (libc-2.30.so / libc.so.6) always wins over weak wrappers in libpthread
+            string[] searchFamilies = { "libgstreamer-1.0", "libglib-2.0", "libc", "libpthread", "libdl", "libmmfplayer" };
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (string family in searchFamilies)
             {
-                bool match = false;
-                foreach (string prefix in searchLibs)
+                if (needed.Count == 0) break;
+                foreach (var kv in maps)
                 {
-                    if (kv.Key.StartsWith(prefix, StringComparison.Ordinal)) { match = true; break; }
-                }
-                if (!match) continue;
-                try
-                {
-                    byte[] bytes = File.ReadAllBytes(kv.Value.Path);
-                    var elf = Elf32Mini.TryParse(bytes, out _);
-                    if (elf == null) continue;
-                    foreach (string sym in needed.ToArray())
+                    if (!visited.Contains(kv.Key) && IsLibraryFamilyMatch(kv.Key, family))
                     {
-                        if (elf.DynSyms.TryGetValue(sym, out uint stVal))
+                        visited.Add(kv.Key);
+                        try
                         {
-                            resolved[sym] = kv.Value.BaseVa + stVal;
-                            needed.Remove(sym);
+                            byte[]? bytes = readFileBytes(kv.Value.Path);
+                            if (bytes == null || bytes.Length < 52) continue;
+                            var elf = Elf32Mini.TryParse(bytes, out _);
+                            if (elf == null) continue;
+                            int libResolved = 0;
+                            foreach (string sym in needed.ToArray())
+                            {
+                                if (!elf.DynSyms.TryGetValue(sym, out var symInfo)) continue;
+                                // Fail closed on STT_GNU_IFUNC (10) — jumping directly to an IFUNC resolver would crash!
+                                if (symInfo.Type == 10)
+                                {
+                                    ifuncSet.Add(sym);
+                                    continue;
+                                }
+                                // Accept only STT_FUNC (2) or STT_NOTYPE (0)
+                                if (symInfo.Type != 2 && symInfo.Type != 0) continue;
+
+                                uint thumbBit = symInfo.Value & 1u;
+                                uint symVaddr = symInfo.Value & ~1u;
+                                // Exact prelinked & PIE load-bias formula:
+                                //   symFileOff = (symVaddr - elf.RxpVAddr) + elf.RxpOffset
+                                //   runtimeAddr = map.Start + (symFileOff - map.FileOff)
+                                if (symVaddr < elf.RxpVAddr || symVaddr >= elf.RxpVAddr + elf.RxpFileSz)
+                                    continue;
+                                uint symFileOff = (symVaddr - elf.RxpVAddr) + elf.RxpOffset;
+                                if (symFileOff < kv.Value.FileOff)
+                                    continue;
+                                uint runtimeAddr = kv.Value.Start + (symFileOff - kv.Value.FileOff);
+                                // Fail-closed bounds guard: resolved VA MUST lie strictly inside [map.Start, map.End)
+                                if (runtimeAddr < kv.Value.Start || runtimeAddr >= kv.Value.End)
+                                    continue;
+
+                                resolved[sym] = runtimeAddr | thumbBit;
+                                needed.Remove(sym);
+                                ifuncSet.Remove(sym);
+                                libResolved++;
+                            }
+                            if (libResolved > 0)
+                            {
+                                diagNotes.Add($"{kv.Key}(rxp_vaddr=0x{elf.RxpVAddr:x},map=0x{kv.Value.Start:x}..0x{kv.Value.End:x},syms={libResolved})");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            diagNotes.Add($"{kv.Key}(err={ex.GetType().Name})");
                         }
                     }
                 }
-                catch { }
             }
             missing = needed.OrderBy(s => s, StringComparer.Ordinal).ToList();
+            rejectedIfunc = ifuncSet.OrderBy(s => s, StringComparer.Ordinal).ToList();
             return resolved;
         }
+
+        private static Dictionary<string, uint> ResolveRuntimeSymbols(
+            Dictionary<string, ProcMapEntry> maps,
+            out List<string> missing,
+            out List<string> rejectedIfunc,
+            out List<string> diagNotes)
+            => ResolveRuntimeSymbols(maps, p => File.Exists(p) ? File.ReadAllBytes(p) : null, out missing, out rejectedIfunc, out diagNotes);
 
         public static SystemWideVerifyResult VerifyLiveStock()
         {
@@ -1493,11 +1620,20 @@ namespace SpatialBridge
             if (!maps.TryGetValue(Path.GetFileName(LIB_MMF), out var mmfMap))
             { res.Message = "libmmfplayer-not-mapped-in-muse-server"; return res; }
 
-            var symVAs = ResolveRuntimeSymbols(maps, out var missingSyms);
+            var symVAs = ResolveRuntimeSymbols(maps, out var missingSyms, out var rejectedIfunc, out var diagNotes);
+            HelperLogger.Info($"ApplyLive pid={pid} fw={plan.FirmwareId} mode={plan.DiscoveryMode} libs=[{string.Join("; ", diagNotes)}] resolved={symVAs.Count}/{RequiredRuntimeSymbols.Length}");
+            if (rejectedIfunc.Count > 0)
+            {
+                res.OtaBlocked = true;
+                res.Message = "ifunc-runtime-symbols-unsupported:" + string.Join(",", rejectedIfunc);
+                HelperLogger.Warn("ApplyLive blocked: " + res.Message);
+                return res;
+            }
             if (missingSyms.Count > 0)
             {
                 res.OtaBlocked = true;
                 res.Message = "missing-runtime-symbols:" + string.Join(",", missingSyms);
+                HelperLogger.Warn("ApplyLive blocked: " + res.Message);
                 return res;
             }
 
@@ -1505,19 +1641,24 @@ namespace SpatialBridge
             res.CaveBytes = cave.TotalBytes;
 
             int fd = open($"/proc/{pid}/mem", O_RDWR | O_CLOEXEC);
-            if (fd < 0) { res.Message = $"open-proc-mem-rw-failed(errno={Marshal.GetLastWin32Error()})"; return res; }
+            if (fd < 0)
+            {
+                res.Message = $"open-proc-mem-rw-failed(errno={Marshal.GetLastWin32Error()})";
+                HelperLogger.Error("ApplyLive: " + res.Message);
+                return res;
+            }
             try
             {
                 // Step 1: Write single-page r-xp cave BEFORE installing hook branch!
                 if (!WriteMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, cave.CaveBytes))
-                { res.Message = "write-cave-failed"; return res; }
+                { res.Message = "write-cave-failed"; HelperLogger.Error("ApplyLive: " + res.Message); return res; }
 
                 int applied = 0;
                 // Step 2: Apply libmmfplayer.so patches (with strict expected-or-already-patched guard)
                 foreach (var p in plan.MmfPatches)
                 {
                     if (!ApplyOnePatch(fd, mmfMap.BaseVa + p.FileOffset, p.Expected, p.Replacement, out string perr))
-                    { res.OtaBlocked = true; res.Message = $"mmf-patch-mismatch:{p.Label}:{perr}"; return res; }
+                    { res.OtaBlocked = true; res.Message = $"mmf-patch-mismatch:{p.Label}:{perr}"; HelperLogger.Warn("ApplyLive: " + res.Message); return res; }
                     applied++;
                 }
 
@@ -1527,7 +1668,7 @@ namespace SpatialBridge
                     foreach (var p in plan.FfPatches)
                     {
                         if (!ApplyOnePatch(fd, ffMap.BaseVa + p.FileOffset, p.Expected, p.Replacement, out string perr))
-                        { res.OtaBlocked = true; res.Message = $"ff-patch-mismatch:{p.Label}:{perr}"; return res; }
+                        { res.OtaBlocked = true; res.Message = $"ff-patch-mismatch:{p.Label}:{perr}"; HelperLogger.Warn("ApplyLive: " + res.Message); return res; }
                         applied++;
                     }
                 }
@@ -1535,6 +1676,7 @@ namespace SpatialBridge
                 res.Ok = true;
                 res.AppliedPatches = applied;
                 res.Message = $"applied({applied} patches, cave={cave.TotalBytes}B, pid={pid})";
+                HelperLogger.Info("ApplyLive OK: " + res.Message);
                 return res;
             }
             finally { close(fd); }
@@ -1587,6 +1729,7 @@ namespace SpatialBridge
                 res.Ok = true;
                 res.AppliedPatches = restored;
                 res.Message = $"restored-stock({restored} sites, pid={pid})";
+                HelperLogger.Info("RestoreLiveToStock OK: " + res.Message);
                 return res;
             }
             finally { close(fd); }

@@ -18,18 +18,21 @@ function buildDiagnosticsProbeCommand() {
         'ls -la /usr/bin/dotnet 2>/dev/null || echo "(no /usr/bin/dotnet)"; ' +
         '/usr/bin/dotnet --list-runtimes 2>/dev/null || true; ' +
         'echo "=== SERVICES ==="; ' +
-        'echo "spatial-bridge=$(systemctl is-active vetro-spatial-bridge.service 2>/dev/null || echo inactive)"; ' +
-        'ab=$(systemctl is-active vetro-audio-bridge.service 2>/dev/null || echo inactive); ' +
-        'abpid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null || echo 0); ' +
-        'abmnt=$(grep -c -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null || echo 0); ' +
-        'echo "audio-bridge=$ab mainPid=$abpid mounts=$abmnt"; ' +
+        'sb=$(systemctl is-active vetro-spatial-bridge.service 2>/dev/null); [ -n "$sb" ] || sb=inactive; ' +
+        'echo "spatial-bridge=$sb"; ' +
+        'ab=$(systemctl is-active vetro-audio-bridge.service 2>/dev/null); [ -n "$ab" ] || ab=inactive; ' +
+        'abpid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null); [ -n "$abpid" ] || abpid=0; ' +
+        'abmnt=$(grep -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null | grep -cv "vetro-spatial-bridge" 2>/dev/null); [ -n "$abmnt" ] || abmnt=0; ' +
+        'echo "audio-bridge-unit=$ab mainPid=$abpid otherMounts=$abmnt"; ' +
         'echo "=== PHASE2_SYSTEM_WIDE ==="; ' +
         'sha256sum /usr/lib/libmmfplayer.so.0.0.0 /usr/lib/gstreamer-1.0/libgstffmpeg.so 2>/dev/null || true; ' +
         'ls -la /dev/shm/vetro_spatial_shm /etc/multimedia/models/plusplayer_whitelist_conf.ini 2>/dev/null || true; ' +
         'grep -E "plusplayer_whitelist" /proc/1/mountinfo 2>/dev/null || echo "(no pp-whitelist mount)"; ' +
         'echo "=== TMP_STATUS ==="; ' +
         'ls -la /tmp/vetro-spatial-bridge 2>/dev/null || echo "(not staged)"; ' +
-        'cat /tmp/vetro-spatial-bridge/status.json 2>/dev/null || echo "(idle/none)"';
+        'cat /tmp/vetro-spatial-bridge/status.json 2>/dev/null || echo "(idle/none)"; ' +
+        'echo ""; echo "=== HELPER_LOG_TAIL ==="; ' +
+        'if [ -f /tmp/vetro-spatial-bridge/helper.log ]; then tail -n 120 /tmp/vetro-spatial-bridge/helper.log 2>/dev/null || true; else echo "(no helper.log)"; fi';
 }
 
 function formatReport(info) {
@@ -39,6 +42,7 @@ function formatReport(info) {
         'version: ' + String(info.version || 'unknown'),
         'timestamp: ' + String(info.timestamp || new Date().toISOString()),
         'enabled: ' + String(Boolean(info.enabled)),
+        'systemWideMode: ' + String(Boolean(info.systemWideMode)),
         'proxyListening: ' + String(Boolean(info.proxyListening)),
         'listenPort: ' + String(info.listenPort || 0),
         'helperUnitState: ' + String(info.helperUnitState || 'inactive'),
@@ -52,6 +56,7 @@ function formatReport(info) {
         'opusLibraryPath: ' + String(info.opusLibraryPath || ''),
         'phase15DecoderBackend: ' + String(info.decoderBackend || 'unknown'),
         'phase15Decoders: ' + String(info.decodersSummary || 'unknown'),
+        'lastError: ' + String(info.lastError || 'none'),
         '',
         String(info.probeOutput || '')
     ];

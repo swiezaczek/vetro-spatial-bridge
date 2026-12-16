@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.3.0-beta.1');
+        assert.strictEqual(m.version, '0.3.1-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -227,7 +227,9 @@ chain = chain.then(function () {
         assert.ok(cmd.indexOf('/proc/cpuinfo') >= 0, 'Must read /proc/cpuinfo for CPU core count');
         assert.ok(cmd.indexOf('/usr/lib/libopus.so*') >= 0, 'Must probe /usr/lib/libopus.so*');
         assert.ok(cmd.indexOf('libgstreamer-1.0.so*') >= 0, 'Must probe Phase 1.5 GStreamer/libavcodec libs');
-        var rep = diagnostics.formatReport({ version: '0.2.0-beta.1', enabled: true, opusAvailable: true, opusVersion: 'libopus 1.3.1', decoderBackend: 'gstreamer-ffdec' });
+        assert.ok(cmd.indexOf('=== HELPER_LOG_TAIL ===') >= 0, 'Must include bounded helper.log tail');
+        assert.ok(cmd.indexOf('grep -cv "vetro-spatial-bridge"') >= 0, 'Must exclude our own pp-whitelist mount from audio-bridge mount count');
+        var rep = diagnostics.formatReport({ version: '0.3.1-beta.1', enabled: true, systemWideMode: false, opusAvailable: true, opusVersion: 'libopus 1.3.1', decoderBackend: 'gstreamer-ffdec' });
         assert.ok(rep.indexOf('opusAvailable: true') >= 0 && rep.indexOf('gstreamer-ffdec') >= 0);
     });
 });
@@ -443,7 +445,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.3.0-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.3.1-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
@@ -651,7 +653,7 @@ chain = chain.then(function () {
         }).then(function (r2) {
             assert.strictEqual(r2.code, 200, 'Enable failed: ' + r2.body);
             assert.strictEqual(cfgStore.systemWideMode, true);
-            assert.ok(cmds.some(function (c) { return c.indexOf('--system-wide') >= 0 && c.indexOf('ExecStopPost=') >= 0; }), 'Expected systemd-run --system-wide with ExecStopPost');
+            assert.ok(cmds.some(function (c) { return c.indexOf('--system-wide') >= 0 && c.indexOf('ExecStopPost=') >= 0 && c.indexOf('--log-file /tmp/vetro-spatial-bridge/helper.log') >= 0; }), 'Expected systemd-run --system-wide with ExecStopPost & --log-file');
             assert.ok(cmds.some(function (c) { return c.indexOf('mount --bind /tmp/vetro-spatial-bridge-pp-whitelist.ini') >= 0; }), 'Expected pp-whitelist RAM bind-mount');
 
             cmds = [];
@@ -661,6 +663,79 @@ chain = chain.then(function () {
             assert.strictEqual(cfgStore.systemWideMode, false);
             assert.ok(cmds.some(function (c) { return c.indexOf('--restore-system-wide') >= 0; }), 'Expected --restore-system-wide');
             assert.ok(cmds.some(function (c) { return c.indexOf('umount') >= 0; }), 'Expected pp-whitelist umount');
+            assert.strictEqual(cmds.some(function (c) { return c.indexOf('rm -rf /tmp/vetro-spatial-bridge') >= 0; }), false, 'Disable must preserve helper.log for diagnostics');
+        });
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('v0.3.1 Phase 2b enable rolls back sidecar, pp-whitelist mount, and systemWideMode when muse-server patch is refused', function () {
+        var cfgStore = { enabled: false, systemWideMode: false, listenPort: 47622, helperPort: 47623 };
+        var cmds = [];
+        var mockExec = function (cmd) {
+            cmds.push(cmd);
+            if (cmd.indexOf('AUDIO=') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: 'UNIT=inactive\nAUDIO=failed AUDIO_PID=0 AUDIO_MNT=0\nSTAGED=1\n' });
+            }
+            if (cmd.indexOf('--verify-system-wide') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"isStock":true,"isPatched":false,"otaSupported":true,"musePid":26085,"firmwareId":"s95h-tizen9-0090","message":"stock-clean"}\n' });
+            }
+            if (cmd.indexOf('--restore-system-wide') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"appliedPatches":0,"message":"restored-stock"}\n' });
+            }
+            if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: 'PP_PATH=/etc/multimedia/models/plusplayer_whitelist_conf.ini\nPP_MOUNTED=0\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":true}\nPP_JSON_END\n' });
+            }
+            return Promise.resolve({ exit_code: 0, stdout: 'OK\n' });
+        };
+        var plugin = createPlugin({
+            dir: __dirname,
+            execute: mockExec,
+            probeHealth: function () {
+                return Promise.resolve({
+                    ok: true,
+                    statusCode: 200,
+                    body: {
+                        ok: true,
+                        systemWide: {
+                            patch: { ok: false, otaBlocked: true, appliedPatches: 0, message: 'missing-runtime-symbols:open' }
+                        }
+                    }
+                });
+            },
+            config: {
+                get: function () { return cfgStore; },
+                set: function (v) { cfgStore = v; }
+            }
+        });
+
+        function callRoute(method, sub, body) {
+            return new Promise(function (resolve) {
+                var req = new EventEmitter();
+                req.method = method;
+                req.url = '/' + sub;
+                var out = { code: 0, body: '' };
+                var res = {
+                    writableEnded: false,
+                    finished: false,
+                    writeHead: function (c) { out.code = c; },
+                    end: function (b) { out.body = String(b || ''); res.finished = true; resolve(out); }
+                };
+                plugin.route(req, res, sub);
+                if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+                req.emit('end');
+            });
+        }
+
+        return callRoute('POST', 'system-wide/enable', { systemWidePpWhitelist: true }).then(function (r) {
+            assert.strictEqual(r.code, 400, 'Patch refusal must return HTTP 400, got ' + r.code + ' ' + r.body);
+            var parsed = JSON.parse(r.body);
+            assert.strictEqual(parsed.ok, false);
+            assert.ok(parsed.error.indexOf('missing-runtime-symbols:open') >= 0, 'Must surface exact patch refusal reason');
+            assert.ok(parsed.patch && parsed.patch.otaBlocked === true, 'Must include patch detail');
+            assert.strictEqual(cfgStore.systemWideMode, false, 'systemWideMode must roll back to false');
+            assert.ok(cmds.some(function (c) { return c.indexOf('umount') >= 0; }), 'Must automatically unmount pp-whitelist on patch refusal');
+            assert.ok(cmds.some(function (c) { return c.indexOf('rm -f /tmp/vetro-spatial-bridge/status.json /dev/shm/vetro_spatial_shm') >= 0; }), 'Must stop sidecar & clean /dev/shm while preserving helper.log');
         });
     });
 });

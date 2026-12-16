@@ -22,6 +22,7 @@ namespace SpatialBridge
         public bool IncludeTestVideo { get; set; } = true;
         public string UpmixMode { get; set; } = "elevate-surrounds";
         public string? StatusFilePath { get; set; }
+        public string? LogFilePath { get; set; }
         public bool AllowOfflineSilenceStub { get; set; } = false;
         public bool AllowFfmpegCli { get; set; } = false;
         public bool SystemWideMode { get; set; } = false;
@@ -84,6 +85,9 @@ namespace SpatialBridge
             _listener.Start();
             _boundPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
             TouchActivity();
+            if (!string.IsNullOrWhiteSpace(_opts.LogFilePath))
+                HelperLogger.Configure(_opts.LogFilePath);
+            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} bitrate={_opts.BitrateKbps} upmix={_opts.UpmixMode} allSw={_opts.SystemWideAllSw}");
 
             Task? systemWideWatcher = null;
             if (_opts.SystemWideMode)
@@ -123,6 +127,7 @@ namespace SpatialBridge
                 }
                 StopSystemWideAndRestore();
                 WriteStatusFile("stopped");
+                HelperLogger.Info($"server stopped pid={Compat.ProcessId} totalServed={Volatile.Read(ref _totalServed)}");
             }
         }
 
@@ -155,6 +160,7 @@ namespace SpatialBridge
                     Ok = false,
                     Message = "system-wide-init-error:" + ex.Message
                 };
+                HelperLogger.Error("StartSystemWideSidecarAndPatch failed: " + ex.Message);
             }
         }
 
@@ -169,7 +175,9 @@ namespace SpatialBridge
                     int pid = SystemWidePatcher.FindMuseServerPid();
                     if (pid <= 0) continue;
                     // Re-apply idempotently on muse-server restart OR when lazy-loaded libgstffmpeg.so appears
-                    if (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < 10)
+                    // Never spam retries on the same PID after an OTA/fail-closed block.
+                    bool otaBlockedSamePid = _lastPatchResult != null && _lastPatchResult.OtaBlocked && _lastPatchResult.MusePid == pid;
+                    if (!otaBlockedSamePid && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < 10))
                     {
                         var r = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw);
                         _lastPatchResult = r;

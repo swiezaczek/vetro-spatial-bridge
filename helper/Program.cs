@@ -18,6 +18,10 @@ namespace SpatialBridge
 
         public static async Task<int> Main(string[] args)
         {
+            string? logFile = GetStringArg(args, "--log-file");
+            if (!string.IsNullOrWhiteSpace(logFile))
+                HelperLogger.Configure(logFile);
+
             if (args.Length == 0 || HasFlag(args, "--preflight"))
                 return RunPreflight(GetIntArg(args, "--bitrate", 640));
 
@@ -183,6 +187,7 @@ namespace SpatialBridge
                 IncludeTestVideo = GetIntArg(args, "--video", 1) != 0,
                 UpmixMode = GetStringArg(args, "--upmix") ?? "elevate-surrounds",
                 StatusFilePath = GetStringArg(args, "--status-file"),
+                LogFilePath = GetStringArg(args, "--log-file"),
                 AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
                 AllowFfmpegCli = HasFlag(args, "--allow-ffmpeg-cli"),
                 SystemWideMode = HasFlag(args, "--system-wide"),
