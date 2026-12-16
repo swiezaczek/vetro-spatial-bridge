@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.2.0-beta.1';
+var VERSION = '0.2.1-beta.1';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 
@@ -199,6 +199,12 @@ module.exports = function (ctx) {
                     if (!res.writableEnded && !res.finished) {
                         try { res.end(); } catch (e) {}
                     }
+                });
+                // Native stream pipe with automatic pause/drain backpressure + immediate upstream teardown on client abort
+                res.on('close', function () {
+                    try { upRes.destroy(); } catch (e) {}
+                    try { upReq.abort(); } catch (e) {}
+                    finish();
                 });
                 upRes.pipe(res);
             });

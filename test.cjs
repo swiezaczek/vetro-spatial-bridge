@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.2.0-beta.1');
+        assert.strictEqual(m.version, '0.2.1-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -356,7 +356,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.2.0-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.2.1-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
@@ -381,16 +381,16 @@ chain = chain.then(function () {
             assert.strictEqual(g0.status, 0, 'generate-test-512 failed: ' + g0.stdout + g0.stderr);
             verifyFmp4WithFfprobeAndDecode(testMp4, true);
 
-            // 2. Real synthetic TrueHD 5.1 MKV (H.264 640x360 + TrueHD 48 kHz 5.1) -> Phase 1.5 remux -> iso5/iso6/iamf/mp41
-            var inThdMkv = path.join(tmpDir, 'movie_truehd.mkv');
+            // 2. Real synthetic 23.976 fps (24000/1001) TrueHD 5.1 MKV -> Phase 1.5 remux -> verify mvhd/mehd duration + <20ms A/V drift!
+            var inThdMkv = path.join(tmpDir, 'movie_truehd_23976.mkv');
             var outThdFmp4 = path.join(tmpDir, 'movie_truehd_iamf.mp4');
             var mkThd = childProcess.spawnSync('ffmpeg', [
                 '-y', '-hide_banner', '-loglevel', 'error',
-                '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=3',
-                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
+                '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24000/1001:d=6',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=6',
                 '-filter_complex', '[1:a]pan=5.1(side)|FL=c0|FR=c0|FC=0.5*c0|LFE=0.2*c0|SL=0.7*c0|SR=0.7*c0[a]',
                 '-map', '0:v:0', '-map', '[a]',
-                '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '24', '-pix_fmt', 'yuv420p',
+                '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '48', '-pix_fmt', 'yuv420p',
                 '-c:a', 'truehd', '-strict', '-2', inThdMkv
             ], { encoding: 'utf8' });
             assert.strictEqual(mkThd.status, 0, 'ffmpeg synth TrueHD MKV failed: ' + mkThd.stderr);
@@ -402,7 +402,16 @@ chain = chain.then(function () {
             var sumThd = JSON.parse(rThd.stdout.trim().split(/\r?\n/).pop());
             assert.strictEqual(sumThd.ok, true);
             assert.strictEqual(sumThd.audioCodec, 'A_TRUEHD');
-            assert.ok(sumThd.videoFramesMuxed >= 60 && sumThd.audioTemporalUnitsMuxed >= 130, 'Expected ~72 video frames & ~150 TUs, got ' + JSON.stringify(sumThd));
+            assert.ok(sumThd.videoFramesMuxed >= 130 && sumThd.audioTemporalUnitsMuxed >= 280, 'Expected ~144 video frames & ~300 TUs, got ' + JSON.stringify(sumThd));
+            var vThd = childProcess.spawnSync(dotnetExe, [dllPath, '--verify-fmp4', outThdFmp4], { encoding: 'utf8' });
+            assert.strictEqual(vThd.status, 0, 'verify-fmp4 failed on TrueHD output: ' + vThd.stdout);
+            var vThdObj = JSON.parse(vThd.stdout.trim().split(/\r?\n/).pop());
+            assert.ok(vThdObj.mvhdDurationMs >= 5800 && vThdObj.mvhdDurationMs <= 6200, 'Expected real mvhd duration ~6000ms, got ' + vThdObj.mvhdDurationMs);
+            assert.ok(vThdObj.mehdDurationMs >= 5800 && vThdObj.mehdDurationMs <= 6200, 'Expected real mvex/mehd duration ~6000ms, got ' + vThdObj.mehdDurationMs);
+            assert.strictEqual(vThdObj.videoTimescale, 120000, 'Expected 120000 Hz video timescale');
+            var endDriftMs = Math.abs(vThdObj.videoEndSec - vThdObj.audioEndSec) * 1000.0;
+            assert.ok(endDriftMs < 20.0, '23.976 fps cumulative A/V timeline drift must be < 20 ms, got ' + endDriftMs.toFixed(2));
+            assert.ok(vThdObj.maxAvDriftMs < 200.0, 'Per-fragment interleave skew must stay bounded (< 200 ms with async ffmpeg CLI pipe), got ' + vThdObj.maxAvDriftMs.toFixed(2));
             verifyFmp4WithFfprobeAndDecode(outThdFmp4, true);
 
             // 3. Real synthetic DTS 5.1 MKV -> Phase 1.5 remux + ?start=1 seek verification

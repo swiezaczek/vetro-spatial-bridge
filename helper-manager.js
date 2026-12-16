@@ -54,18 +54,21 @@ function parseJsonLine(stdout) {
     return null;
 }
 
-function buildStopUnitCommand() {
+function buildStopUnitOnlyCommand() {
     var unit = UNIT_NAME + '.service';
     return 'u=' + unit + '; ' +
         'st=$(systemctl is-active $u 2>/dev/null || echo inactive); ' +
         'case "$st" in active*|activating*|reloading*) systemctl stop --no-block $u >/dev/null 2>&1 || true ;; esac; ' +
-        'i=0; while [ $i -lt 25 ]; do ' +
+        'i=0; while [ $i -lt 15 ]; do ' +
         'st=$(systemctl is-active $u 2>/dev/null || echo inactive); ' +
         'case "$st" in inactive*|failed*|unknown*|"") break ;; esac; ' +
-        '(sleep 0.2 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
+        '(sleep 0.1 2>/dev/null || sleep 1); i=$((i+1)); done; ' +
         'systemctl reset-failed $u >/dev/null 2>&1 || true; ' +
-        'rm -rf ' + WORK_DIR + '; ' +
         'echo "UNIT_STOPPED=$st"';
+}
+
+function buildStopUnitCommand() {
+    return buildStopUnitOnlyCommand() + '; rm -rf ' + WORK_DIR;
 }
 
 // Normalizes stale systemd "failed" state for vetro-audio-bridge when 0 MainPID & 0 mounts exist
@@ -315,6 +318,8 @@ function createHelperManager(opts) {
                 var args = [
                     'systemd-run',
                     '--unit=' + UNIT_NAME,
+                    '--collect',
+                    '--no-block',
                     '-p', 'TimeoutStopSec=6s',
                     '-p', 'Environment=DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 DOTNET_ReadyToRun=1 DOTNET_TieredCompilation=0 COMPlus_TieredCompilation=0',
                     '-p', 'StandardOutput=null',
@@ -346,11 +351,10 @@ function createHelperManager(opts) {
                         });
                     }
                     if (!/already exists|unitexists|file exists/i.test(msg)) throw err;
+                    // Unit still unloading — check health or stop unit WITHOUT wiping pre-staged tmpfs DLL!
                     return healthFn(norm.helperPort, 300).then(function (h2) {
                         if (h2 && h2.ok) return { alreadyRunning: true };
-                        return stopHelper().then(function () {
-                            return extractBinary(true);
-                        }).then(function () {
+                        return execChecked(buildStopUnitOnlyCommand(), 5000, 'stopUnitOnly').then(function () {
                             return execChecked(runCmd, 12000, 'startOnDemandHelperRetry');
                         });
                     });

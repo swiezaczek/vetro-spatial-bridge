@@ -31,15 +31,23 @@ namespace SpatialBridge
         int MoofCount,
         int MdatCount,
         int AudioTemporalUnits,
-        int VideoSamples);
+        int VideoSamples,
+        ulong MvhdDurationMs = 0,
+        ulong MehdDurationMs = 0,
+        uint VideoTimescale = 0,
+        double VideoEndSec = 0.0,
+        double AudioEndSec = 0.0,
+        double MaxAvDriftMs = 0.0);
 
     /// <summary>
     /// 100% RAM-only streaming ISO-BMFF fragmented MP4 (fMP4) muxer producing
-    /// frag_keyframe + empty_moov + default_base_moof streams with dual-layout (stereo + 5.1.2)
-    /// IAMF_OPUS ('stsd -> iamf -> iacb + btrt') and optional zero-reencode video passthrough.
+    /// frag_keyframe + empty_moov + default_base_moof streams with real mvhd/tkhd/mdhd + mvex/mehd
+    /// duration, audio-clock-locked A/V sync, dual-layout (stereo + 5.1.2) IAMF_OPUS
+    /// ('stsd -> iamf -> iacb + btrt'), and optional zero-reencode video passthrough.
     /// </summary>
     internal sealed class Fmp4Muxer
     {
+        public const uint MovieTimescale = 1000;
         public const uint AudioTimescale = 48000;
         public const uint AudioSampleDuration = 960; // 20 ms @ 48 kHz
 
@@ -94,8 +102,21 @@ namespace SpatialBridge
             _seqNum = 0;
         }
 
-        public byte[] BuildInitSegment(string mixLabel = "Main", string elementLabel = "5.1.2_Spatial_Bridge")
+        public void SetInitialDecodeTimes(ulong videoDecodeTime, ulong audioDecodeTime)
         {
+            _videoDecodeTime = videoDecodeTime;
+            _audioDecodeTime = audioDecodeTime;
+        }
+
+        public byte[] BuildInitSegment(
+            string mixLabel = "Main",
+            string elementLabel = "5.1.2_Spatial_Bridge",
+            double durationSec = 0.0)
+        {
+            ulong movieDurMs = durationSec > 0.0 && !double.IsNaN(durationSec) && !double.IsInfinity(durationSec)
+                ? (ulong)Math.Round(durationSec * MovieTimescale)
+                : 0UL;
+
             using var ms = new MemoryStream(1536);
 
             // 1. ftyp: iso5 (minor 512), compatible: iso5, iso6, iamf, mp41
@@ -109,17 +130,21 @@ namespace SpatialBridge
                 WriteAscii(w, "mp41");
             });
 
-            // 2. moov (empty_moov with mvex/trex)
+            // 2. moov (with real mvhd/tkhd/mdhd duration + mvex/mehd when durationSec > 0 so Samsung AVPlay reports full length)
             WriteBox(ms, "moov", moov =>
             {
-                WriteMvhd(moov, nextTrackId: _audioTrackId + 1);
+                WriteMvhd(moov, nextTrackId: _audioTrackId + 1, durationMs: movieDurMs);
                 if (_video != null)
                 {
-                    WriteVideoTrak(moov, _videoTrackId, _video);
+                    ulong vidDurTicks = movieDurMs > 0 ? (ulong)Math.Round(durationSec * _video.Timescale) : 0UL;
+                    WriteVideoTrak(moov, _videoTrackId, _video, movieDurMs, vidDurTicks);
                 }
-                WriteIamfAudioTrak(moov, _audioTrackId, _preSkipSamples, _audioBitrateBps, mixLabel, elementLabel);
+                ulong audDurTicks = movieDurMs > 0 ? (ulong)Math.Round(durationSec * AudioTimescale) : 0UL;
+                WriteIamfAudioTrak(moov, _audioTrackId, _preSkipSamples, _audioBitrateBps, mixLabel, elementLabel, movieDurMs, audDurTicks);
                 WriteBox(moov, "mvex", mvex =>
                 {
+                    if (movieDurMs > 0)
+                        WriteMehd(mvex, movieDurMs);
                     if (_video != null) WriteTrex(mvex, _videoTrackId);
                     WriteTrex(mvex, _audioTrackId);
                 });
@@ -131,10 +156,13 @@ namespace SpatialBridge
         /// <summary>
         /// Builds one moof + mdat fragment pair for the supplied audio temporal units
         /// (already packed via Iamf512Builder.PackTemporalUnitForIsobmff) and optional video samples.
+        /// When syncVideoToAudioClock is enabled and both tracks are present, reconciles any VFR/timestamp
+        /// drift > 30 ms against the exact 48 kHz audio clock so A/V error stays within 1 Opus frame.
         /// </summary>
         public byte[] BuildFragment(
             IReadOnlyList<byte[]> audioTemporalUnits,
-            IReadOnlyList<Fmp4VideoSample>? videoSamples = null)
+            IReadOnlyList<Fmp4VideoSample>? videoSamples = null,
+            bool syncVideoToAudioClock = false)
         {
             bool hasAudio = audioTemporalUnits != null && audioTemporalUnits.Count > 0;
             bool hasVideo = _video != null && videoSamples != null && videoSamples.Count > 0;
@@ -142,10 +170,43 @@ namespace SpatialBridge
 
             _seqNum++;
 
+            IReadOnlyList<Fmp4VideoSample>? effVideo = videoSamples;
+            if (syncVideoToAudioClock && hasVideo && hasAudio && _video != null)
+            {
+                ulong vts = _video.Timescale;
+                ulong aStart = _audioDecodeTime;
+                ulong aSpan = (ulong)audioTemporalUnits!.Count * AudioSampleDuration;
+                ulong vStartOnAudio = (ulong)Math.Round((double)aStart * vts / AudioTimescale);
+                ulong vEndOnAudio = (ulong)Math.Round((double)(aStart + aSpan) * vts / AudioTimescale);
+
+                long driftTicks = (long)_videoDecodeTime - (long)vStartOnAudio;
+                double driftMs = Math.Abs(driftTicks) * 1000.0 / vts;
+                ulong nominalSpan = 0;
+                for (int i = 0; i < videoSamples!.Count; i++) nominalSpan += videoSamples[i].Duration;
+                double spanDiffMs = Math.Abs((long)nominalSpan - (long)(vEndOnAudio - vStartOnAudio)) * 1000.0 / vts;
+
+                if (driftMs > 25.0 || spanDiffMs > 25.0)
+                {
+                    _videoDecodeTime = vStartOnAudio;
+                    ulong targetSpan = vEndOnAudio > vStartOnAudio ? (vEndOnAudio - vStartOnAudio) : Math.Max(1UL, nominalSpan);
+                    var adjusted = new Fmp4VideoSample[videoSamples.Count];
+                    ulong prevCum = 0;
+                    for (int i = 0; i < videoSamples.Count; i++)
+                    {
+                        ulong cum = (ulong)Math.Round((double)targetSpan * (i + 1) / videoSamples.Count);
+                        uint dur = (uint)Math.Max(1UL, cum - prevCum);
+                        prevCum = cum;
+                        var s = videoSamples[i];
+                        adjusted[i] = new Fmp4VideoSample(s.Data, dur, s.CompositionTimeOffset, s.IsKeyFrame);
+                    }
+                    effVideo = adjusted;
+                }
+            }
+
             int videoBytesTotal = 0;
             if (hasVideo)
             {
-                for (int i = 0; i < videoSamples!.Count; i++) videoBytesTotal += videoSamples[i].Data.Length;
+                for (int i = 0; i < effVideo!.Count; i++) videoBytesTotal += effVideo[i].Data.Length;
             }
             int audioBytesTotal = 0;
             if (hasAudio)
@@ -154,26 +215,24 @@ namespace SpatialBridge
             }
 
             // Two-pass moof build so trun data_offset is exact (= moofSize + 8 + subOffset)
-            byte[] moofPlaceholder = BuildMoof(_seqNum, hasVideo ? videoSamples : null, hasAudio ? audioTemporalUnits : null, 0, 0);
+            byte[] moofPlaceholder = BuildMoof(_seqNum, hasVideo ? effVideo : null, hasAudio ? audioTemporalUnits : null, 0, 0);
             int moofSize = moofPlaceholder.Length;
             int videoDataOffset = moofSize + 8;
             int audioDataOffset = moofSize + 8 + videoBytesTotal;
 
-            byte[] moof = BuildMoof(_seqNum, hasVideo ? videoSamples : null, hasAudio ? audioTemporalUnits : null, videoDataOffset, audioDataOffset);
+            byte[] moof = BuildMoof(_seqNum, hasVideo ? effVideo : null, hasAudio ? audioTemporalUnits : null, videoDataOffset, audioDataOffset);
             if (moof.Length != moofSize)
                 throw new InvalidOperationException("moof size changed between passes.");
 
-            // Advance media decode timestamps
             if (hasVideo)
             {
-                for (int i = 0; i < videoSamples!.Count; i++) _videoDecodeTime += videoSamples[i].Duration;
+                for (int i = 0; i < effVideo!.Count; i++) _videoDecodeTime += effVideo[i].Duration;
             }
             if (hasAudio)
             {
                 _audioDecodeTime += (ulong)audioTemporalUnits!.Count * AudioSampleDuration;
             }
 
-            // Combine moof + mdat into single fragment buffer
             int mdatSize = 8 + videoBytesTotal + audioBytesTotal;
             byte[] fragment = new byte[moof.Length + mdatSize];
             Buffer.BlockCopy(moof, 0, fragment, 0, moof.Length);
@@ -188,9 +247,9 @@ namespace SpatialBridge
 
             if (hasVideo)
             {
-                for (int i = 0; i < videoSamples!.Count; i++)
+                for (int i = 0; i < effVideo!.Count; i++)
                 {
-                    byte[] d = videoSamples[i].Data;
+                    byte[] d = effVideo[i].Data;
                     Buffer.BlockCopy(d, 0, fragment, pos, d.Length);
                     pos += d.Length;
                 }
@@ -230,11 +289,8 @@ namespace SpatialBridge
 
                     WriteBox(moof, "traf", traf =>
                     {
-                        // tfhd: flags = 0x020000 (default-base-is-moof)
                         WriteFullBox(traf, "tfhd", 0, 0x020000, w => WriteU32(w, _videoTrackId));
-                        // tfdt: version 1 (64-bit baseMediaDecodeTime)
                         WriteFullBox(traf, "tfdt", 1, 0, w => WriteU64(w, _videoDecodeTime));
-                        // trun: data_offset(0x01) + duration(0x100) + size(0x200) + flags(0x400) [+ cts(0x800)]
                         uint trunFlags = 0x000701u | (needCts ? 0x000800u : 0u);
                         byte trunVer = needCts ? (byte)1 : (byte)0;
                         WriteFullBox(traf, "trun", trunVer, trunFlags, w =>
@@ -257,15 +313,12 @@ namespace SpatialBridge
                 {
                     WriteBox(moof, "traf", traf =>
                     {
-                        // tfhd: flags = 0x020020 (default-base-is-moof | default-sample-flags-present)
                         WriteFullBox(traf, "tfhd", 0, 0x020020, w =>
                         {
                             WriteU32(w, _audioTrackId);
-                            WriteU32(w, 0x02000000u); // sample_depends_on=2 (independent sync sample)
+                            WriteU32(w, 0x02000000u);
                         });
-                        // tfdt: version 1 (64-bit baseMediaDecodeTime)
                         WriteFullBox(traf, "tfdt", 1, 0, w => WriteU64(w, _audioDecodeTime));
-                        // trun: flags = 0x000301 (data-offset + duration + size)
                         WriteFullBox(traf, "trun", 0, 0x000301, w =>
                         {
                             WriteU32(w, (uint)audioSamples.Count);
@@ -282,16 +335,27 @@ namespace SpatialBridge
             return ms.ToArray();
         }
 
-        private static void WriteMvhd(Stream s, uint nextTrackId)
+        private static void WriteMvhd(Stream s, uint nextTrackId, ulong durationMs)
         {
-            WriteFullBox(s, "mvhd", 0, 0, w =>
+            bool v1 = durationMs > uint.MaxValue;
+            WriteFullBox(s, "mvhd", v1 ? (byte)1 : (byte)0, 0, w =>
             {
-                WriteU32(w, 0); // creation_time
-                WriteU32(w, 0); // modification_time
-                WriteU32(w, 1000); // timescale
-                WriteU32(w, 0); // duration = 0 (empty_moov)
-                WriteU32(w, 0x00010000); // rate 1.0
-                WriteU16(w, 0x0100); // volume 1.0
+                if (v1)
+                {
+                    WriteU64(w, 0);
+                    WriteU64(w, 0);
+                    WriteU32(w, MovieTimescale);
+                    WriteU64(w, durationMs);
+                }
+                else
+                {
+                    WriteU32(w, 0);
+                    WriteU32(w, 0);
+                    WriteU32(w, MovieTimescale);
+                    WriteU32(w, (uint)durationMs);
+                }
+                WriteU32(w, 0x00010000);
+                WriteU16(w, 0x0100);
                 WriteZeros(w, 10);
                 WriteUnityMatrix(w);
                 WriteZeros(w, 24);
@@ -299,19 +363,31 @@ namespace SpatialBridge
             });
         }
 
-        private static void WriteTkhd(Stream s, uint trackId, ushort width, ushort height, bool isAudio)
+        private static void WriteTkhd(Stream s, uint trackId, ushort width, ushort height, bool isAudio, ulong durationMs)
         {
-            WriteFullBox(s, "tkhd", 0, 0x000003, w => // enabled | in_movie
+            bool v1 = durationMs > uint.MaxValue;
+            WriteFullBox(s, "tkhd", v1 ? (byte)1 : (byte)0, 0x000003, w =>
             {
-                WriteU32(w, 0);
-                WriteU32(w, 0);
-                WriteU32(w, trackId);
-                WriteU32(w, 0);
-                WriteU32(w, 0); // duration = 0
+                if (v1)
+                {
+                    WriteU64(w, 0);
+                    WriteU64(w, 0);
+                    WriteU32(w, trackId);
+                    WriteU32(w, 0);
+                    WriteU64(w, durationMs);
+                }
+                else
+                {
+                    WriteU32(w, 0);
+                    WriteU32(w, 0);
+                    WriteU32(w, trackId);
+                    WriteU32(w, 0);
+                    WriteU32(w, (uint)durationMs);
+                }
                 WriteZeros(w, 8);
-                WriteU16(w, 0); // layer
-                WriteU16(w, isAudio ? (ushort)1 : (ushort)0); // alternate_group
-                WriteU16(w, isAudio ? (ushort)0x0100 : (ushort)0); // volume
+                WriteU16(w, 0);
+                WriteU16(w, isAudio ? (ushort)1 : (ushort)0);
+                WriteU16(w, isAudio ? (ushort)0x0100 : (ushort)0);
                 WriteU16(w, 0);
                 WriteUnityMatrix(w);
                 WriteU32(w, (uint)width << 16);
@@ -319,22 +395,48 @@ namespace SpatialBridge
             });
         }
 
-        private static void WriteVideoTrak(Stream s, uint trackId, Fmp4VideoTrackConfig cfg)
+        private static void WriteMdhd(Stream s, uint timescale, ulong durationTicks)
+        {
+            bool v1 = durationTicks > uint.MaxValue;
+            WriteFullBox(s, "mdhd", v1 ? (byte)1 : (byte)0, 0, w =>
+            {
+                if (v1)
+                {
+                    WriteU64(w, 0);
+                    WriteU64(w, 0);
+                    WriteU32(w, timescale);
+                    WriteU64(w, durationTicks);
+                }
+                else
+                {
+                    WriteU32(w, 0);
+                    WriteU32(w, 0);
+                    WriteU32(w, timescale);
+                    WriteU32(w, (uint)durationTicks);
+                }
+                WriteU16(w, 0x55C4); // "und"
+                WriteU16(w, 0);
+            });
+        }
+
+        private static void WriteMehd(Stream mvex, ulong durationMs)
+        {
+            bool v1 = durationMs > uint.MaxValue;
+            WriteFullBox(mvex, "mehd", v1 ? (byte)1 : (byte)0, 0, w =>
+            {
+                if (v1) WriteU64(w, durationMs);
+                else WriteU32(w, (uint)durationMs);
+            });
+        }
+
+        private static void WriteVideoTrak(Stream s, uint trackId, Fmp4VideoTrackConfig cfg, ulong movieDurMs, ulong vidDurTicks)
         {
             WriteBox(s, "trak", trak =>
             {
-                WriteTkhd(trak, trackId, cfg.Width, cfg.Height, isAudio: false);
+                WriteTkhd(trak, trackId, cfg.Width, cfg.Height, isAudio: false, durationMs: movieDurMs);
                 WriteBox(trak, "mdia", mdia =>
                 {
-                    WriteFullBox(mdia, "mdhd", 0, 0, w =>
-                    {
-                        WriteU32(w, 0);
-                        WriteU32(w, 0);
-                        WriteU32(w, cfg.Timescale);
-                        WriteU32(w, 0);
-                        WriteU16(w, 0x55C4); // "und"
-                        WriteU16(w, 0);
-                    });
+                    WriteMdhd(mdia, cfg.Timescale, vidDurTicks);
                     WriteFullBox(mdia, "hdlr", 0, 0, w =>
                     {
                         WriteU32(w, 0);
@@ -355,17 +457,17 @@ namespace SpatialBridge
                                 WriteBox(stsd, cfg.CodecFourCc, vse =>
                                 {
                                     WriteZeros(vse, 6);
-                                    WriteU16(vse, 1); // data_reference_index
+                                    WriteU16(vse, 1);
                                     WriteZeros(vse, 16);
                                     WriteU16(vse, cfg.Width);
                                     WriteU16(vse, cfg.Height);
-                                    WriteU32(vse, 0x00480000); // horizresolution 72 dpi
-                                    WriteU32(vse, 0x00480000); // vertresolution 72 dpi
+                                    WriteU32(vse, 0x00480000);
+                                    WriteU32(vse, 0x00480000);
                                     WriteU32(vse, 0);
-                                    WriteU16(vse, 1); // frame_count
-                                    WriteZeros(vse, 32); // compressorname
-                                    WriteU16(vse, 0x0018); // depth 24
-                                    WriteU16(vse, 0xFFFF); // pre_defined -1
+                                    WriteU16(vse, 1);
+                                    WriteZeros(vse, 32);
+                                    WriteU16(vse, 0x0018);
+                                    WriteU16(vse, 0xFFFF);
                                     WriteBox(vse, cfg.ConfigBoxFourCc, c => c.Write(cfg.ConfigPayload, 0, cfg.ConfigPayload.Length));
                                 });
                             });
@@ -382,24 +484,18 @@ namespace SpatialBridge
             ushort preSkipSamples,
             uint audioBitrateBps,
             string mixLabel,
-            string elementLabel)
+            string elementLabel,
+            ulong movieDurMs,
+            ulong audDurTicks)
         {
             byte[] iacbPayload = Iamf512Builder.BuildIacbPayload(preSkipSamples, mixLabel, elementLabel);
 
             WriteBox(s, "trak", trak =>
             {
-                WriteTkhd(trak, trackId, 0, 0, isAudio: true);
+                WriteTkhd(trak, trackId, 0, 0, isAudio: true, durationMs: movieDurMs);
                 WriteBox(trak, "mdia", mdia =>
                 {
-                    WriteFullBox(mdia, "mdhd", 0, 0, w =>
-                    {
-                        WriteU32(w, 0);
-                        WriteU32(w, 0);
-                        WriteU32(w, AudioTimescale);
-                        WriteU32(w, 0);
-                        WriteU16(w, 0x55C4); // "und"
-                        WriteU16(w, 0);
-                    });
+                    WriteMdhd(mdia, AudioTimescale, audDurTicks);
                     WriteFullBox(mdia, "hdlr", 0, 0, w =>
                     {
                         WriteU32(w, 0);
@@ -417,17 +513,15 @@ namespace SpatialBridge
                             WriteFullBox(stbl, "stsd", 0, 0, stsd =>
                             {
                                 WriteU32(stsd, 1);
-                                // Exact IAMF AudioSampleEntry matching S95H-verified clip:
-                                // 6B res + 2B data_ref(1) + 8B res + 2B ch(0) + 2B ss(16) + 4B res + 4B sr(0) = 28B
                                 WriteBox(stsd, "iamf", iamf =>
                                 {
                                     WriteZeros(iamf, 6);
-                                    WriteU16(iamf, 1);    // data_reference_index = 1
+                                    WriteU16(iamf, 1);
                                     WriteZeros(iamf, 8);
-                                    WriteU16(iamf, 0);    // channelcount = 0 (per IAMF-in-ISOBMFF spec & FFmpeg 9.0.1)
-                                    WriteU16(iamf, 16);   // samplesize = 16
-                                    WriteU32(iamf, 0);    // pre_defined + reserved
-                                    WriteU32(iamf, 0);    // samplerate = 0 (defined in iacb CodecConfig OBU)
+                                    WriteU16(iamf, 0);
+                                    WriteU16(iamf, 16);
+                                    WriteU32(iamf, 0);
+                                    WriteU32(iamf, 0);
                                     WriteBox(iamf, "iacb", b => b.Write(iacbPayload, 0, iacbPayload.Length));
                                     WriteBox(iamf, "btrt", b =>
                                     {
@@ -469,7 +563,7 @@ namespace SpatialBridge
             WriteFullBox(mvex, "trex", 0, 0, w =>
             {
                 WriteU32(w, trackId);
-                WriteU32(w, 1); // default_sample_description_index
+                WriteU32(w, 1);
                 WriteU32(w, 0);
                 WriteU32(w, 0);
                 WriteU32(w, 0);
@@ -548,13 +642,11 @@ namespace SpatialBridge
         private static uint ReadU32BE(ReadOnlySpan<byte> data, int off) =>
             ((uint)data[off] << 24) | ((uint)data[off + 1] << 16) | ((uint)data[off + 2] << 8) | data[off + 3];
 
+        private static ulong ReadU64BE(ReadOnlySpan<byte> data, int off) =>
+            ((ulong)ReadU32BE(data, off) << 32) | ReadU32BE(data, off + 4);
+
         private static int ReadI32BE(ReadOnlySpan<byte> data, int off) => unchecked((int)ReadU32BE(data, off));
 
-        /// <summary>
-        /// Full binary validator for IAMF 5.1.2 fMP4 streams:
-        /// checks ftyp ('iamf' brand), moov/stsd/iamf/iacb dual-layout OBUs, moof/trun offsets,
-        /// and every audio temporal unit's 5 IAMF Audio Frame OBUs inside mdat.
-        /// </summary>
         public static Fmp4ValidationResult ValidateFmp4(ReadOnlySpan<byte> data)
         {
             var brands = new List<string>();
@@ -563,8 +655,12 @@ namespace SpatialBridge
             bool hasIamf = false;
             uint iamfTrackId = 0;
             uint videoTrackId = 0;
+            uint videoTimescale = 0;
+            ulong mvhdDurMs = 0;
+            ulong mehdDurMs = 0;
             Iamf512Builder.IacbValidationResult? iacbRes = null;
             int moofCount = 0, mdatCount = 0, audioTus = 0, videoSamples = 0;
+            double lastVideoEndSec = 0.0, lastAudioEndSec = 0.0, maxDriftMs = 0.0;
 
             int pos = 0;
             int lastMoofStart = -1;
@@ -578,12 +674,12 @@ namespace SpatialBridge
                 long boxEnd = sz == 0 ? data.Length : pos + (long)sz;
                 if (sz == 1 && pos + 16 <= data.Length)
                 {
-                    ulong sz64 = ((ulong)ReadU32BE(data, pos + 8) << 32) | ReadU32BE(data, pos + 12);
+                    ulong sz64 = ReadU64BE(data, pos + 8);
                     hdr = 16;
                     boxEnd = pos + (long)sz64;
                 }
                 if (boxEnd < pos + hdr || boxEnd > data.Length)
-                    return new Fmp4ValidationResult(false, $"truncated-box-{fourCc}", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples);
+                    return new Fmp4ValidationResult(false, $"truncated-box-{fourCc}", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
 
                 var payload = data.Slice(pos + hdr, (int)(boxEnd - pos - hdr));
 
@@ -598,15 +694,15 @@ namespace SpatialBridge
                 }
                 else if (fourCc == "moov")
                 {
-                    ScanMoov(payload, ref hasVideo, ref videoFourCc, ref videoTrackId, ref hasIamf, ref iamfTrackId, ref iacbRes);
+                    ScanMoov(payload, ref hasVideo, ref videoFourCc, ref videoTrackId, ref videoTimescale, ref hasIamf, ref iamfTrackId, ref mvhdDurMs, ref mehdDurMs, ref iacbRes);
                 }
                 else if (fourCc == "moof")
                 {
                     moofCount++;
                     lastMoofStart = pos;
                     pendingAudioRanges.Clear();
-                    if (!ParseMoofSamples(payload, lastMoofStart, iamfTrackId, videoTrackId, pendingAudioRanges, ref videoSamples, out string? moofErr))
-                        return new Fmp4ValidationResult(false, moofErr, brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples);
+                    if (!ParseMoofSamples(payload, lastMoofStart, iamfTrackId, videoTrackId, videoTimescale, pendingAudioRanges, ref videoSamples, ref lastVideoEndSec, ref lastAudioEndSec, ref maxDriftMs, out string? moofErr))
+                        return new Fmp4ValidationResult(false, moofErr, brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
                 }
                 else if (fourCc == "mdat")
                 {
@@ -616,10 +712,10 @@ namespace SpatialBridge
                     foreach (var (sOff, sLen) in pendingAudioRanges)
                     {
                         if (sOff < mdatPayloadStart || sOff + sLen > mdatEnd)
-                            return new Fmp4ValidationResult(false, "audio-sample-outside-mdat", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples);
+                            return new Fmp4ValidationResult(false, "audio-sample-outside-mdat", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
 
                         if (!ValidateIsobmffTemporalUnit(data.Slice(sOff, sLen)))
-                            return new Fmp4ValidationResult(false, "invalid-iamf-temporal-unit-in-mdat", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples);
+                            return new Fmp4ValidationResult(false, "invalid-iamf-temporal-unit-in-mdat", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
 
                         audioTus++;
                     }
@@ -645,7 +741,7 @@ namespace SpatialBridge
                 : mdatCount != moofCount ? "moof-mdat-mismatch"
                 : "no-audio-temporal-units";
 
-            return new Fmp4ValidationResult(ok, err, brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples);
+            return new Fmp4ValidationResult(ok, err, brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
         }
 
         private static void ScanMoov(
@@ -653,8 +749,11 @@ namespace SpatialBridge
             ref bool hasVideo,
             ref string? videoFourCc,
             ref uint videoTrackId,
+            ref uint videoTimescale,
             ref bool hasIamf,
             ref uint iamfTrackId,
+            ref ulong mvhdDurMs,
+            ref ulong mehdDurMs,
             ref Iamf512Builder.IacbValidationResult? iacbRes)
         {
             int pos = 0;
@@ -663,14 +762,39 @@ namespace SpatialBridge
                 uint sz = ReadU32BE(moov, pos);
                 string t = Encoding.ASCII.GetString(moov.Slice(pos + 4, 4));
                 if (sz < 8 || pos + sz > moov.Length) break;
-                if (t == "trak")
+                var body = moov.Slice(pos + 8, (int)sz - 8);
+                if (t == "mvhd" && body.Length >= 20)
                 {
-                    uint tid = 0;
+                    byte ver = body[0];
+                    uint ts = ver == 1 ? ReadU32BE(body, 20) : ReadU32BE(body, 12);
+                    ulong dur = ver == 1 ? ReadU64BE(body, 24) : ReadU32BE(body, 16);
+                    mvhdDurMs = ts > 0 ? (ulong)Math.Round(dur * 1000.0 / ts) : 0;
+                }
+                else if (t == "mvex")
+                {
+                    int mp = 0;
+                    while (mp + 8 <= body.Length)
+                    {
+                        uint msz = ReadU32BE(body, mp);
+                        string mt = Encoding.ASCII.GetString(body.Slice(mp + 4, 4));
+                        if (msz < 8 || mp + msz > body.Length) break;
+                        if (mt == "mehd" && msz >= 16)
+                        {
+                            var mb = body.Slice(mp + 8, (int)msz - 8);
+                            byte ver = mb[0];
+                            mehdDurMs = ver == 1 && mb.Length >= 12 ? ReadU64BE(mb, 4) : ReadU32BE(mb, 4);
+                        }
+                        mp += (int)msz;
+                    }
+                }
+                else if (t == "trak")
+                {
+                    uint tid = 0, mdTs = 0;
                     bool isIamf = false;
                     string? vcc = null;
-                    ScanTrak(moov.Slice(pos + 8, (int)sz - 8), ref tid, ref isIamf, ref vcc, ref iacbRes);
+                    ScanTrak(body, ref tid, ref mdTs, ref isIamf, ref vcc, ref iacbRes);
                     if (isIamf) { hasIamf = true; iamfTrackId = tid; }
-                    else if (vcc != null) { hasVideo = true; videoFourCc = vcc; videoTrackId = tid; }
+                    else if (vcc != null) { hasVideo = true; videoFourCc = vcc; videoTrackId = tid; videoTimescale = mdTs; }
                 }
                 pos += (int)sz;
             }
@@ -679,6 +803,7 @@ namespace SpatialBridge
         private static void ScanTrak(
             ReadOnlySpan<byte> data,
             ref uint trackId,
+            ref uint mdhdTimescale,
             ref bool isIamf,
             ref string? videoFourCc,
             ref Iamf512Builder.IacbValidationResult? iacbRes)
@@ -695,9 +820,14 @@ namespace SpatialBridge
                     byte ver = body[0];
                     trackId = ver == 1 ? ReadU32BE(body, 20) : ReadU32BE(body, 12);
                 }
+                else if (t == "mdhd" && body.Length >= 20)
+                {
+                    byte ver = body[0];
+                    mdhdTimescale = ver == 1 ? ReadU32BE(body, 20) : ReadU32BE(body, 12);
+                }
                 else if (t == "mdia" || t == "minf" || t == "stbl")
                 {
-                    ScanTrak(body, ref trackId, ref isIamf, ref videoFourCc, ref iacbRes);
+                    ScanTrak(body, ref trackId, ref mdhdTimescale, ref isIamf, ref videoFourCc, ref iacbRes);
                 }
                 else if (t == "stsd" && body.Length >= 8)
                 {
@@ -747,11 +877,17 @@ namespace SpatialBridge
             int moofStart,
             uint iamfTrackId,
             uint videoTrackId,
+            uint videoTimescale,
             List<(int Offset, int Size)> audioRanges,
             ref int videoSamples,
+            ref double lastVideoEndSec,
+            ref double lastAudioEndSec,
+            ref double maxDriftMs,
             out string? error)
         {
             error = null;
+            bool sawVid = false, sawAud = false;
+            double fragVidStartSec = 0, fragAudStartSec = 0;
             int pos = 0;
             while (pos + 8 <= moofPayload.Length)
             {
@@ -762,6 +898,8 @@ namespace SpatialBridge
                 {
                     var traf = moofPayload.Slice(pos + 8, (int)sz - 8);
                     uint tid = 0;
+                    ulong tfdt = 0;
+                    ulong durSum = 0;
                     int tp = 0;
                     while (tp + 8 <= traf.Length)
                     {
@@ -775,6 +913,11 @@ namespace SpatialBridge
                             if ((flags & 0x020000u) == 0) { error = "tfhd-missing-default-base-is-moof"; return false; }
                             tid = ReadU32BE(cb, 4);
                         }
+                        else if (ct == "tfdt" && cb.Length >= 8)
+                        {
+                            byte ver = cb[0];
+                            tfdt = ver == 1 && cb.Length >= 12 ? ReadU64BE(cb, 4) : ReadU32BE(cb, 4);
+                        }
                         else if (ct == "trun" && cb.Length >= 8)
                         {
                             uint flags = ReadU32BE(cb, 0) & 0x00FFFFFFu;
@@ -786,11 +929,13 @@ namespace SpatialBridge
                             int curFileOff = moofStart + dataOffset;
                             for (uint i = 0; i < count; i++)
                             {
-                                if ((flags & 0x000100u) != 0) off += 4; // duration
+                                uint dur = 0;
+                                if ((flags & 0x000100u) != 0) { dur = ReadU32BE(cb, off); off += 4; }
+                                durSum += dur;
                                 uint ssz = 0;
                                 if ((flags & 0x000200u) != 0) { ssz = ReadU32BE(cb, off); off += 4; }
-                                if ((flags & 0x000400u) != 0) off += 4; // sample_flags
-                                if ((flags & 0x000800u) != 0) off += 4; // cts
+                                if ((flags & 0x000400u) != 0) off += 4;
+                                if ((flags & 0x000800u) != 0) off += 4;
                                 if (tid == iamfTrackId)
                                     audioRanges.Add((curFileOff, (int)ssz));
                                 else if (tid == videoTrackId)
@@ -800,8 +945,25 @@ namespace SpatialBridge
                         }
                         tp += (int)csz;
                     }
+                    if (tid == videoTrackId && videoTimescale > 0)
+                    {
+                        sawVid = true;
+                        fragVidStartSec = (double)tfdt / videoTimescale;
+                        lastVideoEndSec = (double)(tfdt + durSum) / videoTimescale;
+                    }
+                    else if (tid == iamfTrackId)
+                    {
+                        sawAud = true;
+                        fragAudStartSec = (double)tfdt / AudioTimescale;
+                        lastAudioEndSec = (double)(tfdt + durSum) / AudioTimescale;
+                    }
                 }
                 pos += (int)sz;
+            }
+            if (sawVid && sawAud)
+            {
+                double d = Math.Abs(fragVidStartSec - fragAudStartSec) * 1000.0;
+                if (d > maxDriftMs) maxDriftMs = d;
             }
             return true;
         }

@@ -14,6 +14,8 @@ namespace SpatialBridge
         public double StartSec { get; set; } = 0.0;
         public int? AudioTrackNumber { get; set; }
         public bool AllowFfmpegCli { get; set; } = false;
+        public long MaxOutputBytes { get; set; } = 0; // >0 stops cleanly once bounded Range prefix is produced
+        public bool PreserveSeekTimestamps { get; set; } = false;
     }
 
     internal sealed record SourceTrackSummary(
@@ -147,25 +149,28 @@ namespace SpatialBridge
         public long Length { get; }
         public bool SupportsRange { get; }
 
-        public HttpRangeSource(HttpClient http, Uri uri)
+        public HttpRangeSource(HttpClient http, Uri uri, bool probeHead = true)
         {
             _http = http;
             _uri = uri;
             long len = -1;
             bool range = false;
-            try
+            if (probeHead)
             {
-                using var req = new HttpRequestMessage(HttpMethod.Head, uri);
-                using var res = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
-                if (res.IsSuccessStatusCode)
+                try
                 {
-                    len = res.Content.Headers.ContentLength ?? -1;
-                    range = res.Headers.AcceptRanges.Contains("bytes") || len > 0;
+                    using var req = new HttpRequestMessage(HttpMethod.Head, uri);
+                    using var res = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+                    if (res.IsSuccessStatusCode)
+                    {
+                        len = res.Content.Headers.ContentLength ?? -1;
+                        range = res.Headers.AcceptRanges.Contains("bytes") || len > 0;
+                    }
                 }
-            }
-            catch
-            {
-                // Fall back to GET Range probe
+                catch
+                {
+                    // Fall back to GET stream / Range probe
+                }
             }
             Length = len;
             SupportsRange = range;
@@ -412,9 +417,12 @@ namespace SpatialBridge
                 dataLen -= skipBytes;
             }
 
+            double remDurationSec = (channels > 0 && sampleRate > 0 && bytesPerSample > 0)
+                ? (double)dataLen / (channels * sampleRate * bytesPerSample)
+                : 0.0;
             var muxer = new Fmp4Muxer(videoConfig: null, preSkipSamples: (ushort)encoder.PreSkipSamples, audioBitrateBps: (uint)encoder.BitrateBps);
             long outBytes = 0;
-            byte[] init = muxer.BuildInitSegment("Main", "5.1.2_WAV_Bridge");
+            byte[] init = muxer.BuildInitSegment("Main", "5.1.2_WAV_Bridge", remDurationSec);
             output.Write(init, 0, init.Length);
             outBytes += init.Length;
 
@@ -450,6 +458,7 @@ namespace SpatialBridge
                             fragTus.Clear();
                         }
                     });
+                    if (opts.MaxOutputBytes > 0 && outBytes >= opts.MaxOutputBytes) break;
 
                     carry = avail - usable;
                     if (carry > 0) Buffer.BlockCopy(readBuf, usable, readBuf, 0, carry);
@@ -629,128 +638,313 @@ namespace SpatialBridge
                 Error: null);
         }
 
+        /// <summary>
+        /// High-precision 120,000 Hz video timescale: EVERY standard cinema/broadcast frame rate
+        /// (23.976=5005, 24=5000, 25=4800, 29.97=4004, 30=4000, 50=2400, 59.94=2002, 60=2000)
+        /// is an EXACT INTEGER with 0.000 ms drift over multi-hour movies!
+        /// </summary>
+        internal const uint MkvVideoTimescale = 120000u;
+
+        internal static double ResolveExactVideoTicksPerFrame(ulong defaultDurationNs)
+        {
+            if (defaultDurationNs == 0) return 5005.0; // default 23.976 fps (24000/1001)
+            // Snap standard cinema/broadcast MKV nanosecond durations (which truncate fractional ns)
+            if (defaultDurationNs >= 41_680_000UL && defaultDurationNs <= 41_740_000UL) return 5005.0; // 23.976 (24000/1001)
+            if (defaultDurationNs >= 41_630_000UL && defaultDurationNs <= 41_679_999UL) return 5000.0; // 24.000
+            if (defaultDurationNs >= 39_950_000UL && defaultDurationNs <= 40_050_000UL) return 4800.0; // 25.000
+            if (defaultDurationNs >= 33_345_000UL && defaultDurationNs <= 33_400_000UL) return 4004.0; // 29.970 (30000/1001)
+            if (defaultDurationNs >= 33_300_000UL && defaultDurationNs <= 33_344_999UL) return 4000.0; // 30.000
+            if (defaultDurationNs >= 19_950_000UL && defaultDurationNs <= 20_050_000UL) return 2400.0; // 50.000
+            if (defaultDurationNs >= 16_672_000UL && defaultDurationNs <= 16_705_000UL) return 2002.0; // 59.940 (60000/1001)
+            if (defaultDurationNs >= 16_640_000UL && defaultDurationNs <= 16_671_999UL) return 2000.0; // 60.000
+            return Math.Max(1.0, (double)defaultDurationNs * MkvVideoTimescale / 1_000_000_000.0);
+        }
+
         private static SourceRemuxSummary RemuxMkv(
             IRangeReadableSource source,
             Stream output,
             IOpus512Encoder encoder,
             RemuxOptions opts)
         {
+            long startTargetMs = opts.StartSec > 0.0 ? (long)Math.Round(opts.StartSec * 1000.0) : 0L;
             MkvHeaderScan scan;
             long seekClusterFileOffset = -1;
+            Stream? singlePassStream = null;
 
-            using (var headerStream = source.OpenStreamAt(0))
+            // Single-connection fast path when starting at 0s (avoids redundant HTTP reconnect on movie cold start!)
+            if (startTargetMs <= 0)
             {
-                scan = ScanMkvHeaders(headerStream);
+                singlePassStream = source.OpenStreamAt(0);
+                scan = ScanMkvHeaders(singlePassStream);
             }
-
-            SelectMkvTracks(scan.Tracks, opts.AudioTrackNumber, out var videoTrack, out var audioTrack);
-            if (audioTrack == null)
-                throw new InvalidDataException("No audio track found in MKV source.");
-
-            string? canonicalAudio = AudioDecoderFactory.NormalizeCodecName(audioTrack.CodecId);
-            if (canonicalAudio == null)
-                throw new UnsupportedAudioCodecException("mkv", audioTrack.CodecId, audioTrack.Channels, $"Unsupported MKV audio codec '{audioTrack.CodecId}'.");
-
-            // Seek via Cues + HTTP Range if requested
-            long startTargetMs = opts.StartSec > 0.0 ? (long)Math.Round(opts.StartSec * 1000.0) : 0L;
-            if (startTargetMs > 0 && source.SupportsRange && scan.CuesRelOffset >= 0)
+            else
             {
-                seekClusterFileOffset = LookupMkvCueClusterOffset(source, scan.SegmentDataStart, scan.CuesRelOffset, scan.TimestampScaleNs, startTargetMs);
+                using (var headerStream = source.OpenStreamAt(0))
+                {
+                    scan = ScanMkvHeaders(headerStream);
+                }
+                if (source.SupportsRange && scan.CuesRelOffset >= 0)
+                {
+                    seekClusterFileOffset = LookupMkvCueClusterOffset(source, scan.SegmentDataStart, scan.CuesRelOffset, scan.TimestampScaleNs, startTargetMs);
+                }
             }
-
-            Fmp4VideoTrackConfig? videoCfg = videoTrack != null
-                ? MapMkvVideoCodec(videoTrack.CodecId, videoTrack.CodecPrivate, videoTrack.PixelWidth, videoTrack.PixelHeight)
-                : null;
-
-            bool isAudioPcmInt = audioTrack.CodecId == "A_PCM/INT/LIT";
-            bool isAudioPcmFloat = audioTrack.CodecId == "A_PCM/FLOAT/IEEE";
-            bool isRawPcm = isAudioPcmInt || isAudioPcmFloat;
-
-            IAudioFrameDecoder? decoder = isRawPcm
-                ? null
-                : AudioDecoderFactory.Create(canonicalAudio, audioTrack.Channels, (int)Math.Round(audioTrack.SamplingFrequency), audioTrack.CodecPrivate, opts.AllowFfmpegCli);
-
-            var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps);
-            var resampler = new PcmTo512FrameAccumulator(
-                canonicalAudio == "opus" ? 48000 : (int)Math.Round(audioTrack.SamplingFrequency),
-                Math.Clamp(audioTrack.Channels, 1, 8),
-                0,
-                opts.UpmixMode);
-
-            var pcmScratch = new List<short>(16384);
-            var fragVideo = new List<Fmp4VideoSample>(64);
-            var fragAudio = new List<byte[]>(64);
-            long outBytes = 0;
-            int totalVideo = 0, totalAudioTus = 0;
-            uint defaultVideoDurMs = videoTrack != null && videoTrack.DefaultDurationNs > 0
-                ? (uint)Math.Max(1, Math.Round(videoTrack.DefaultDurationNs / 1_000_000.0))
-                : 42u;
-            string decoderBackend = isRawPcm ? "pcm-direct" : (decoder?.BackendName ?? "unknown");
-            bool startedOutput = startTargetMs <= 0 || seekClusterFileOffset >= 0;
 
             try
             {
-                byte[] init = muxer.BuildInitSegment("Main", "5.1.2_MKV_Bridge");
-                output.Write(init, 0, init.Length);
-                outBytes += init.Length;
+                SelectMkvTracks(scan.Tracks, opts.AudioTrackNumber, out var videoTrack, out var audioTrack);
+                if (audioTrack == null)
+                    throw new InvalidDataException("No audio track found in MKV source.");
 
-                void FlushFragment()
+                string? canonicalAudio = AudioDecoderFactory.NormalizeCodecName(audioTrack.CodecId);
+                if (canonicalAudio == null)
+                    throw new UnsupportedAudioCodecException("mkv", audioTrack.CodecId, audioTrack.Channels, $"Unsupported MKV audio codec '{audioTrack.CodecId}'.");
+
+                double totalDurSec = scan.DurationTicks > 0 ? (scan.DurationTicks * scan.TimestampScaleNs) / 1_000_000_000.0 : 0.0;
+                double remainingDurSec = totalDurSec > 0.0 ? Math.Max(0.0, totalDurSec - opts.StartSec) : 0.0;
+
+                Fmp4VideoTrackConfig? videoCfg = videoTrack != null
+                    ? MapMkvVideoCodec(videoTrack.CodecId, videoTrack.CodecPrivate, videoTrack.PixelWidth, videoTrack.PixelHeight)
+                    : null;
+
+                bool isAudioPcmInt = audioTrack.CodecId == "A_PCM/INT/LIT";
+                bool isAudioPcmFloat = audioTrack.CodecId == "A_PCM/FLOAT/IEEE";
+                bool isRawPcm = isAudioPcmInt || isAudioPcmFloat;
+
+                IAudioFrameDecoder? decoder = isRawPcm
+                    ? null
+                    : AudioDecoderFactory.Create(canonicalAudio, audioTrack.Channels, (int)Math.Round(audioTrack.SamplingFrequency), audioTrack.CodecPrivate, opts.AllowFfmpegCli);
+
+                var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps);
+                if (opts.PreserveSeekTimestamps && opts.StartSec > 0.0)
                 {
-                    if (fragVideo.Count == 0 && fragAudio.Count == 0) return;
-                    byte[] frag = muxer.BuildFragment(fragAudio, fragVideo);
-                    output.Write(frag, 0, frag.Length);
-                    outBytes += frag.Length;
-                    fragVideo.Clear();
-                    fragAudio.Clear();
+                    ulong vInit = videoCfg != null ? (ulong)Math.Round(opts.StartSec * videoCfg.Timescale) : 0UL;
+                    ulong aInit = (ulong)Math.Round(opts.StartSec * Fmp4Muxer.AudioTimescale);
+                    muxer.SetInitialDecodeTimes(vInit, aInit);
                 }
 
-                void HandleSingleFrame(MkvTrackInfo track, ReadOnlySpan<byte> rawFrame, bool isKey, long ptsMs)
+                var resampler = new PcmTo512FrameAccumulator(
+                    canonicalAudio == "opus" ? 48000 : (int)Math.Round(audioTrack.SamplingFrequency),
+                    Math.Clamp(audioTrack.Channels, 1, 8),
+                    0,
+                    opts.UpmixMode);
+
+                var pcmScratch = new List<short>(16384);
+                var fragVideo = new List<Fmp4VideoSample>(64);
+                var fragAudio = new List<byte[]>(128);
+                long outBytes = 0;
+                int totalVideo = 0, totalAudioTus = 0;
+                double exactTicksPerVideoFrame = videoTrack != null
+                    ? ResolveExactVideoTicksPerFrame(videoTrack.DefaultDurationNs)
+                    : 5005.0;
+                bool hasKnownVideoDuration = videoTrack != null && videoTrack.DefaultDurationNs > 0;
+                long cumulativeVideoTicksEmitted = 0;
+                long videoFrameSeq = 0;
+                string decoderBackend = isRawPcm ? "pcm-direct" : (decoder?.BackendName ?? "unknown");
+                bool startedOutput = startTargetMs <= 0 || seekClusterFileOffset >= 0;
+                bool hitMaxBytes = false;
+
+                try
                 {
-                    if (!startedOutput)
+                    byte[] init = muxer.BuildInitSegment("Main", "5.1.2_MKV_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remainingDurSec);
+                    output.Write(init, 0, init.Length);
+                    outBytes += init.Length;
+                    if (opts.MaxOutputBytes > 0 && outBytes >= opts.MaxOutputBytes)
+                        return new SourceRemuxSummary(true, "mkv", videoTrack?.CodecId, audioTrack.CodecId, audioTrack.Channels, (int)Math.Round(audioTrack.SamplingFrequency), 0, 0, outBytes, null, decoderBackend);
+
+                    void FlushFragment()
                     {
-                        if (ptsMs < startTargetMs) return;
-                        if (videoTrack != null && (track.TrackNumber != videoTrack.TrackNumber || !isKey)) return;
-                        startedOutput = true;
+                        if (fragVideo.Count == 0 && fragAudio.Count == 0) return;
+                        byte[] frag = muxer.BuildFragment(fragAudio, fragVideo, syncVideoToAudioClock: !hasKnownVideoDuration);
+                        output.Write(frag, 0, frag.Length);
+                        outBytes += frag.Length;
+                        fragVideo.Clear();
+                        fragAudio.Clear();
+                        if (opts.MaxOutputBytes > 0 && outBytes >= opts.MaxOutputBytes)
+                            hitMaxBytes = true;
                     }
 
-                    byte[] frameBytes;
-                    if (track.HeaderStripPrefix.Length > 0)
+                    void HandleSingleFrame(MkvTrackInfo track, ReadOnlySpan<byte> rawFrame, bool isKey, long ptsMs)
                     {
-                        frameBytes = new byte[track.HeaderStripPrefix.Length + rawFrame.Length];
-                        Buffer.BlockCopy(track.HeaderStripPrefix, 0, frameBytes, 0, track.HeaderStripPrefix.Length);
-                        rawFrame.CopyTo(frameBytes.AsSpan(track.HeaderStripPrefix.Length));
+                        if (hitMaxBytes) return;
+                        if (!startedOutput)
+                        {
+                            if (ptsMs < startTargetMs) return;
+                            if (videoTrack != null && (track.TrackNumber != videoTrack.TrackNumber || !isKey)) return;
+                            startedOutput = true;
+                        }
+
+                        byte[] frameBytes;
+                        if (track.HeaderStripPrefix.Length > 0)
+                        {
+                            frameBytes = new byte[track.HeaderStripPrefix.Length + rawFrame.Length];
+                            Buffer.BlockCopy(track.HeaderStripPrefix, 0, frameBytes, 0, track.HeaderStripPrefix.Length);
+                            rawFrame.CopyTo(frameBytes.AsSpan(track.HeaderStripPrefix.Length));
+                        }
+                        else
+                        {
+                            frameBytes = rawFrame.ToArray();
+                        }
+
+                        if (videoTrack != null && track.TrackNumber == videoTrack.TrackNumber)
+                        {
+                            // Flush at keyframe boundaries OR every ~2s (100 Opus frames) for fast startup & low latency!
+                            if ((isKey && (fragVideo.Count > 0 || fragAudio.Count >= 25)) || (fragVideo.Count >= 48 && fragAudio.Count >= 95))
+                                FlushFragment();
+                            if (hitMaxBytes) return;
+
+                            videoFrameSeq++;
+                            long nextCumTicks = (long)Math.Round(videoFrameSeq * exactTicksPerVideoFrame);
+                            uint durTicks = (uint)Math.Max(1L, nextCumTicks - cumulativeVideoTicksEmitted);
+                            cumulativeVideoTicksEmitted = nextCumTicks;
+                            fragVideo.Add(new Fmp4VideoSample(frameBytes, durTicks, 0, isKey));
+                            totalVideo++;
+                        }
+                        else if (track.TrackNumber == audioTrack.TrackNumber)
+                        {
+                            if (isRawPcm)
+                            {
+                                int bps = Math.Max(16, audioTrack.BitDepth);
+                                int fb = Math.Max(1, audioTrack.Channels * (bps / 8));
+                                int frames = frameBytes.Length / fb;
+                                resampler.PushInterleavedBytes(frameBytes.AsSpan(0, frames * fb), frames, bps, isAudioPcmFloat, frame960 =>
+                                {
+                                    if (hitMaxBytes) return;
+                                    byte[][] subs = encoder.EncodeFrame512(frame960);
+                                    fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                                    totalAudioTus++;
+                                    if (fragAudio.Count >= 50 && videoTrack == null) FlushFragment();
+                                });
+                            }
+                            else if (decoder != null)
+                            {
+                                pcmScratch.Clear();
+                                decoder.DecodePacket(frameBytes, pcmScratch, out int decCh, out int decSr);
+                                if (pcmScratch.Count > 0)
+                                {
+                                    resampler.ReconfigureIfChanged(decSr, decCh);
+                                    int frames = pcmScratch.Count / Math.Max(1, decCh);
+                                    resampler.PushInterleavedShorts(System.Runtime.InteropServices.CollectionsMarshalShim.AsSpan(pcmScratch), frames, frame960 =>
+                                    {
+                                        if (hitMaxBytes) return;
+                                        byte[][] subs = encoder.EncodeFrame512(frame960);
+                                        fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                                        totalAudioTus++;
+                                        if (fragAudio.Count >= 50 && videoTrack == null) FlushFragment();
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    void HandleBlock(ReadOnlySpan<byte> blockData, ulong clusterTsTicks)
+                    {
+                        if (hitMaxBytes) return;
+                        int bp = 0;
+                        if (!TryReadVintSpan(blockData, ref bp, out ulong trackNum) || bp + 3 > blockData.Length) return;
+                        short relTs = unchecked((short)((blockData[bp] << 8) | blockData[bp + 1]));
+                        byte flags = blockData[bp + 2];
+                        bp += 3;
+                        int lacing = (flags >> 1) & 0x03;
+                        bool isKey = (flags & 0x80) != 0;
+
+                        MkvTrackInfo? target = (videoTrack != null && trackNum == videoTrack.TrackNumber)
+                            ? videoTrack
+                            : (trackNum == audioTrack.TrackNumber ? audioTrack : null);
+                        if (target == null) return;
+
+                        long ptsTicks = (long)clusterTsTicks + relTs;
+                        long ptsMs = (long)Math.Round(ptsTicks * (scan.TimestampScaleNs / 1_000_000.0));
+                        var payload = blockData.Slice(bp);
+
+                        foreach (var slice in UnpackMkvLacing(payload, lacing))
+                        {
+                            HandleSingleFrame(target, payload.Slice(slice.Offset, slice.Length), isKey, ptsMs);
+                            if (hitMaxBytes) return;
+                        }
+                    }
+
+                    void ProcessCluster(Stream s, ulong clusterSize)
+                    {
+                        ulong clusterTs = 0;
+                        long readInCluster = 0;
+                        while (!hitMaxBytes && (clusterSize == ulong.MaxValue || (ulong)readInCluster < clusterSize))
+                        {
+                            if (!TryReadElementHeaderCounted(s, out uint cid, out ulong csz, out int hdrBytes)) break;
+                            readInCluster += hdrBytes;
+                            if (cid == 0x1F43B675)
+                            {
+                                ProcessCluster(s, csz);
+                                return;
+                            }
+                            if (cid == 0xE7)
+                            {
+                                byte[] tsBytes = ReadElementPayload(s, csz, 16);
+                                readInCluster += tsBytes.Length;
+                                clusterTs = ReadBigEndianUint(tsBytes);
+                            }
+                            else if (cid == 0xA3)
+                            {
+                                byte[] blk = ReadElementPayload(s, csz, 8 * 1024 * 1024);
+                                readInCluster += blk.Length;
+                                HandleBlock(blk, clusterTs);
+                            }
+                            else if (cid == 0xA0)
+                            {
+                                byte[] grp = ReadElementPayload(s, csz, 8 * 1024 * 1024);
+                                readInCluster += grp.Length;
+                                int gp = 0;
+                                while (!hitMaxBytes && gp < grp.Length)
+                                {
+                                    if (!TryReadElementHeaderSpan(grp, ref gp, out uint gid, out ulong gsz)) break;
+                                    if (gid == 0xA1 && gp + (int)gsz <= grp.Length)
+                                        HandleBlock(grp.AsSpan(gp, (int)gsz), clusterTs);
+                                    gp += (int)gsz;
+                                }
+                            }
+                            else
+                            {
+                                if (csz == ulong.MaxValue) break;
+                                SkipBytes(s, (long)csz);
+                                readInCluster += (long)csz;
+                            }
+                        }
+                    }
+
+                    if (singlePassStream != null && scan.FirstClusterFileOffset >= 0)
+                    {
+                        // Continue reading directly on the SAME already-open stream (0 reconnect latency!)
+                        ProcessCluster(singlePassStream, scan.FirstClusterSize);
+                        while (!hitMaxBytes && TryReadElementHeader(singlePassStream, out uint nid, out ulong nsz))
+                        {
+                            if (nid == 0x1F43B675) ProcessCluster(singlePassStream, nsz);
+                            else if (nsz == ulong.MaxValue) break;
+                            else SkipBytes(singlePassStream, (long)nsz);
+                        }
                     }
                     else
                     {
-                        frameBytes = rawFrame.ToArray();
+                        long streamStartOffset = seekClusterFileOffset >= 0
+                            ? seekClusterFileOffset
+                            : (scan.FirstClusterFileOffset >= 0 ? scan.FirstClusterFileOffset : 0);
+
+                        if (streamStartOffset >= 0)
+                        {
+                            using var mediaStream = source.OpenStreamAt(streamStartOffset);
+                            while (!hitMaxBytes && TryReadElementHeader(mediaStream, out uint nid, out ulong nsz))
+                            {
+                                if (nid == 0x1F43B675) ProcessCluster(mediaStream, nsz);
+                                else if (nsz == ulong.MaxValue) break;
+                                else SkipBytes(mediaStream, (long)nsz);
+                            }
+                        }
                     }
 
-                    if (videoTrack != null && track.TrackNumber == videoTrack.TrackNumber)
+                    if (!hitMaxBytes)
                     {
-                        if (isKey && (fragVideo.Count > 0 || fragAudio.Count >= 25))
-                            FlushFragment();
-                        fragVideo.Add(new Fmp4VideoSample(frameBytes, defaultVideoDurMs, 0, isKey));
-                        totalVideo++;
-                    }
-                    else if (track.TrackNumber == audioTrack.TrackNumber)
-                    {
-                        if (isRawPcm)
-                        {
-                            int bps = Math.Max(16, audioTrack.BitDepth);
-                            int fb = Math.Max(1, audioTrack.Channels * (bps / 8));
-                            int frames = frameBytes.Length / fb;
-                            resampler.PushInterleavedBytes(frameBytes.AsSpan(0, frames * fb), frames, bps, isAudioPcmFloat, frame960 =>
-                            {
-                                byte[][] subs = encoder.EncodeFrame512(frame960);
-                                fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
-                                totalAudioTus++;
-                                if (fragAudio.Count >= 50 && videoTrack == null) FlushFragment();
-                            });
-                        }
-                        else if (decoder != null)
+                        if (decoder != null)
                         {
                             pcmScratch.Clear();
-                            decoder.DecodePacket(frameBytes, pcmScratch, out int decCh, out int decSr);
+                            decoder.Flush(pcmScratch, out int decCh, out int decSr);
                             if (pcmScratch.Count > 0)
                             {
                                 resampler.ReconfigureIfChanged(decSr, decCh);
@@ -760,134 +954,33 @@ namespace SpatialBridge
                                     byte[][] subs = encoder.EncodeFrame512(frame960);
                                     fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
                                     totalAudioTus++;
-                                    if (fragAudio.Count >= 50 && videoTrack == null) FlushFragment();
                                 });
                             }
                         }
-                    }
-                }
 
-                void HandleBlock(ReadOnlySpan<byte> blockData, ulong clusterTsTicks)
-                {
-                    int bp = 0;
-                    if (!TryReadVintSpan(blockData, ref bp, out ulong trackNum) || bp + 3 > blockData.Length) return;
-                    short relTs = unchecked((short)((blockData[bp] << 8) | blockData[bp + 1]));
-                    byte flags = blockData[bp + 2];
-                    bp += 3;
-                    int lacing = (flags >> 1) & 0x03;
-                    bool isKey = (flags & 0x80) != 0;
-
-                    MkvTrackInfo? target = (videoTrack != null && trackNum == videoTrack.TrackNumber)
-                        ? videoTrack
-                        : (trackNum == audioTrack.TrackNumber ? audioTrack : null);
-                    if (target == null) return;
-
-                    long ptsTicks = (long)clusterTsTicks + relTs;
-                    long ptsMs = (long)Math.Round(ptsTicks * (scan.TimestampScaleNs / 1_000_000.0));
-                    var payload = blockData.Slice(bp);
-
-                    foreach (var slice in UnpackMkvLacing(payload, lacing))
-                    {
-                        HandleSingleFrame(target, payload.Slice(slice.Offset, slice.Length), isKey, ptsMs);
-                    }
-                }
-
-                void ProcessCluster(Stream s, ulong clusterSize)
-                {
-                    ulong clusterTs = 0;
-                    long readInCluster = 0;
-                    while (clusterSize == ulong.MaxValue || (ulong)readInCluster < clusterSize)
-                    {
-                        if (!TryReadElementHeaderCounted(s, out uint cid, out ulong csz, out int hdrBytes)) break;
-                        readInCluster += hdrBytes;
-                        if (cid == 0x1F43B675) // Next Cluster encountered inside unknown-size Cluster
-                        {
-                            ProcessCluster(s, csz);
-                            return;
-                        }
-                        if (cid == 0xE7) // Cluster Timestamp
-                        {
-                            byte[] tsBytes = ReadElementPayload(s, csz, 16);
-                            readInCluster += tsBytes.Length;
-                            clusterTs = ReadBigEndianUint(tsBytes);
-                        }
-                        else if (cid == 0xA3) // SimpleBlock
-                        {
-                            byte[] blk = ReadElementPayload(s, csz, 8 * 1024 * 1024);
-                            readInCluster += blk.Length;
-                            HandleBlock(blk, clusterTs);
-                        }
-                        else if (cid == 0xA0) // BlockGroup
-                        {
-                            byte[] grp = ReadElementPayload(s, csz, 8 * 1024 * 1024);
-                            readInCluster += grp.Length;
-                            int gp = 0;
-                            while (gp < grp.Length)
-                            {
-                                if (!TryReadElementHeaderSpan(grp, ref gp, out uint gid, out ulong gsz)) break;
-                                if (gid == 0xA1 && gp + (int)gsz <= grp.Length)
-                                    HandleBlock(grp.AsSpan(gp, (int)gsz), clusterTs);
-                                gp += (int)gsz;
-                            }
-                        }
-                        else
-                        {
-                            if (csz == ulong.MaxValue) break;
-                            SkipBytes(s, (long)csz);
-                            readInCluster += (long)csz;
-                        }
-                    }
-                }
-
-                long streamStartOffset = seekClusterFileOffset >= 0
-                    ? seekClusterFileOffset
-                    : (scan.FirstClusterFileOffset >= 0 ? scan.FirstClusterFileOffset : 0);
-
-                if (streamStartOffset >= 0)
-                {
-                    using var mediaStream = source.OpenStreamAt(streamStartOffset);
-                    while (TryReadElementHeader(mediaStream, out uint nid, out ulong nsz))
-                    {
-                        if (nid == 0x1F43B675) ProcessCluster(mediaStream, nsz);
-                        else if (nsz == ulong.MaxValue) break;
-                        else SkipBytes(mediaStream, (long)nsz);
-                    }
-                }
-
-                if (decoder != null)
-                {
-                    pcmScratch.Clear();
-                    decoder.Flush(pcmScratch, out int decCh, out int decSr);
-                    if (pcmScratch.Count > 0)
-                    {
-                        resampler.ReconfigureIfChanged(decSr, decCh);
-                        int frames = pcmScratch.Count / Math.Max(1, decCh);
-                        resampler.PushInterleavedShorts(System.Runtime.InteropServices.CollectionsMarshalShim.AsSpan(pcmScratch), frames, frame960 =>
+                        resampler.Flush(frame960 =>
                         {
                             byte[][] subs = encoder.EncodeFrame512(frame960);
                             fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
                             totalAudioTus++;
                         });
+                        FlushFragment();
                     }
                 }
-
-                resampler.Flush(frame960 =>
+                finally
                 {
-                    byte[][] subs = encoder.EncodeFrame512(frame960);
-                    fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
-                    totalAudioTus++;
-                });
-                FlushFragment();
+                    decoder?.Dispose();
+                }
+
+                return new SourceRemuxSummary(
+                    true, "mkv", videoTrack?.CodecId, audioTrack.CodecId,
+                    audioTrack.Channels, (int)Math.Round(audioTrack.SamplingFrequency),
+                    totalVideo, totalAudioTus, outBytes, null, decoderBackend);
             }
             finally
             {
-                decoder?.Dispose();
+                singlePassStream?.Dispose();
             }
-
-            return new SourceRemuxSummary(
-                true, "mkv", videoTrack?.CodecId, audioTrack.CodecId,
-                audioTrack.Channels, (int)Math.Round(audioTrack.SamplingFrequency),
-                totalVideo, totalAudioTus, outBytes, null, decoderBackend);
         }
 
         private static bool TryUnpackFirstFrameForTrack(ReadOnlySpan<byte> blockData, MkvTrackInfo track, out byte[]? frame)
@@ -1070,11 +1163,11 @@ namespace SpatialBridge
             ushort w = width > 0 ? width : (ushort)1920;
             ushort h = height > 0 ? height : (ushort)1080;
             if (codecId == "V_MPEG4/ISO/AVC")
-                return new Fmp4VideoTrackConfig("avc1", "avcC", codecPrivate, w, h, 1000);
+                return new Fmp4VideoTrackConfig("avc1", "avcC", codecPrivate, w, h, MkvVideoTimescale);
             if (codecId == "V_MPEGH/ISO/HEVC")
-                return new Fmp4VideoTrackConfig("hvc1", "hvcC", codecPrivate, w, h, 1000);
+                return new Fmp4VideoTrackConfig("hvc1", "hvcC", codecPrivate, w, h, MkvVideoTimescale);
             if (codecId == "V_AV1")
-                return new Fmp4VideoTrackConfig("av01", "av1C", codecPrivate, w, h, 1000);
+                return new Fmp4VideoTrackConfig("av01", "av1C", codecPrivate, w, h, MkvVideoTimescale);
             return null;
         }
 

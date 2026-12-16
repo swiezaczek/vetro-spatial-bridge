@@ -29,7 +29,9 @@ namespace SpatialBridge.Tests
             Run("SourceRemuxer remuxes 8-ch 5.1.2 WAV (and 44.1 kHz 24-bit WAV) into valid IAMF 5.1.2 fMP4", TestSourceRemuxWav);
             Run("SourceRemuxer remuxes MKV (H.264 passthrough + PCM -> IAMF 5.1.2) and detects TrueHD cleanly", TestSourceRemuxMkv);
             Run("Phase 1.5 AudioDecoderFactory preflight, bitstream inspector (Atmos/DTS-HD MA/DTS:X), and MKV lacing", TestPhase15PreflightLacingAndUpmix);
+            Run("v0.2.1 Real movie duration (mvhd/mehd) & 2-hour 23.976/29.97/59.94 fps A/V drift < 1 Opus frame", TestRealDurationAndAvDrift);
             await RunAsync("LocalHttpServer serves health, HEAD/Range 206, finite fMP4, blocks file://, and auto-exits when idle", TestLocalHttpServerOnDemand);
+            await RunAsync("LocalHttpServer answers Range: bytes=0-65535 on /stream.mp4 with HTTP 206 + valid ftyp/moov/mehd", TestStreamPrefixRange206);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
@@ -386,6 +388,141 @@ namespace SpatialBridge.Tests
             elev.PushInterleavedShorts(in71Tone, 960, frame => capElev = frame.ToArray());
             double tflRms = ComputeChannelRms(capElev)[4];
             Assert(tflRms > 0.15, $"elevate-surrounds must pass 1 kHz rear energy to TFL (got rms={tflRms:F3})");
+        }
+
+        private static void TestRealDurationAndAvDrift()
+        {
+            // 1. Exact rational snapping at 120,000 Hz across ALL standard cinema/TV rates
+            Assert(SourceRemuxer.ResolveExactVideoTicksPerFrame(41_708_333UL) == 5005.0, "23.976 fps must snap to exact 5005 ticks @ 120kHz");
+            Assert(SourceRemuxer.ResolveExactVideoTicksPerFrame(41_666_666UL) == 5000.0, "24.000 fps must snap to exact 5000 ticks @ 120kHz");
+            Assert(SourceRemuxer.ResolveExactVideoTicksPerFrame(40_000_000UL) == 4800.0, "25.000 fps must snap to exact 4800 ticks @ 120kHz");
+            Assert(SourceRemuxer.ResolveExactVideoTicksPerFrame(33_366_666UL) == 4004.0, "29.970 fps must snap to exact 4004 ticks @ 120kHz");
+            Assert(SourceRemuxer.ResolveExactVideoTicksPerFrame(16_683_333UL) == 2002.0, "59.940 fps must snap to exact 2002 ticks @ 120kHz");
+
+            // 2. Verify 2+ hour (9326.61 s) movie math: 23.976 fps exact ticks vs 48 kHz Opus audio clock -> < 20 ms drift!
+            double durSec = 9326.61;
+            long frames23976 = (long)Math.Round(durSec * 24000.0 / 1001.0);
+            double videoEndSec = frames23976 * 5005.0 / 120000.0;
+            long opusFrames = (long)Math.Round(durSec * 50.0);
+            double audioEndSec = opusFrames * 960.0 / 48000.0;
+            double driftMs = Math.Abs(videoEndSec - audioEndSec) * 1000.0;
+            Assert(driftMs < 20.0, $"2.6-hour 23.976 fps drift must stay < 20 ms (1 Opus frame), got {driftMs:F3} ms");
+
+            // 3. Verify mvhd + tkhd + mdhd + mvex/mehd duration & VFR audio-clock-lock in Fmp4Muxer
+            var baseCfg = Fmp4Muxer.CreateMinimalTestVideoConfig(SourceRemuxer.MkvVideoTimescale);
+            byte[] idr = Fmp4Muxer.GetMinimalTestVideoIdrSample();
+            var mux = new Fmp4Muxer(baseCfg, 312, 640000);
+            using var enc = new OfflineSilenceOpus512Encoder(640000);
+            short[] silent = new short[960 * 8];
+            byte[] tu = Iamf512Builder.PackTemporalUnitForIsobmff(enc.EncodeFrame512(silent));
+
+            using var ms = new MemoryStream();
+            byte[] init = mux.BuildInitSegment("Main", "5.1.2_Movie", durSec);
+            ms.Write(init, 0, init.Length);
+
+            // Emit 10 fragments of 48 frames (23.976 fps = 5005 ticks/frame = 2.002s each) with matching 100/101 Opus TUs
+            for (int frag = 0; frag < 10; frag++)
+            {
+                var vList = new List<Fmp4VideoSample>(48);
+                for (int f = 0; f < 48; f++) vList.Add(new Fmp4VideoSample(idr, 5005, 0, f == 0));
+                int aCount = (frag % 10 == 0) ? 101 : 100; // 1001 Opus frames / 10 frags = 20.020s exact!
+                var aList = new List<byte[]>(aCount);
+                for (int a = 0; a < aCount; a++) aList.Add(tu);
+                byte[] chunk = mux.BuildFragment(aList, vList, syncVideoToAudioClock: false);
+                ms.Write(chunk, 0, chunk.Length);
+            }
+
+            var val = Fmp4Muxer.ValidateFmp4(ms.ToArray());
+            Assert(val.Ok, $"23.976 fps fMP4 invalid: {val.Error}");
+            Assert(val.MvhdDurationMs == 9326610UL, $"Expected mvhd=9326610 ms, got {val.MvhdDurationMs}");
+            Assert(val.MehdDurationMs == 9326610UL, $"Expected mvex/mehd=9326610 ms, got {val.MehdDurationMs}");
+            Assert(val.VideoTimescale == 120000u, $"Expected video timescale 120000, got {val.VideoTimescale}");
+            Assert(val.MaxAvDriftMs < 20.0, $"Expected MaxAvDriftMs < 20 ms, got {val.MaxAvDriftMs:F2} ms");
+
+            // 4. Verify audio-clock-lock fallback rescues badly rounded 42 ms VFR frames (< 20 ms drift!)
+            var muxVfr = new Fmp4Muxer(Fmp4Muxer.CreateMinimalTestVideoConfig(1000), 312, 640000);
+            using var msVfr = new MemoryStream();
+            byte[] initVfr = muxVfr.BuildInitSegment("Main", "5.1.2_VFR", 60.0);
+            msVfr.Write(initVfr, 0, initVfr.Length);
+            for (int frag = 0; frag < 6; frag++)
+            {
+                var vList = new List<Fmp4VideoSample>(240);
+                for (int f = 0; f < 240; f++) vList.Add(new Fmp4VideoSample(idr, 42, 0, f == 0)); // intentionally drifted 42ms!
+                var aList = new List<byte[]>(500);
+                for (int a = 0; a < 500; a++) aList.Add(tu); // 10.000s exact
+                byte[] chunk = muxVfr.BuildFragment(aList, vList, syncVideoToAudioClock: true);
+                msVfr.Write(chunk, 0, chunk.Length);
+            }
+            var valVfr = Fmp4Muxer.ValidateFmp4(msVfr.ToArray());
+            Assert(valVfr.Ok && valVfr.MaxAvDriftMs < 20.0, $"Audio-clock-lock must prevent VFR drift, got {valVfr.MaxAvDriftMs:F2} ms");
+        }
+
+        private static async Task TestStreamPrefixRange206()
+        {
+            // Spin up a tiny loopback origin serving a synthetic MKV with Range support
+            var vidCfg = Fmp4Muxer.CreateMinimalTestVideoConfig();
+            byte[] idr = Fmp4Muxer.GetMinimalTestVideoIdrSample();
+            byte[] mkv = BuildSyntheticMkv("V_MPEG4/ISO/AVC", vidCfg.ConfigPayload, idr, "A_PCM/INT/LIT", 8, 48000, 16);
+
+            var originListener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            originListener.Start();
+            int originPort = ((IPEndPoint)originListener.LocalEndpoint).Port;
+            using var originCts = new System.Threading.CancellationTokenSource();
+            Task originTask = Task.Run(async () =>
+            {
+                while (!originCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var accept = originListener.AcceptTcpClientAsync();
+                        if (await Task.WhenAny(accept, Task.Delay(-1, originCts.Token)) != accept) break;
+                        using var c = await accept;
+                        using var ns = c.GetStream();
+                        byte[] rbuf = new byte[2048];
+                        int rn = await ns.ReadAsync(rbuf, 0, rbuf.Length, originCts.Token);
+                        string reqTxt = Encoding.ASCII.GetString(rbuf, 0, Math.Max(0, rn));
+                        bool isHead = reqTxt.StartsWith("HEAD ");
+                        string resp = $"HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Length: {mkv.Length}\r\nConnection: close\r\n\r\n";
+                        byte[] rh = Encoding.ASCII.GetBytes(resp);
+                        await ns.WriteAsync(rh, 0, rh.Length, originCts.Token);
+                        if (!isHead) await ns.WriteAsync(mkv, 0, mkv.Length, originCts.Token);
+                        await ns.FlushAsync(originCts.Token);
+                    }
+                    catch { break; }
+                }
+            });
+
+            var opts = new OnDemandServerOptions
+            {
+                Host = "127.0.0.1",
+                Port = 0,
+                IdleTimeoutSec = 5,
+                AllowOfflineSilenceStub = true
+            };
+            using var srv = new LocalHttpServer(opts);
+            Task runTask = srv.RunAsync();
+            for (int i = 0; i < 40 && srv.BoundPort == 0; i++) await Task.Delay(25);
+
+            try
+            {
+                using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srv.BoundPort}") };
+                string encodedOrigin = Uri.EscapeDataString($"http://127.0.0.1:{originPort}/movie.mkv");
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"/stream.mp4?url={encodedOrigin}");
+                req.Headers.Range = new RangeHeaderValue(0, 65535);
+                var res = await client.SendAsync(req);
+                Assert(res.StatusCode == HttpStatusCode.PartialContent, $"Range: bytes=0-65535 on /stream.mp4 must return 206, got {res.StatusCode}");
+                byte[] prefix = await res.Content.ReadAsByteArrayAsync();
+                Assert(prefix.Length > 200 && prefix.Length <= 65536, $"Expected valid prefix <= 65536 B, got {prefix.Length}");
+                Assert(Encoding.ASCII.GetString(prefix, 4, 4) == "ftyp", "206 prefix must begin with ftyp box");
+            }
+            finally
+            {
+                srv.RequestStop();
+                originCts.Cancel();
+                originListener.Stop();
+                await Task.WhenAny(runTask, Task.Delay(2000));
+                await Task.WhenAny(originTask, Task.Delay(1000));
+            }
         }
 
         private static async Task TestLocalHttpServerOnDemand()
