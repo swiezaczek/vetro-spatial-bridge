@@ -1,0 +1,512 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Threading.Tasks;
+using SpatialBridge;
+
+namespace SpatialBridge.Tests
+{
+    internal static class Program
+    {
+        private static int _passed;
+        private static int _failed;
+
+        public static async Task<int> Main()
+        {
+            Run("CpuInfo parses S95H /proc/cpuinfo (4x Cortex-A76, no nproc) and falls back cleanly", TestCpuInfo);
+            Run("LocalAddressGuard allows loopback + TV own LAN IP (Tizen 9+ WRT) and blocks external peers", TestLocalAddressGuard);
+            Run("NativeOpus.Preflight handles missing libopus gracefully without crash", TestOpusPreflightGraceful);
+            Run("OpusMultistreamSplitter RFC 6716 Appendix B round-trip (codes 0/1/2/3, CBR/VBR, padding, 2-byte lengths)", TestOpusMultistreamSplitter);
+            Run("Iamf512Builder produces S95H-verified dual-layout (stereo + 5.1.2) iacb descriptor OBUs", TestIamf512Iacb);
+            Run("ChannelId512Generator produces exact 8-channel isolation (FL..TFR, 0 crosstalk)", TestChannelId512Isolation);
+            Run("Fmp4Muxer builds valid video+IAMF and audio-only IAMF fMP4 passing ValidateFmp4", TestFmp4Muxer);
+            Run("Fmp4Muxer.ValidateFmp4 accepts live S95H-verified reference fMP4 clip if present", TestValidateS95hReferenceClip);
+            Run("SourceRemuxer remuxes 8-ch 5.1.2 WAV (and 44.1 kHz 24-bit WAV) into valid IAMF 5.1.2 fMP4", TestSourceRemuxWav);
+            Run("SourceRemuxer remuxes MKV (H.264 passthrough + PCM -> IAMF 5.1.2) and detects TrueHD cleanly", TestSourceRemuxMkv);
+            await RunAsync("LocalHttpServer serves health, HEAD/Range 206, finite fMP4, blocks file://, and auto-exits when idle", TestLocalHttpServerOnDemand);
+
+            Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
+            return _failed == 0 ? 0 : 1;
+        }
+
+        private static void Run(string name, Action fn)
+        {
+            try
+            {
+                fn();
+                _passed++;
+                Console.WriteLine($"[PASS] {name}");
+            }
+            catch (Exception ex)
+            {
+                _failed++;
+                Console.Error.WriteLine($"[FAIL] {name}: {ex}");
+            }
+        }
+
+        private static async Task RunAsync(string name, Func<Task> fn)
+        {
+            try
+            {
+                await fn();
+                _passed++;
+                Console.WriteLine($"[PASS] {name}");
+            }
+            catch (Exception ex)
+            {
+                _failed++;
+                Console.Error.WriteLine($"[FAIL] {name}: {ex}");
+            }
+        }
+
+        private static void Assert(bool cond, string msg)
+        {
+            if (!cond) throw new Exception("Assertion failed: " + msg);
+        }
+
+        private static void TestCpuInfo()
+        {
+            string tmp = Path.Combine(Path.GetTempPath(), $"s95h_cpuinfo_{Guid.NewGuid():N}.txt");
+            try
+            {
+                File.WriteAllText(tmp,
+                    "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 asimddp\nCPU part\t: 0xd0b\n\n" +
+                    "processor\t: 1\nCPU part\t: 0xd0b\n\n" +
+                    "processor\t: 2\nCPU part\t: 0xd0b\n\n" +
+                    "processor\t: 3\nCPU part\t: 0xd0b\n");
+                var info = CpuInfo.Read(tmp);
+                Assert(info.Cores == 4, $"Expected 4 cores, got {info.Cores}");
+                Assert(info.Source == "proc-cpuinfo", $"Expected proc-cpuinfo, got {info.Source}");
+                Assert(info.Model != null && info.Model.Contains("Cortex-A76"), $"Expected Cortex-A76 model, got {info.Model}");
+                Assert(info.Features != null && info.Features.Contains("asimddp"), "Expected asimddp feature");
+            }
+            finally
+            {
+                if (File.Exists(tmp)) File.Delete(tmp);
+            }
+
+            var fallback = CpuInfo.Read(Path.Combine(Path.GetTempPath(), "nonexistent_cpuinfo_xyz"));
+            Assert(fallback.Cores >= 1, "Fallback core count must be >= 1");
+            Assert(fallback.Source == "environment", $"Expected environment fallback, got {fallback.Source}");
+        }
+
+        private static void TestLocalAddressGuard()
+        {
+            var own = new[] { IPAddress.Parse("192.0.2.42"), IPAddress.Parse("fe80::1234") };
+            Assert(LocalAddressGuard.IsLocal(IPAddress.Parse("127.0.0.1"), own), "127.0.0.1 must be local");
+            Assert(LocalAddressGuard.IsLocal(IPAddress.Parse("127.42.0.9"), own), "127.0.0.0/8 must be local");
+            Assert(LocalAddressGuard.IsLocal(IPAddress.IPv6Loopback, own), "::1 must be local");
+            Assert(LocalAddressGuard.IsLocal(IPAddress.Parse("::ffff:127.0.0.1"), own), "::ffff:127.0.0.1 must be local");
+            Assert(LocalAddressGuard.IsLocal(IPAddress.Parse("192.0.2.42"), own), "TV own LAN IP must be local (Tizen 9+ WRT)");
+            Assert(LocalAddressGuard.IsLocal(IPAddress.Parse("::ffff:192.0.2.42"), own), "::ffff:TV LAN IP must be local");
+            Assert(!LocalAddressGuard.IsLocal(IPAddress.Parse("192.0.2.99"), own), "Other LAN peer must be rejected");
+            Assert(!LocalAddressGuard.IsLocal(IPAddress.Parse("198.51.100.10"), own), "External peer must be rejected");
+            Assert(!LocalAddressGuard.IsLocal(null, own), "null IP must be rejected");
+        }
+
+        private static void TestOpusPreflightGraceful()
+        {
+            var res = NativeOpus.Preflight(640);
+            if (res.OpusAvailable)
+            {
+                Assert(res.TrialSubstreams == 5, $"Expected 5 trial substreams, got {res.TrialSubstreams}");
+                Assert(res.TrialEncodedBytes >= 15, "Expected non-empty trial encoded Opus bytes");
+                Assert(res.LookaheadSamples > 0, "Expected positive lookahead");
+            }
+            else
+            {
+                Assert(!string.IsNullOrWhiteSpace(res.OpusError), "Missing libopus must report a clear error");
+            }
+        }
+
+        private static void TestOpusMultistreamSplitter()
+        {
+            // Substream 0: code 0, short payload (2 bytes)
+            byte[] s0 = { 0xFC, 0xFF, 0xFE };
+            // Substream 1: code 0, 2-byte length (310 bytes payload)
+            byte[] s1 = new byte[1 + 310];
+            s1[0] = 0xFC;
+            for (int i = 1; i < s1.Length; i++) s1[i] = (byte)(i & 0xFF);
+            // Substream 2: code 2 (2 frames, different lengths: len0=12, len1=260)
+            var s2List = new List<byte> { 0xFE }; // code 2
+            OpusMultistreamSplitter.WriteOpusFrameLength(s2List, 12);
+            for (int i = 0; i < 12; i++) s2List.Add((byte)(0xA0 + i));
+            for (int i = 0; i < 260; i++) s2List.Add((byte)(0x30 + (i % 40)));
+            byte[] s2 = s2List.ToArray();
+            // Substream 3: code 3 VBR with multi-byte padding (3 frames: 5, 255, 9 + 260 padding bytes)
+            var s3List = new List<byte> { 0xFB, 0xC3 }; // code 3, vbr=1, pad=1, M=3
+            s3List.Add(255); s3List.Add(6); // pad = 254 + 6 = 260 bytes
+            OpusMultistreamSplitter.WriteOpusFrameLength(s3List, 5);
+            OpusMultistreamSplitter.WriteOpusFrameLength(s3List, 255);
+            for (int i = 0; i < 5 + 255 + 9; i++) s3List.Add((byte)(0x11 + (i % 73)));
+            for (int i = 0; i < 260; i++) s3List.Add(0);
+            byte[] s3 = s3List.ToArray();
+            // Substream 4 (final, standard framing): code 1 (2 equal 16-byte frames)
+            byte[] s4 = new byte[1 + 32];
+            s4[0] = 0xF9;
+            for (int i = 1; i < s4.Length; i++) s4[i] = (byte)(0x55 ^ i);
+
+            byte[] packed = OpusMultistreamSplitter.PackMultistream(new[] { s0, s1, s2, s3, s4 });
+            byte[][] split = OpusMultistreamSplitter.Split(packed, 5);
+
+            Assert(split.Length == 5, "Must split into 5 substreams");
+            Assert(split[0].SequenceEqual(s0), "Substream 0 mismatch");
+            Assert(split[1].SequenceEqual(s1), "Substream 1 (2-byte len) mismatch");
+            Assert(split[2].SequenceEqual(s2), "Substream 2 (code 2) mismatch");
+            Assert(split[3].SequenceEqual(s3), "Substream 3 (code 3 VBR+pad) mismatch");
+            Assert(split[4].SequenceEqual(s4), "Substream 4 (final code 1) mismatch");
+
+            // Also verify Code 3 CBR with padding
+            var cbrList = new List<byte> { 0xFF, 0x42, 0x04 }; // code 3, vbr=0, pad=1, M=2, pad=4
+            for (int i = 0; i < 2 * 10; i++) cbrList.Add((byte)(0x70 + i));
+            cbrList.AddRange(new byte[4]);
+            byte[] cbr = cbrList.ToArray();
+            byte[] packed2 = OpusMultistreamSplitter.PackMultistream(new[] { cbr, s0 });
+            byte[][] split2 = OpusMultistreamSplitter.Split(packed2, 2);
+            Assert(split2[0].SequenceEqual(cbr), "Code 3 CBR+pad mismatch");
+            Assert(split2[1].SequenceEqual(s0), "Trailing subpacket mismatch");
+
+            // Verify truncated packet throws cleanly
+            bool threw = false;
+            try { OpusMultistreamSplitter.Split(packed.AsSpan(0, 5), 5); }
+            catch (InvalidDataException) { threw = true; }
+            Assert(threw, "Truncated multistream packet must throw InvalidDataException");
+        }
+
+        private static void TestIamf512Iacb()
+        {
+            byte[] iacb = Iamf512Builder.BuildIacbPayload(312, "Main", "5.1.2_Channel_ID");
+            var val = Iamf512Builder.ValidateIacbPayload(iacb);
+            Assert(val.Ok, $"Expected valid iacb, got error: {val.Error}");
+            Assert(val.ConfigurationVersion == 1, "iacb version must be 1");
+            Assert(val.IaCode == "iamf", "ia_code must be 'iamf'");
+            Assert(val.CodecId == "Opus", "codec_id must be 'Opus'");
+            Assert(val.SamplesPerFrame == 960, "samples_per_frame must be 960");
+            Assert(val.SampleRateHz == 48000, "sample_rate must be 48000");
+            Assert(val.PreSkipSamples == 312, "pre_skip must be 312");
+            Assert(val.LoudspeakerLayout == 3, "loudspeaker_layout must be 3 (5.1.2)");
+            Assert(val.Substreams == 5 && val.CoupledSubstreams == 3, "5 substreams / 3 coupled required");
+            Assert(val.MixSoundSystems.SequenceEqual(new[] { 0, 2 }), "Dual layout [0 (stereo), 2 (5.1.2)] required");
+        }
+
+        private static void TestChannelId512Isolation()
+        {
+            short[] frame = new short[ChannelId512Generator.FrameSamples * ChannelId512Generator.Channels];
+
+            // Check intro chime at 0.8s -> only FL (0) & FR (1) active
+            ChannelId512Generator.FillFrame(frame, (long)(0.8 * 48000), 18.0, false);
+            double[] introRms = ComputeChannelRms(frame);
+            Assert(introRms[0] > 0.05 && introRms[1] > 0.05, "Intro chime must excite FL and FR");
+            for (int c = 2; c < 8; c++)
+                Assert(introRms[c] == 0.0, $"Intro chime channel {c} must be exact 0");
+
+            // Check every single one of the 8 channel slots
+            foreach (var slot in ChannelId512Generator.Slots)
+            {
+                double tCenter = 2.0 + slot.SlotIndex * 2.0 + 0.30; // inside first pulse
+                ChannelId512Generator.FillFrame(frame, (long)(tCenter * 48000), 18.0, false);
+                double[] rms = ComputeChannelRms(frame);
+                double activeDb = 20.0 * Math.Log10(Math.Max(1e-12, rms[slot.IamfChannelIndex]));
+                Assert(activeDb > -18.0, $"Slot {slot.Code} too quiet ({activeDb:F1} dBFS)");
+                for (int c = 0; c < 8; c++)
+                {
+                    if (c == slot.IamfChannelIndex) continue;
+                    Assert(rms[c] == 0.0, $"Slot {slot.Code} leaked into channel {c} (rms={rms[c]})");
+                }
+            }
+
+            // Check looping wraps at 18.0s -> 18.8s matches 0.8s intro chime
+            ChannelId512Generator.FillFrame(frame, (long)(18.8 * 48000), 18.0, loop: true);
+            double[] loopRms = ComputeChannelRms(frame);
+            Assert(loopRms[0] > 0.05 && loopRms[1] > 0.05 && loopRms[4] == 0.0, "Looped frame must wrap cleanly");
+        }
+
+        private static double[] ComputeChannelRms(short[] interleaved8Ch)
+        {
+            int frames = interleaved8Ch.Length / 8;
+            double[] sq = new double[8];
+            for (int f = 0; f < frames; f++)
+            {
+                int b = f * 8;
+                for (int c = 0; c < 8; c++)
+                {
+                    double v = interleaved8Ch[b + c] / 32768.0;
+                    sq[c] += v * v;
+                }
+            }
+            for (int c = 0; c < 8; c++) sq[c] = Math.Sqrt(sq[c] / frames);
+            return sq;
+        }
+
+        private static void TestFmp4Muxer()
+        {
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+
+            byte[] avClip = LocalHttpServer.GenerateFiniteTest512Fmp4(enc, durationSec: 4, includeVideo: true);
+            var vAv = Fmp4Muxer.ValidateFmp4(avClip);
+            Assert(vAv.Ok, $"Video+IAMF fMP4 invalid: {vAv.Error}");
+            Assert(vAv.HasVideoTrack && vAv.VideoFourCc == "avc1", "Expected avc1 video track");
+            Assert(vAv.HasIamfTrack && vAv.Iacb != null && vAv.Iacb.Ok, "Expected valid IAMF track");
+            Assert(vAv.MoofCount == 4 && vAv.MdatCount == 4, $"Expected 4 fragments, got {vAv.MoofCount}/{vAv.MdatCount}");
+            Assert(vAv.AudioTemporalUnits == 200, $"Expected 200 TUs (4s @ 50/s), got {vAv.AudioTemporalUnits}");
+            Assert(vAv.VideoSamples == 4, $"Expected 4 video keyframes, got {vAv.VideoSamples}");
+
+            byte[] audioOnly = LocalHttpServer.GenerateFiniteTest512Fmp4(enc, durationSec: 3, includeVideo: false);
+            var vAo = Fmp4Muxer.ValidateFmp4(audioOnly);
+            Assert(vAo.Ok, $"Audio-only IAMF fMP4 invalid: {vAo.Error}");
+            Assert(!vAo.HasVideoTrack, "Audio-only clip must not have video track");
+            Assert(vAo.AudioTemporalUnits == 150, $"Expected 150 TUs, got {vAo.AudioTemporalUnits}");
+        }
+
+        private static void TestValidateS95hReferenceClip()
+        {
+            string refPath = @"E:\tmp\vab-spatial-tester-kit\vab-512-iamf-channel-id-fmp4.mp4";
+            if (!File.Exists(refPath))
+            {
+                Console.WriteLine("  (reference clip not present on disk, skipping optional check)");
+                return;
+            }
+            byte[] bytes = File.ReadAllBytes(refPath);
+            var val = Fmp4Muxer.ValidateFmp4(bytes);
+            Assert(val.Ok, $"Validator must accept real S95H-verified fMP4 clip, got: {val.Error}");
+            Assert(val.HasIamfTrack && val.Iacb != null && val.Iacb.MixSoundSystems.SequenceEqual(new[] { 0, 2 }), "Expected dual-layout [0,2]");
+            Assert(val.AudioTemporalUnits >= 890, $"Expected ~900 TUs in 18s ref clip, got {val.AudioTemporalUnits}");
+        }
+
+        private static void TestSourceRemuxWav()
+        {
+            // Build an 8-ch 48 kHz 16-bit WAVE_FORMAT_EXTENSIBLE (5.1.2 mask 0x503F) WAV in RAM (1.0 second = 48000 frames)
+            byte[] wav512 = BuildSyntheticWav(sampleRate: 48000, channels: 8, bitsPerSample: 16, durationFrames: 48000, channelMask: 0x0000503Fu);
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+            using var msIn = new MemoryStream(wav512);
+            using var msOut = new MemoryStream();
+            var sum = SourceRemuxer.RemuxToIamf512Fmp4(msIn, msOut, enc, "direct");
+            Assert(sum.Ok && sum.Container == "wav" && sum.AudioTemporalUnitsMuxed == 50, $"Unexpected WAV remux summary: {sum}");
+            var val = Fmp4Muxer.ValidateFmp4(msOut.ToArray());
+            Assert(val.Ok && val.AudioTemporalUnits == 50, $"Remuxed WAV fMP4 invalid: {val.Error}");
+
+            // Also verify 44.1 kHz 24-bit 6-ch WAV resampling + elevate-surrounds upmix
+            byte[] wav51 = BuildSyntheticWav(sampleRate: 44100, channels: 6, bitsPerSample: 24, durationFrames: 22050, channelMask: 0x0000003Fu);
+            using var msIn2 = new MemoryStream(wav51);
+            using var msOut2 = new MemoryStream();
+            var sum2 = SourceRemuxer.RemuxToIamf512Fmp4(msIn2, msOut2, enc, "elevate-surrounds");
+            Assert(sum2.Ok && sum2.AudioTemporalUnitsMuxed >= 24 && sum2.AudioTemporalUnitsMuxed <= 26, $"Expected ~25 TUs for 0.5s 44.1kHz WAV, got {sum2.AudioTemporalUnitsMuxed}");
+            var val2 = Fmp4Muxer.ValidateFmp4(msOut2.ToArray());
+            Assert(val2.Ok, $"Resampled WAV fMP4 invalid: {val2.Error}");
+        }
+
+        private static void TestSourceRemuxMkv()
+        {
+            // 1. Minimal MKV with H.264 video passthrough + 8-ch PCM audio -> IAMF 5.1.2 fMP4
+            var vidCfg = Fmp4Muxer.CreateMinimalTestVideoConfig();
+            byte[] idr = Fmp4Muxer.GetMinimalTestVideoIdrSample();
+            byte[] mkvOk = BuildSyntheticMkv("V_MPEG4/ISO/AVC", vidCfg.ConfigPayload, idr, "A_PCM/INT/LIT", 8, 48000, 16);
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+            using var msIn = new MemoryStream(mkvOk);
+            using var msOut = new MemoryStream();
+            var sum = SourceRemuxer.RemuxToIamf512Fmp4(msIn, msOut, enc, "direct");
+            Assert(sum.Ok && sum.Container == "mkv" && sum.VideoCodec == "V_MPEG4/ISO/AVC", $"Unexpected MKV summary: {sum}");
+            Assert(sum.VideoFramesMuxed == 2 && sum.AudioTemporalUnitsMuxed >= 2, $"Expected >=2 frames/TUs, got v={sum.VideoFramesMuxed} a={sum.AudioTemporalUnitsMuxed}");
+            var val = Fmp4Muxer.ValidateFmp4(msOut.ToArray());
+            Assert(val.Ok && val.HasVideoTrack && val.VideoFourCc == "avc1" && val.HasIamfTrack, $"Remuxed MKV fMP4 invalid: {val.Error}");
+
+            // 2. MKV with A_TRUEHD -> clean UnsupportedAudioCodecException with structured metadata
+            byte[] mkvThd = BuildSyntheticMkv("V_MPEG4/ISO/AVC", vidCfg.ConfigPayload, idr, "A_TRUEHD", 8, 48000, 24);
+            bool caughtThd = false;
+            try
+            {
+                using var msIn2 = new MemoryStream(mkvThd);
+                using var msOut2 = new MemoryStream();
+                SourceRemuxer.RemuxToIamf512Fmp4(msIn2, msOut2, enc, "direct");
+            }
+            catch (UnsupportedAudioCodecException uex)
+            {
+                caughtThd = uex.DetectedCodec == "A_TRUEHD" && uex.Container == "mkv" && uex.Channels == 8;
+            }
+            Assert(caughtThd, "Expected UnsupportedAudioCodecException for A_TRUEHD track");
+        }
+
+        private static async Task TestLocalHttpServerOnDemand()
+        {
+            var opts = new OnDemandServerOptions
+            {
+                Host = "127.0.0.1",
+                Port = 0, // ephemeral port
+                IdleTimeoutSec = 2,
+                BitrateKbps = 640,
+                TestDurationSec = 6,
+                IncludeTestVideo = true,
+                AllowOfflineSilenceStub = true
+            };
+
+            using var srv = new LocalHttpServer(opts);
+            Task runTask = srv.RunAsync();
+
+            // Wait until bound
+            for (int i = 0; i < 40 && srv.BoundPort == 0; i++) await Task.Delay(25);
+            Assert(srv.BoundPort > 0, "Server must bind ephemeral port");
+
+            using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srv.BoundPort}") };
+
+            // 1. /internal/health
+            var hRes = await client.GetAsync("/internal/health");
+            Assert(hRes.StatusCode == HttpStatusCode.OK, "Health must return 200");
+            string hText = await hRes.Content.ReadAsStringAsync();
+            Assert(hText.Contains("\"ok\":true"), $"Unexpected health payload: {hText}");
+
+            // 2. HEAD /test-512.mp4
+            using var headReq = new HttpRequestMessage(HttpMethod.Head, "/test-512.mp4?duration=6");
+            var headRes = await client.SendAsync(headReq);
+            Assert(headRes.StatusCode == HttpStatusCode.OK, "HEAD must return 200");
+            Assert(headRes.Content.Headers.ContentType?.MediaType == "video/mp4", "Content-Type must be video/mp4");
+            Assert(headRes.Content.Headers.ContentLength > 1000, "Content-Length must be > 1000");
+
+            // 3. Range 206 Partial Content
+            using var rangeReq = new HttpRequestMessage(HttpMethod.Get, "/test-512.mp4?duration=6");
+            rangeReq.Headers.Range = new RangeHeaderValue(0, 31);
+            var rangeRes = await client.SendAsync(rangeReq);
+            Assert(rangeRes.StatusCode == HttpStatusCode.PartialContent, $"Expected 206, got {rangeRes.StatusCode}");
+            byte[] first32 = await rangeRes.Content.ReadAsByteArrayAsync();
+            Assert(first32.Length == 32 && Encoding.ASCII.GetString(first32, 4, 4) == "ftyp", "Range 0-31 must be ftyp box");
+
+            // 4. Full GET /test-512.mp4?duration=6
+            byte[] fullClip = await client.GetByteArrayAsync("/test-512.mp4?duration=6");
+            var val = Fmp4Muxer.ValidateFmp4(fullClip);
+            Assert(val.Ok && val.AudioTemporalUnits == 300, $"HTTP /test-512.mp4 invalid: {val.Error}");
+
+            // 5. Reject file:// URL on /stream.mp4
+            var badRes = await client.GetAsync("/stream.mp4?url=file%3A%2F%2F%2Fetc%2Fpasswd");
+            Assert(badRes.StatusCode == HttpStatusCode.BadRequest, $"file:// URL must return 400, got {badRes.StatusCode}");
+
+            // 6. Idle auto-exit (on-demand 0 MB RAM guarantee!)
+            Task completed = await Task.WhenAny(runTask, Task.Delay(5000));
+            Assert(completed == runTask, "On-demand server MUST exit automatically after IdleTimeoutSec=2s with 0 active streams");
+        }
+
+        private static byte[] BuildSyntheticWav(int sampleRate, int channels, int bitsPerSample, int durationFrames, uint channelMask)
+        {
+            int bps = bitsPerSample / 8;
+            uint dataBytes = (uint)(durationFrames * channels * bps);
+            using var ms = new MemoryStream((int)(68 + dataBytes));
+            using var bw = new BinaryWriter(ms, Encoding.ASCII, leaveOpen: true);
+            bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+            bw.Write(60u + dataBytes);
+            bw.Write(Encoding.ASCII.GetBytes("WAVE"));
+            bw.Write(Encoding.ASCII.GetBytes("fmt "));
+            bw.Write(40u);
+            bw.Write((ushort)0xFFFE);
+            bw.Write((ushort)channels);
+            bw.Write((uint)sampleRate);
+            bw.Write((uint)(sampleRate * channels * bps));
+            bw.Write((ushort)(channels * bps));
+            bw.Write((ushort)bitsPerSample);
+            bw.Write((ushort)22);
+            bw.Write((ushort)bitsPerSample);
+            bw.Write(channelMask);
+            bw.Write(new byte[] { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 });
+            bw.Write(Encoding.ASCII.GetBytes("data"));
+            bw.Write(dataBytes);
+            bw.Write(new byte[dataBytes]);
+            return ms.ToArray();
+        }
+
+        private static byte[] BuildSyntheticMkv(
+            string videoCodec, byte[] videoCodecPrivate, byte[] videoFrame,
+            string audioCodec, int audioCh, int audioRate, int audioBitDepth)
+        {
+            byte[] EbmlElem(byte[] id, byte[] payload)
+            {
+                using var m = new MemoryStream();
+                m.Write(id, 0, id.Length);
+                int len = payload.Length;
+                if (len < 127)
+                {
+                    m.WriteByte((byte)(0x80 | len));
+                }
+                else if (len < 16383)
+                {
+                    m.WriteByte((byte)(0x40 | (len >> 8)));
+                    m.WriteByte((byte)(len & 0xFF));
+                }
+                else
+                {
+                    m.WriteByte((byte)(0x20 | (len >> 16)));
+                    m.WriteByte((byte)((len >> 8) & 0xFF));
+                    m.WriteByte((byte)(len & 0xFF));
+                }
+                m.Write(payload, 0, payload.Length);
+                return m.ToArray();
+            }
+
+            byte[] Concat(params byte[][] parts)
+            {
+                int total = parts.Sum(p => p.Length);
+                byte[] res = new byte[total];
+                int off = 0;
+                foreach (var p in parts) { Buffer.BlockCopy(p, 0, res, off, p.Length); off += p.Length; }
+                return res;
+            }
+
+            byte[] Float32BE(float v) { byte[] b = BitConverter.GetBytes(v); Array.Reverse(b); return b; }
+
+            byte[] ebmlHdr = EbmlElem(new byte[] { 0x1A, 0x45, 0xDF, 0xA3 },
+                EbmlElem(new byte[] { 0x42, 0x82 }, Encoding.ASCII.GetBytes("matroska")));
+
+            byte[] info = EbmlElem(new byte[] { 0x15, 0x49, 0xA9, 0x66 },
+                EbmlElem(new byte[] { 0x2A, 0xD7, 0xB1 }, new byte[] { 0x0F, 0x42, 0x40 })); // 1_000_000 ns
+
+            byte[] vTrack = EbmlElem(new byte[] { 0xAE }, Concat(
+                EbmlElem(new byte[] { 0xD7 }, new byte[] { 1 }),
+                EbmlElem(new byte[] { 0x83 }, new byte[] { 1 }),
+                EbmlElem(new byte[] { 0x86 }, Encoding.ASCII.GetBytes(videoCodec)),
+                EbmlElem(new byte[] { 0x63, 0xA2 }, videoCodecPrivate),
+                EbmlElem(new byte[] { 0xE0 }, Concat(
+                    EbmlElem(new byte[] { 0xB0 }, new byte[] { 0x02, 0x80 }), // 640
+                    EbmlElem(new byte[] { 0xBA }, new byte[] { 0x01, 0x68 })  // 360
+                ))
+            ));
+
+            byte[] aTrack = EbmlElem(new byte[] { 0xAE }, Concat(
+                EbmlElem(new byte[] { 0xD7 }, new byte[] { 2 }),
+                EbmlElem(new byte[] { 0x83 }, new byte[] { 2 }),
+                EbmlElem(new byte[] { 0x86 }, Encoding.ASCII.GetBytes(audioCodec)),
+                EbmlElem(new byte[] { 0xE1 }, Concat(
+                    EbmlElem(new byte[] { 0xB5 }, Float32BE(audioRate)),
+                    EbmlElem(new byte[] { 0x9F }, new byte[] { (byte)audioCh }),
+                    EbmlElem(new byte[] { 0x62, 0x64 }, new byte[] { (byte)audioBitDepth })
+                ))
+            ));
+
+            byte[] tracks = EbmlElem(new byte[] { 0x16, 0x54, 0xAE, 0x6B }, Concat(vTrack, aTrack));
+
+            byte[] MakeSimpleBlock(byte trackNum, short relTs, bool keyframe, byte[] payload)
+            {
+                byte[] blk = new byte[4 + payload.Length];
+                blk[0] = (byte)(0x80 | trackNum);
+                blk[1] = (byte)(relTs >> 8);
+                blk[2] = (byte)(relTs & 0xFF);
+                blk[3] = keyframe ? (byte)0x80 : (byte)0x00;
+                Buffer.BlockCopy(payload, 0, blk, 4, payload.Length);
+                return EbmlElem(new byte[] { 0xA3 }, blk);
+            }
+
+            // 960 samples * 8 ch * 2 B = 15360 B per audio block
+            byte[] pcmFrame = new byte[960 * audioCh * (audioBitDepth / 8)];
+            byte[] cluster = EbmlElem(new byte[] { 0x1F, 0x43, 0xB6, 0x75 }, Concat(
+                EbmlElem(new byte[] { 0xE7 }, new byte[] { 0 }),
+                MakeSimpleBlock(1, 0, true, videoFrame),
+                MakeSimpleBlock(2, 0, true, pcmFrame),
+                MakeSimpleBlock(1, 40, true, videoFrame),
+                MakeSimpleBlock(2, 20, true, pcmFrame)
+            ));
+
+            byte[] seg = EbmlElem(new byte[] { 0x18, 0x53, 0x80, 0x67 }, Concat(info, tracks, cluster));
+            return Concat(ebmlHdr, seg);
+        }
+    }
+}

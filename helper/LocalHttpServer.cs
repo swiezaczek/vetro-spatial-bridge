@@ -1,0 +1,676 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace SpatialBridge
+{
+    internal sealed class OnDemandServerOptions
+    {
+        public string Host { get; set; } = "127.0.0.1";
+        public int Port { get; set; } = 47623;
+        public int IdleTimeoutSec { get; set; } = 15;
+        public int BitrateKbps { get; set; } = 640;
+        public int TestDurationSec { get; set; } = 18;
+        public bool IncludeTestVideo { get; set; } = true;
+        public string UpmixMode { get; set; } = "direct";
+        public string? StatusFilePath { get; set; }
+        public bool AllowOfflineSilenceStub { get; set; } = false;
+    }
+
+    /// <summary>
+    /// On-demand, 100% RAM-only HTTP/1.1 streaming server for 5.1.2 IAMF_OPUS fMP4.
+    /// Enforces LocalAddressGuard.IsLocal() on every connection and automatically exits
+    /// once active streams drop to 0 for IdleTimeoutSec (0 MB RAM / 0% CPU at idle).
+    /// </summary>
+    internal sealed class LocalHttpServer : IDisposable
+    {
+        private static readonly HttpClient UpstreamHttp = new HttpClient
+        {
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
+        private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = false
+        };
+
+        private readonly OnDemandServerOptions _opts;
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private readonly object _cacheLock = new object();
+        private byte[]? _cachedTestClip;
+        private string? _cachedTestKey;
+
+        private int _activeRequests;
+        private int _totalServed;
+        private long _lastActivityTicks;
+        private int _boundPort;
+
+        public int BoundPort => _boundPort;
+
+        public LocalHttpServer(OnDemandServerOptions opts)
+        {
+            _opts = opts;
+            IPAddress bindAddr = string.Equals(opts.Host, "0.0.0.0", StringComparison.Ordinal)
+                ? IPAddress.Any
+                : IPAddress.Parse(opts.Host);
+            _listener = new TcpListener(bindAddr, opts.Port);
+            _lastActivityTicks = DateTime.UtcNow.Ticks;
+        }
+
+        public async Task RunAsync(CancellationToken externalCt = default)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, externalCt);
+            _listener.Start();
+            _boundPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            TouchActivity();
+            WriteStatusFile("active");
+
+            var idleTask = RunIdleWatchdogAsync(linked.Token);
+            try
+            {
+                while (!linked.Token.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try
+                    {
+                        var acceptTask = _listener.AcceptTcpClientAsync();
+                        var completed = await Task.WhenAny(acceptTask, Task.Delay(Timeout.Infinite, linked.Token));
+                        if (completed != acceptTask) break;
+                        client = await acceptTask;
+                    }
+                    catch (ObjectDisposedException) { break; }
+                    catch (SocketException) when (linked.Token.IsCancellationRequested) { break; }
+
+                    _ = Task.Run(() => HandleClientAsync(client, linked.Token));
+                }
+            }
+            finally
+            {
+                try { _listener.Stop(); } catch { }
+                _cts.Cancel();
+                try { await idleTask; } catch { }
+                WriteStatusFile("stopped");
+            }
+        }
+
+        public void RequestStop()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+        }
+
+        private void TouchActivity()
+        {
+            Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
+        }
+
+        private async Task RunIdleWatchdogAsync(CancellationToken ct)
+        {
+            int timeoutSec = Math.Clamp(_opts.IdleTimeoutSec, 2, 300);
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
+                if (Volatile.Read(ref _activeRequests) > 0)
+                {
+                    TouchActivity();
+                    continue;
+                }
+                long lastTicks = Interlocked.Read(ref _lastActivityTicks);
+                double idleSec = (DateTime.UtcNow.Ticks - lastTicks) / (double)TimeSpan.TicksPerSecond;
+                if (idleSec >= timeoutSec)
+                {
+                    RequestStop();
+                    break;
+                }
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+        {
+            using (client)
+            {
+                client.NoDelay = true;
+                var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                using var stream = client.GetStream();
+
+                if (!LocalAddressGuard.IsLocal(remoteIp))
+                {
+                    await WriteJsonResponseAsync(stream, 403, "Forbidden", new { ok = false, error = "local-only" }, ct);
+                    return;
+                }
+
+                var req = await ReadHttpRequestHeadAsync(stream, ct);
+                if (req == null) return;
+
+                if (req.Path == "/internal/health" || req.Path == "/health")
+                {
+                    TouchActivity();
+                    await WriteJsonResponseAsync(stream, 200, "OK", new
+                    {
+                        ok = true,
+                        pid = Compat.ProcessId,
+                        port = _boundPort,
+                        activeRequests = Volatile.Read(ref _activeRequests),
+                        totalServed = Volatile.Read(ref _totalServed),
+                        idleTimeoutSec = _opts.IdleTimeoutSec
+                    }, ct);
+                    return;
+                }
+
+                Interlocked.Increment(ref _activeRequests);
+                Interlocked.Increment(ref _totalServed);
+                TouchActivity();
+                WriteStatusFile("streaming");
+
+                try
+                {
+                    if (req.Method != "GET" && req.Method != "HEAD")
+                    {
+                        await WriteJsonResponseAsync(stream, 405, "Method Not Allowed", new { ok = false, error = "method-not-allowed" }, ct);
+                        return;
+                    }
+
+                    if (req.Path == "/test-512.mp4")
+                    {
+                        await HandleTestClipAsync(stream, req, ct);
+                    }
+                    else if (req.Path == "/live-512.mp4")
+                    {
+                        await HandleLiveStreamAsync(stream, req, ct);
+                    }
+                    else if (req.Path == "/stream.mp4")
+                    {
+                        await HandleSourceStreamAsync(stream, req, ct);
+                    }
+                    else
+                    {
+                        await WriteJsonResponseAsync(stream, 404, "Not Found", new { ok = false, error = "not-found" }, ct);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException) { }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        await WriteJsonResponseAsync(stream, 500, "Internal Server Error", new { ok = false, error = ex.Message }, ct);
+                    }
+                    catch { }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeRequests);
+                    TouchActivity();
+                    WriteStatusFile("active");
+                }
+            }
+        }
+
+        private IOpus512Encoder CreateEncoder(int bitrateKbps)
+        {
+            int bps = Math.Clamp(bitrateKbps, 192, 1024) * 1000;
+            try
+            {
+                return new NativeOpus.NativeOpus512Encoder(bps);
+            }
+            catch (DllNotFoundException) when (_opts.AllowOfflineSilenceStub)
+            {
+                return new OfflineSilenceOpus512Encoder(bps);
+            }
+        }
+
+        private async Task HandleTestClipAsync(NetworkStream stream, ParsedHttpRequest req, CancellationToken ct)
+        {
+            int durSec = ParseQueryInt(req.Query, "duration", _opts.TestDurationSec, 6, 60);
+            int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
+            bool includeVideo = ParseQueryBool(req.Query, "video", _opts.IncludeTestVideo);
+            bool chunkedMode = ParseQueryBool(req.Query, "stream", false);
+
+            if (chunkedMode)
+            {
+                await StreamGeneratedFragmentsAsync(stream, req.Method == "HEAD", durSec, bitrateKbps, includeVideo, loop: false, ct);
+                return;
+            }
+
+            string cacheKey = $"{durSec}:{bitrateKbps}:{(includeVideo ? 1 : 0)}";
+            byte[] clip;
+            lock (_cacheLock)
+            {
+                if (_cachedTestClip != null && _cachedTestKey == cacheKey)
+                {
+                    clip = _cachedTestClip;
+                }
+                else
+                {
+                    using var enc = CreateEncoder(bitrateKbps);
+                    clip = GenerateFiniteTest512Fmp4(enc, durSec, includeVideo);
+                    _cachedTestClip = clip;
+                    _cachedTestKey = cacheKey;
+                }
+            }
+
+            // Full HTTP Range support (206 Partial Content) for Samsung AVPlay / PlusPlayer probing & seeking
+            long totalLen = clip.Length;
+            long start = 0, end = totalLen - 1;
+            bool isPartial = false;
+
+            if (req.Headers.TryGetValue("range", out string? rangeVal) && TryParseSingleByteRange(rangeVal, totalLen, out long rs, out long re))
+            {
+                start = rs;
+                end = re;
+                isPartial = true;
+            }
+
+            long sendLen = end - start + 1;
+            var sb = new StringBuilder(256);
+            sb.Append(isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
+            sb.Append("Content-Type: video/mp4\r\n");
+            sb.Append("Accept-Ranges: bytes\r\n");
+            sb.Append("Cache-Control: no-store\r\n");
+            sb.Append("X-Spatial-Codec: IAMF_OPUS\r\n");
+            sb.Append("X-Spatial-Layout: dual(stereo+5.1.2)\r\n");
+            if (isPartial)
+                sb.Append($"Content-Range: bytes {start}-{end}/{totalLen}\r\n");
+            sb.Append($"Content-Length: {sendLen}\r\n");
+            sb.Append("Connection: close\r\n\r\n");
+
+            byte[] hdr = Encoding.ASCII.GetBytes(sb.ToString());
+            await stream.WriteAsync(hdr, 0, hdr.Length, ct);
+            if (req.Method != "HEAD")
+            {
+                await stream.WriteAsync(clip, (int)start, (int)sendLen, ct);
+            }
+            await stream.FlushAsync(ct);
+        }
+
+        private async Task HandleLiveStreamAsync(NetworkStream stream, ParsedHttpRequest req, CancellationToken ct)
+        {
+            int durSec = ParseQueryInt(req.Query, "duration", _opts.TestDurationSec, 6, 60);
+            int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
+            bool includeVideo = ParseQueryBool(req.Query, "video", _opts.IncludeTestVideo);
+            await StreamGeneratedFragmentsAsync(stream, req.Method == "HEAD", durSec, bitrateKbps, includeVideo, loop: true, ct);
+        }
+
+        private async Task StreamGeneratedFragmentsAsync(
+            NetworkStream stream,
+            bool headOnly,
+            int cycleDurationSec,
+            int bitrateKbps,
+            bool includeVideo,
+            bool loop,
+            CancellationToken ct)
+        {
+            using var enc = CreateEncoder(bitrateKbps);
+            var videoCfg = includeVideo ? Fmp4Muxer.CreateMinimalTestVideoConfig(1000) : null;
+            var muxer = new Fmp4Muxer(videoCfg, (ushort)enc.PreSkipSamples, (uint)enc.BitrateBps);
+
+            string hdr = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: video/mp4\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "X-Spatial-Codec: IAMF_OPUS\r\n" +
+                "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
+                "Connection: close\r\n\r\n";
+            byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+            await stream.WriteAsync(hdrBytes, 0, hdrBytes.Length, ct);
+            if (headOnly) { await stream.FlushAsync(ct); return; }
+
+            byte[] init = muxer.BuildInitSegment("Main", "5.1.2_Channel_ID");
+            await WriteChunkAsync(stream, init, ct);
+
+            short[] pcm = new short[ChannelId512Generator.FrameSamples * ChannelId512Generator.Channels];
+            byte[]? idr = includeVideo ? Fmp4Muxer.GetMinimalTestVideoIdrSample() : null;
+            var tus = new List<byte[]>(50);
+            var vids = includeVideo ? new List<Fmp4VideoSample>(1) : null;
+
+            long totalFrames = loop ? long.MaxValue : (long)cycleDurationSec * 50L;
+            long frameIdx = 0;
+
+            while (frameIdx < totalFrames && !ct.IsCancellationRequested)
+            {
+                tus.Clear();
+                vids?.Clear();
+                int batch = (int)Math.Min(50, totalFrames - frameIdx);
+                for (int i = 0; i < batch; i++)
+                {
+                    ChannelId512Generator.FillFrame(pcm, (frameIdx + i) * ChannelId512Generator.FrameSamples, cycleDurationSec, loop);
+                    byte[][] subs = enc.EncodeFrame512(pcm);
+                    tus.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                }
+                if (includeVideo && idr != null && vids != null)
+                {
+                    vids.Add(new Fmp4VideoSample(idr, (uint)(batch * 20), 0, true));
+                }
+
+                byte[] frag = muxer.BuildFragment(tus, vids);
+                await WriteChunkAsync(stream, frag, ct);
+                TouchActivity();
+                frameIdx += batch;
+
+                if (loop)
+                    await Task.Delay(500, ct); // Gentle pacing for continuous live stream
+            }
+
+            await WriteFinalChunkAsync(stream, ct);
+        }
+
+        private async Task HandleSourceStreamAsync(NetworkStream stream, ParsedHttpRequest req, CancellationToken ct)
+        {
+            if (!req.Query.TryGetValue("url", out string? srcUrl) || string.IsNullOrWhiteSpace(srcUrl))
+            {
+                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { ok = false, error = "missing-url" }, ct);
+                return;
+            }
+            if (!Uri.TryCreate(srcUrl, UriKind.Absolute, out Uri? uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { ok = false, error = "only-http-https-supported" }, ct);
+                return;
+            }
+
+            int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
+            string upmix = req.Query.TryGetValue("upmix", out string? um) && !string.IsNullOrWhiteSpace(um) ? um : _opts.UpmixMode;
+
+            using var upReq = new HttpRequestMessage(HttpMethod.Get, uri);
+            using var upRes = await UpstreamHttp.SendAsync(upReq, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!upRes.IsSuccessStatusCode)
+            {
+                await WriteJsonResponseAsync(stream, 502, "Bad Gateway", new { ok = false, error = $"upstream-http-{(int)upRes.StatusCode}" }, ct);
+                return;
+            }
+
+            using var enc = CreateEncoder(bitrateKbps);
+            using var upStream = await upRes.Content.ReadAsStreamAsync();
+
+            // Buffer initial segment / validate container + codec before sending 200 OK headers
+            using var chunkedOut = new ChunkedHttpBridgeStream(stream, ct);
+            try
+            {
+                SourceRemuxer.RemuxToIamf512Fmp4(upStream, chunkedOut, enc, upmix);
+                await chunkedOut.CompleteAsync();
+            }
+            catch (UnsupportedAudioCodecException uex) when (!chunkedOut.HeadersSent)
+            {
+                await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", new
+                {
+                    ok = false,
+                    error = "codec-decoder-phase2-pending",
+                    container = uex.Container,
+                    detectedCodec = uex.DetectedCodec,
+                    channels = uex.Channels,
+                    detail = uex.Message
+                }, ct);
+            }
+            catch (Exception ex) when (!chunkedOut.HeadersSent)
+            {
+                await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", new
+                {
+                    ok = false,
+                    error = "remux-failed",
+                    detail = ex.Message
+                }, ct);
+            }
+        }
+
+        public static byte[] GenerateFiniteTest512Fmp4(IOpus512Encoder encoder, int durationSec = 18, bool includeVideo = true)
+        {
+            durationSec = Math.Clamp(durationSec, 2, 60);
+            var videoCfg = includeVideo ? Fmp4Muxer.CreateMinimalTestVideoConfig(1000) : null;
+            var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps);
+            byte[]? idr = includeVideo ? Fmp4Muxer.GetMinimalTestVideoIdrSample() : null;
+
+            using var ms = new MemoryStream(durationSec * 96 * 1024);
+            byte[] init = muxer.BuildInitSegment("Main", "5.1.2_Channel_ID");
+            ms.Write(init, 0, init.Length);
+
+            short[] pcm = new short[ChannelId512Generator.FrameSamples * ChannelId512Generator.Channels];
+            var tus = new List<byte[]>(50);
+            var vids = includeVideo ? new List<Fmp4VideoSample>(1) : null;
+            int totalFrames = durationSec * 50; // 50 x 20 ms = 1 s
+
+            for (int f = 0; f < totalFrames; f += 50)
+            {
+                tus.Clear();
+                vids?.Clear();
+                int batch = Math.Min(50, totalFrames - f);
+                for (int i = 0; i < batch; i++)
+                {
+                    ChannelId512Generator.FillFrame(pcm, (long)(f + i) * ChannelId512Generator.FrameSamples, durationSec, loop: false);
+                    byte[][] subs = encoder.EncodeFrame512(pcm);
+                    tus.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                }
+                if (includeVideo && idr != null && vids != null)
+                {
+                    vids.Add(new Fmp4VideoSample(idr, (uint)(batch * 20), 0, true));
+                }
+                byte[] frag = muxer.BuildFragment(tus, vids);
+                ms.Write(frag, 0, frag.Length);
+            }
+            return ms.ToArray();
+        }
+
+        private void WriteStatusFile(string state)
+        {
+            if (string.IsNullOrWhiteSpace(_opts.StatusFilePath)) return;
+            try
+            {
+                string? dir = Path.GetDirectoryName(_opts.StatusFilePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string json = JsonSerializer.Serialize(new
+                {
+                    state,
+                    pid = Compat.ProcessId,
+                    port = _boundPort,
+                    activeRequests = Volatile.Read(ref _activeRequests),
+                    totalServed = Volatile.Read(ref _totalServed),
+                    bitrateKbps = _opts.BitrateKbps,
+                    idleTimeoutSec = _opts.IdleTimeoutSec,
+                    updatedUtc = DateTime.UtcNow.ToString("o")
+                }, JsonOpts);
+                string tmp = _opts.StatusFilePath + ".tmp";
+                File.WriteAllText(tmp, json + "\n", Encoding.UTF8);
+                File.Move(tmp, _opts.StatusFilePath, overwrite: true);
+            }
+            catch { }
+        }
+
+        private static async Task WriteChunkAsync(Stream s, byte[] data, CancellationToken ct)
+        {
+            if (data.Length == 0) return;
+            byte[] lenHdr = Encoding.ASCII.GetBytes(data.Length.ToString("x") + "\r\n");
+            await s.WriteAsync(lenHdr, 0, lenHdr.Length, ct);
+            await s.WriteAsync(data, 0, data.Length, ct);
+            await s.WriteAsync(new byte[] { (byte)'\r', (byte)'\n' }, 0, 2, ct);
+            await s.FlushAsync(ct);
+        }
+
+        private static async Task WriteFinalChunkAsync(Stream s, CancellationToken ct)
+        {
+            byte[] fin = Encoding.ASCII.GetBytes("0\r\n\r\n");
+            await s.WriteAsync(fin, 0, fin.Length, ct);
+            await s.FlushAsync(ct);
+        }
+
+        private static async Task WriteJsonResponseAsync(Stream s, int code, string reason, object payload, CancellationToken ct)
+        {
+            byte[] body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, JsonOpts) + "\n");
+            string hdr = $"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+            byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+            await s.WriteAsync(hdrBytes, 0, hdrBytes.Length, ct);
+            await s.WriteAsync(body, 0, body.Length, ct);
+            await s.FlushAsync(ct);
+        }
+
+        private sealed class ChunkedHttpBridgeStream : Stream
+        {
+            private readonly NetworkStream _net;
+            private readonly CancellationToken _ct;
+            public bool HeadersSent { get; private set; }
+
+            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct)
+            {
+                _net = net;
+                _ct = ct;
+            }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() => _net.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (count <= 0) return;
+                EnsureHeaders();
+                byte[] lenHdr = Encoding.ASCII.GetBytes(count.ToString("x") + "\r\n");
+                _net.Write(lenHdr, 0, lenHdr.Length);
+                _net.Write(buffer, offset, count);
+                _net.WriteByte((byte)'\r');
+                _net.WriteByte((byte)'\n');
+                _net.Flush();
+            }
+
+            private void EnsureHeaders()
+            {
+                if (HeadersSent) return;
+                HeadersSent = true;
+                byte[] hdr = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nConnection: close\r\n\r\n");
+                _net.Write(hdr, 0, hdr.Length);
+            }
+
+            public async Task CompleteAsync()
+            {
+                if (!HeadersSent) return;
+                await WriteFinalChunkAsync(_net, _ct);
+            }
+        }
+
+        private sealed record ParsedHttpRequest(string Method, string Path, Dictionary<string, string> Query, Dictionary<string, string> Headers);
+
+        private static async Task<ParsedHttpRequest?> ReadHttpRequestHeadAsync(NetworkStream s, CancellationToken ct)
+        {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int headerEnd = -1;
+
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+            while (total < buf.Length)
+            {
+                int n = await s.ReadAsync(buf, total, buf.Length - total, readCts.Token);
+                if (n <= 0) break;
+                total += n;
+                for (int i = Math.Max(0, total - n - 3); i <= total - 4; i++)
+                {
+                    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+                    {
+                        headerEnd = i;
+                        break;
+                    }
+                }
+                if (headerEnd >= 0) break;
+            }
+            if (headerEnd < 0) return null;
+
+            string text = Encoding.ASCII.GetString(buf, 0, headerEnd);
+            string[] lines = text.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length == 0) return null;
+            string[] reqLine = lines[0].Split(' ');
+            if (reqLine.Length < 2) return null;
+
+            string method = reqLine[0].ToUpperInvariant();
+            string rawTarget = reqLine[1];
+            string pathOnly = rawTarget;
+            var query = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            int qIdx = rawTarget.IndexOf('?');
+            if (qIdx >= 0)
+            {
+                pathOnly = rawTarget.Substring(0, qIdx);
+                string qs = rawTarget.Substring(qIdx + 1);
+                foreach (string pair in qs.Split('&'))
+                {
+                    if (string.IsNullOrEmpty(pair)) continue;
+                    int eq = pair.IndexOf('=');
+                    if (eq < 0) query[Uri.UnescapeDataString(pair)] = "";
+                    else query[Uri.UnescapeDataString(pair.Substring(0, eq))] = Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
+                }
+            }
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int c = lines[i].IndexOf(':');
+                if (c > 0) headers[lines[i].Substring(0, c).Trim()] = lines[i].Substring(c + 1).Trim();
+            }
+
+            return new ParsedHttpRequest(method, pathOnly, query, headers);
+        }
+
+        private static bool TryParseSingleByteRange(string header, long totalLen, out long start, out long end)
+        {
+            start = 0; end = totalLen - 1;
+            if (string.IsNullOrWhiteSpace(header) || !header.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return false;
+            string spec = header.Substring(6).Trim();
+            int comma = spec.IndexOf(',');
+            if (comma >= 0) spec = spec.Substring(0, comma).Trim();
+            int dash = spec.IndexOf('-');
+            if (dash < 0) return false;
+            string sPart = spec.Substring(0, dash).Trim();
+            string ePart = spec.Substring(dash + 1).Trim();
+
+            if (sPart.Length == 0)
+            {
+                if (!long.TryParse(ePart, out long suffix) || suffix <= 0) return false;
+                start = Math.Max(0, totalLen - suffix);
+                end = totalLen - 1;
+                return true;
+            }
+            if (!long.TryParse(sPart, out start) || start < 0 || start >= totalLen) return false;
+            if (ePart.Length == 0)
+            {
+                end = totalLen - 1;
+                return true;
+            }
+            if (!long.TryParse(ePart, out end) || end < start) return false;
+            if (end >= totalLen) end = totalLen - 1;
+            return true;
+        }
+
+        private static int ParseQueryInt(Dictionary<string, string> q, string key, int fallback, int min, int max)
+        {
+            if (q.TryGetValue(key, out string? v) && int.TryParse(v, out int parsed))
+                return Math.Clamp(parsed, min, max);
+            return fallback;
+        }
+
+        private static bool ParseQueryBool(Dictionary<string, string> q, string key, bool fallback)
+        {
+            if (!q.TryGetValue(key, out string? v)) return fallback;
+            if (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+            if (v == "0" || v.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+            return fallback;
+        }
+
+        public void Dispose()
+        {
+            RequestStop();
+            _cts.Dispose();
+        }
+    }
+}
