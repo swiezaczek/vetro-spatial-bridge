@@ -130,7 +130,7 @@ var chain = Promise.resolve();
 
 chain = chain.then(function () {
     return runTest('All shard JS files parse cleanly as strict ES5 via vm.Script (Node 4.4.3 safe)', function () {
-        var files = ['index.js', 'config.js', 'address.js', 'helper-manager.js', 'diagnostics.js', 'ui.js'];
+        var files = ['index.js', 'config.js', 'address.js', 'pp-whitelist.js', 'helper-manager.js', 'diagnostics.js', 'ui.js'];
         for (var i = 0; i < files.length; i++) {
             var src = fs.readFileSync(path.join(__dirname, files[i]), 'utf8');
             new vm.Script(src, { filename: files[i] });
@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.2.2-beta.1');
+        assert.strictEqual(m.version, '0.3.0-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -443,13 +443,13 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.2.2-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.3.0-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
         assert.ok(res.filesBytes < 524288, 'payload < 524288 (' + res.filesBytes + ')');
         assert.ok(res.bundleBytes < 528384, 'bundle < 528384 (' + res.bundleBytes + ')');
-        assert.ok(res.bundleBytes < 200000, 'Phase 1.5 bundle stays super lean (< 200 KB, actual ' + res.bundleBytes + ' B)');
+        assert.ok(res.bundleBytes < 300000, 'Phase 1.5 + 2b bundle stays lean (< 300 KB, actual ' + res.bundleBytes + ' B)');
         assert.strictEqual(res.sha256.length, 64);
     });
 });
@@ -561,6 +561,107 @@ chain = chain.then(function () {
         } finally {
             try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
         }
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('v0.3.0 Phase 2b pp-whitelist.js transforms S95H plusplayer_whitelist_conf.ini & builds safe ExecStopPost', function () {
+        var pp = require('./pp-whitelist.js');
+        var s95hStock = '{\n  "version": "local5.5.01",\n  "pp_allow_all_HLS_apps": true,\n  "pp_allow_all_DASH_apps": true,\n  "pp_allow_all_SS_apps": true,\n  "pp_allow_all_HTTP_apps": true,\n  "pp_allowed_app_list": "{GbQ1mLoJZJ.ipla,}",\n  "pp_blocked_app_list": "{}"\n}\n';
+        var x = pp.transformWhitelistJson(s95hStock);
+        assert.strictEqual(x.originalAllowHttp, true);
+        var parsed = JSON.parse(x.source);
+        assert.strictEqual(parsed.pp_allow_all_HTTP_apps, false);
+        assert.strictEqual(parsed.pp_allow_all_HLS_apps, true);
+        assert.notStrictEqual(x.stockSha256, x.patchedSha256);
+
+        var st = pp.parseStatusOutput('PP_PATH=/etc/multimedia/models/plusplayer_whitelist_conf.ini\nPP_MOUNTED=0\nPP_JSON_BEGIN\n' + s95hStock + 'PP_JSON_END\n');
+        assert.strictEqual(st.available, true);
+        assert.strictEqual(st.path, '/etc/multimedia/models/plusplayer_whitelist_conf.ini');
+        assert.strictEqual(st.mounted, false);
+        assert.strictEqual(st.isStock, true);
+        assert.strictEqual(st.ppAllowAllHttpApps, true);
+
+        var stopPost = pp.buildExecStopPostSnippet('');
+        assert.ok(stopPost.indexOf('"') < 0 && stopPost.indexOf("'") < 0 && stopPost.indexOf('\\') < 0,
+            'ExecStopPost snippet must be quote-free & backslash-free: ' + stopPost);
+        assert.ok(stopPost.indexOf('/etc/multimedia/models') >= 0, 'ExecStopPost must include S95H /etc/multimedia/models');
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('v0.3.0 Phase 2b System-Wide API enforces audio-bridge coexistence guard and clean enable/disable lifecycle', function () {
+        var cfgStore = { enabled: false, systemWideMode: false, listenPort: 47622, helperPort: 47623 };
+        var audioState = 'active';
+        var cmds = [];
+        var mockExec = function (cmd) {
+            cmds.push(cmd);
+            if (cmd.indexOf('AUDIO=') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: 'UNIT=inactive\nAUDIO=' + audioState + ' AUDIO_PID=' + (audioState === 'active' ? 999 : 0) + ' AUDIO_MNT=0\nSTAGED=1\n' });
+            }
+            if (cmd.indexOf('--verify-system-wide') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"isStock":true,"isPatched":false,"otaSupported":true,"musePid":512,"firmwareId":"s95h-tizen9-0090","message":"stock-clean"}\n' });
+            }
+            if (cmd.indexOf('--restore-system-wide') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"appliedPatches":10,"message":"restored-stock"}\n' });
+            }
+            if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: 'PP_PATH=/etc/multimedia/models/plusplayer_whitelist_conf.ini\nPP_MOUNTED=0\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":true}\nPP_JSON_END\n' });
+            }
+            return Promise.resolve({ exit_code: 0, stdout: 'OK\n' });
+        };
+        var plugin = createPlugin({
+            dir: __dirname,
+            execute: mockExec,
+            probeHealth: function () {
+                return Promise.resolve({ ok: true, statusCode: 200, body: { ok: true, systemWide: { patch: { ok: true, appliedPatches: 10, firmwareId: 's95h-tizen9-0090' } } } });
+            },
+            config: {
+                get: function () { return cfgStore; },
+                set: function (v) { cfgStore = v; }
+            }
+        });
+
+        function callRoute(method, sub, body) {
+            return new Promise(function (resolve) {
+                var req = new EventEmitter();
+                req.method = method;
+                req.url = '/' + sub;
+                var out = { code: 0, body: '' };
+                var res = {
+                    writableEnded: false,
+                    finished: false,
+                    writeHead: function (c) { out.code = c; },
+                    end: function (b) { out.body = String(b || ''); res.finished = true; resolve(out); }
+                };
+                plugin.route(req, res, sub);
+                if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body), 'utf8'));
+                req.emit('end');
+            });
+        }
+
+        return callRoute('POST', 'system-wide/enable', { systemWidePpWhitelist: true }).then(function (r1) {
+            assert.strictEqual(r1.code, 400);
+            assert.ok(r1.body.indexOf('audio-bridge-active-conflict') >= 0, 'Expected coexistence conflict, got: ' + r1.body);
+            assert.strictEqual(cfgStore.systemWideMode, false);
+
+            audioState = 'inactive';
+            cmds = [];
+            return callRoute('POST', 'system-wide/enable', { systemWidePpWhitelist: true, systemWideAllSw: false });
+        }).then(function (r2) {
+            assert.strictEqual(r2.code, 200, 'Enable failed: ' + r2.body);
+            assert.strictEqual(cfgStore.systemWideMode, true);
+            assert.ok(cmds.some(function (c) { return c.indexOf('--system-wide') >= 0 && c.indexOf('ExecStopPost=') >= 0; }), 'Expected systemd-run --system-wide with ExecStopPost');
+            assert.ok(cmds.some(function (c) { return c.indexOf('mount --bind /tmp/vetro-spatial-bridge-pp-whitelist.ini') >= 0; }), 'Expected pp-whitelist RAM bind-mount');
+
+            cmds = [];
+            return callRoute('POST', 'system-wide/disable', {});
+        }).then(function (r3) {
+            assert.strictEqual(r3.code, 200, 'Disable failed: ' + r3.body);
+            assert.strictEqual(cfgStore.systemWideMode, false);
+            assert.ok(cmds.some(function (c) { return c.indexOf('--restore-system-wide') >= 0; }), 'Expected --restore-system-wide');
+            assert.ok(cmds.some(function (c) { return c.indexOf('umount') >= 0; }), 'Expected pp-whitelist umount');
+        });
     });
 });
 

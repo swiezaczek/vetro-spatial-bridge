@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0-beta.1 (2026-12-16) — Phase 2b System-Wide Eclipsa Audio (S95H Opt-In) + Preserved Phase 1.5 Proxy
+
+- **Phase 2b System-Wide Eclipsa Audio for Samsung S95H (`muse-server` COW + `/dev/shm` `.NET` Opus/IAMF Sidecar):**
+  - Opt-in (`systemWideMode: false` by default, keeping `0 MB / 0%` on-demand proxy behavior untouched until explicitly enabled).
+  - Routes TrueHD / Dolby TrueHD Atmos / DTS / DTS-HD MA / DTS:X decoded by `ffdec_truehd` / `ffdec_dca` through `audioconvert -> capsfilter(S16LE) -> audioresample -> capsfilter(48k) -> identity(SpatialPadProbe) -> omx_audiodec(audio/x-iamf) -> mmaudiosink -> avocd` (`encode_type = 0x25` -> `spdif out format = 7` / `"Eclipsa Audio"`), while leaving AC-3, E-AC-3 Atmos, AAC, and YouTube IAMF 100% untouched on stock HW OMX.
+  - Lock-free `256 KiB` `/dev/shm/vetro_spatial_shm` shared-futex (`SYS_futex = 240`) RPC protocol (`SpatialShmProtocol.cs` + `SpatialShmSidecar.cs`) reusing the live-verified `/usr/lib/libopus.so.0` + `Iamf512Builder` + `PcmTo512FrameAccumulator` pipeline with clean `FlushGen`/`StreamGen` seek/track-switch reset.
+  - Self-verifying ARM32 Thumb-2 cave (`2286 B` inside S95H's single-page `2888 B` `r-xp` zero slack `0x139260..0x139da8`), fail-closed OTA SHA-256 + signature guard (`SystemWidePatcher.cs`), lazy `libgstffmpeg.so` + `muse-server` restart watcher, live probe retirement + byte-for-byte stock restore on Disable/Stop, and `ExecStopPost` safety cleanup.
+  - Reversible RAM bind-mount helper (`pp-whitelist.js`) for S95H `/etc/multimedia/models/plusplayer_whitelist_conf.ini` (`pp_allow_all_HTTP_apps = false`) so Plex, Jellyfin, and Nuvio route through `muse-server` natively.
+  - Strict coexistence guard refusing to enable System-Wide mode while `vetro-audio-bridge.service` is active, plus version-stamped tmpfs DLL staging (`version.txt`) to avoid post-upgrade cold-start delays.
+
 ## 0.2.2-beta.1 (2026-12-16) — Pause/Resume Hardening, Upstream Auto-Resume & Early-Window Range 206
 
 - **Pause/Resume Survival (Zero `socket hang up` & Zero Proxy Restarts):**

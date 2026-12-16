@@ -1414,6 +1414,17 @@ namespace SpatialBridge
                 _outPos = 0;
             }
 
+            public void Reset()
+            {
+                _outPos = 0;
+                _srcPhase = 0.0;
+                _hpfPrevInL = 0;
+                _hpfPrevOutL = 0;
+                _hpfPrevInR = 0;
+                _hpfPrevOutR = 0;
+                _outFrame.AsSpan().Clear();
+            }
+
             private void EmitMappedSample(ReadOnlySpan<short> src, Frame960Callback onFrame960)
             {
                 int dst = _outPos * 8;

@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.2.2-beta.1';
+var VERSION = '0.3.0-beta.1';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 
@@ -97,6 +97,9 @@ module.exports = function (ctx) {
     var lastError = null;
     var lastPreflight = null;
     var lastSelfTest = null;
+    var lastSystemWideVerify = null;
+    var lastSystemWideState = null;
+    var lastPpWhitelist = null;
     var lastDiagnosticReport = '';
     var lastStatus = { unitState: 'inactive', audioBridgeState: 'inactive', staged: false, helper: null };
     var proxyServer = null;
@@ -149,6 +152,7 @@ module.exports = function (ctx) {
 
     var helper = helperLib.createHelperManager({
         pluginDir: ctx.dir || __dirname,
+        version: VERSION,
         execute: ctx.execute,
         probeHealth: ctx.probeHealth,
         log: log
@@ -402,11 +406,59 @@ module.exports = function (ctx) {
         });
     }
 
+    function enableSystemWide(cfg) {
+        if (typeof ctx.execute !== 'function') {
+            return Promise.reject(new Error('exec permission unavailable'));
+        }
+        return helper.readStatus().then(function (st) {
+            lastStatus = st;
+            if (st.audioBridgeState === 'active' || st.audioBridgeState === 'activating') {
+                throw new Error('audio-bridge-active-conflict: stop vetro-audio-bridge before enabling System-Wide Eclipsa Audio');
+            }
+            return helper.runVerifySystemWide();
+        }).then(function (ver) {
+            lastSystemWideVerify = ver;
+            if (!ver || !ver.otaSupported) {
+                throw new Error('ota-unsupported: ' + String((ver && ver.message) || 'system binaries do not match S95H Phase 2b plan'));
+            }
+            var ppStep = cfg.systemWidePpWhitelist
+                ? helper.installPpWhitelist().catch(function (err) { log('pp-whitelist skipped: ' + (err && err.message || err)); return { ok: false }; })
+                : Promise.resolve({ skipped: true });
+            return ppStep;
+        }).then(function () {
+            return helper.readPpWhitelistStatus().catch(function () { return null; });
+        }).then(function (pp) {
+            lastPpWhitelist = pp;
+            return helper.startSystemWideHelper(cfg);
+        }).then(function (health) {
+            lastSystemWideState = (health && health.body && health.body.systemWide) || null;
+            log('Phase 2b System-Wide Eclipsa Audio enabled (muse-server COW + /dev/shm sidecar)');
+            return refreshLiveStatus();
+        });
+    }
+
+    function disableSystemWide() {
+        if (typeof ctx.execute !== 'function') {
+            lastSystemWideState = null;
+            return Promise.resolve(status());
+        }
+        return helper.runRestoreSystemWide().catch(function () { return null; }).then(function () {
+            return helper.stopHelper().catch(function () { return null; });
+        }).then(function () {
+            return helper.uninstallPpWhitelist().catch(function () { return null; });
+        }).then(function () {
+            lastSystemWideState = null;
+            lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
+            log('Phase 2b System-Wide Eclipsa Audio disabled & stock muse-server/whitelist restored');
+            return refreshLiveStatus();
+        });
+    }
+
     function syncRuntimeToConfig(cfg) {
-        if (!cfg.enabled) {
+        if (!cfg.enabled && !cfg.systemWideMode) {
             return stopLocalProxy().then(function () {
                 if (typeof ctx.execute === 'function') {
-                    return helper.stopHelper().catch(function () { return null; });
+                    return disableSystemWide().catch(function () { return null; });
                 }
                 return null;
             }).then(function () {
@@ -414,10 +466,12 @@ module.exports = function (ctx) {
                 return status();
             });
         }
-        return startLocalProxy(cfg.listenPort).then(function () {
-            // Non-blocking pre-stage of spatial-bridge.dll into RAM tmpfs (0 processes, 0 .NET RAM at idle)
-            // so the very first stream request skips extraction and stays well under 15 s cold start.
-            if (typeof ctx.execute === 'function' && ctx.prestageOnEnable !== false) {
+        var p = cfg.enabled ? startLocalProxy(cfg.listenPort) : stopLocalProxy();
+        return p.then(function () {
+            if (cfg.systemWideMode && typeof ctx.execute === 'function') {
+                return enableSystemWide(cfg);
+            }
+            if (typeof ctx.execute === 'function' && ctx.prestageOnEnable !== false && cfg.enabled) {
                 helper.stageBinaryInBackground();
             }
             return status();
@@ -428,9 +482,18 @@ module.exports = function (ctx) {
         if (typeof ctx.execute !== 'function') {
             return Promise.resolve(status());
         }
+        var cfg = getConfig();
         return helper.readStatus().then(function (st) {
             lastStatus = st;
-            return status();
+            var ppP = helper.readPpWhitelistStatus().catch(function () { return null; });
+            var swP = (st.unitState === 'active' && cfg.systemWideMode)
+                ? helper.probeSystemWideHealth(cfg.helperPort).catch(function () { return null; })
+                : Promise.resolve(null);
+            return Promise.all([ppP, swP]).then(function (res) {
+                if (res[0]) lastPpWhitelist = res[0];
+                if (res[1] && res[1].ok && res[1].body) lastSystemWideState = res[1].body;
+                return status();
+            });
         }, function (err) {
             lastError = String(err && err.message || err);
             return status();
@@ -440,7 +503,7 @@ module.exports = function (ctx) {
     function start() {
         running = true;
         var cfg = getConfig();
-        if (!cfg.enabled) {
+        if (!cfg.enabled && !cfg.systemWideMode) {
             log('started (disabled — 0 sockets, 0 processes, 0 MB RAM)');
             return Promise.resolve();
         }
@@ -457,6 +520,10 @@ module.exports = function (ctx) {
         return serial(function () {
             return stopLocalProxy().then(function () {
                 if (typeof ctx.execute !== 'function') return null;
+                var cfg = getConfig();
+                if (cfg.systemWideMode || lastSystemWideState) {
+                    return disableSystemWide().catch(function () { return null; });
+                }
                 return helper.stopHelper().catch(function () { return null; });
             }).then(function () {
                 lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
@@ -486,7 +553,11 @@ module.exports = function (ctx) {
             version: VERSION,
             running: running,
             enabled: cfg.enabled,
-            mode: 'on-demand',
+            mode: cfg.systemWideMode ? 'system-wide+proxy' : 'on-demand',
+            systemWideMode: cfg.systemWideMode,
+            systemWideVerify: lastSystemWideVerify,
+            systemWideState: lastSystemWideState,
+            ppWhitelist: lastPpWhitelist,
             proxyListening: proxyListening,
             listenPort: proxyPortBound || cfg.listenPort,
             helperPort: cfg.helperPort,
@@ -581,9 +652,66 @@ module.exports = function (ctx) {
         }
         if (method === 'POST' && cleanSub === 'stop-helper') {
             serial(function () {
+                var cfg = getConfig();
+                if (cfg.systemWideMode) {
+                    saveConfig({ systemWideMode: false });
+                    return disableSystemWide();
+                }
                 return helper.stopHelper().then(function (r) {
                     lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
                     return r;
+                });
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                lastError = String(err && err.message || err);
+                sendJson(res, 500, { ok: false, error: lastError });
+            });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'system-wide/enable') {
+            readJsonBody(req, MAX_BODY).then(function (body) {
+                return serial(function () {
+                    lastError = null;
+                    var patch = { systemWideMode: true };
+                    if (body && typeof body.systemWideAllSw === 'boolean') patch.systemWideAllSw = body.systemWideAllSw;
+                    if (body && typeof body.systemWidePpWhitelist === 'boolean') patch.systemWidePpWhitelist = body.systemWidePpWhitelist;
+                    var next = saveConfig(patch);
+                    return enableSystemWide(next).catch(function (err) {
+                        saveConfig({ systemWideMode: false });
+                        throw err;
+                    });
+                });
+            }).then(function (st) {
+                sendJson(res, 200, st);
+            }, function (err) {
+                lastError = String(err && err.message || err);
+                sendJson(res, 400, { ok: false, error: lastError });
+            });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'system-wide/disable') {
+            serial(function () {
+                lastError = null;
+                saveConfig({ systemWideMode: false });
+                return disableSystemWide();
+            }).then(function (st) {
+                sendJson(res, 200, st);
+            }, function (err) {
+                lastError = String(err && err.message || err);
+                sendJson(res, 500, { ok: false, error: lastError });
+            });
+            return true;
+        }
+        if (method === 'POST' && cleanSub === 'system-wide/verify') {
+            serial(function () {
+                return Promise.all([
+                    helper.runVerifySystemWide(),
+                    helper.readPpWhitelistStatus().catch(function () { return null; })
+                ]).then(function (res) {
+                    lastSystemWideVerify = res[0];
+                    lastPpWhitelist = res[1];
+                    return { ok: Boolean(res[0] && res[0].ok), verify: res[0], ppWhitelist: res[1] };
                 });
             }).then(function (r) {
                 sendJson(res, 200, r);

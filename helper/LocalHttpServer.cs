@@ -24,6 +24,8 @@ namespace SpatialBridge
         public string? StatusFilePath { get; set; }
         public bool AllowOfflineSilenceStub { get; set; } = false;
         public bool AllowFfmpegCli { get; set; } = false;
+        public bool SystemWideMode { get; set; } = false;
+        public bool SystemWideAllSw { get; set; } = false;
     }
 
     /// <summary>
@@ -60,6 +62,9 @@ namespace SpatialBridge
         private int _totalServed;
         private long _lastActivityTicks;
         private int _boundPort;
+        private SpatialShmSidecar? _sidecar;
+        private SystemWidePatchResult? _lastPatchResult;
+        private int _lastPatchedMusePid;
 
         public int BoundPort => _boundPort;
 
@@ -79,9 +84,16 @@ namespace SpatialBridge
             _listener.Start();
             _boundPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
             TouchActivity();
-            WriteStatusFile("active");
 
-            var idleTask = RunIdleWatchdogAsync(linked.Token);
+            Task? systemWideWatcher = null;
+            if (_opts.SystemWideMode)
+            {
+                StartSystemWideSidecarAndPatch();
+                systemWideWatcher = RunSystemWideWatcherAsync(linked.Token);
+            }
+            WriteStatusFile(_opts.SystemWideMode ? "system-wide" : "active");
+
+            var idleTask = _opts.SystemWideMode ? Task.CompletedTask : RunIdleWatchdogAsync(linked.Token);
             try
             {
                 while (!linked.Token.IsCancellationRequested)
@@ -105,7 +117,80 @@ namespace SpatialBridge
                 try { _listener.Stop(); } catch { }
                 _cts.Cancel();
                 try { await idleTask; } catch { }
+                if (systemWideWatcher != null)
+                {
+                    try { await systemWideWatcher; } catch { }
+                }
+                StopSystemWideAndRestore();
                 WriteStatusFile("stopped");
+            }
+        }
+
+        private void StartSystemWideSidecarAndPatch()
+        {
+            try
+            {
+                var enc = CreateEncoder(_opts.BitrateKbps);
+                _sidecar = new SpatialShmSidecar(enc, _opts.BitrateKbps, _opts.UpmixMode, ownsEncoder: true);
+                if (Compat.IsLinux())
+                {
+                    _sidecar.StartLinuxWorker(SpatialShmProtocol.DefaultShmPath);
+                    _lastPatchResult = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw);
+                    if (_lastPatchResult.Ok)
+                        _lastPatchedMusePid = _lastPatchResult.MusePid;
+                }
+                else
+                {
+                    _lastPatchResult = new SystemWidePatchResult
+                    {
+                        Ok = false,
+                        Message = "non-linux-host-sidecar-standby"
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                _lastPatchResult = new SystemWidePatchResult
+                {
+                    Ok = false,
+                    Message = "system-wide-init-error:" + ex.Message
+                };
+            }
+        }
+
+        private async Task RunSystemWideWatcherAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
+                if (!Compat.IsLinux() || _sidecar == null) continue;
+                try
+                {
+                    int pid = SystemWidePatcher.FindMuseServerPid();
+                    if (pid <= 0) continue;
+                    // Re-apply idempotently on muse-server restart OR when lazy-loaded libgstffmpeg.so appears
+                    if (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < 10)
+                    {
+                        var r = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw);
+                        _lastPatchResult = r;
+                        if (r.Ok) _lastPatchedMusePid = r.MusePid;
+                    }
+                    WriteStatusFile("system-wide");
+                }
+                catch { }
+            }
+        }
+
+        private void StopSystemWideAndRestore()
+        {
+            if (_opts.SystemWideMode && Compat.IsLinux())
+            {
+                try { SystemWidePatcher.RestoreLiveToStock(); } catch { }
+            }
+            if (_sidecar != null)
+            {
+                try { _sidecar.Dispose(); } catch { }
+                _sidecar = null;
             }
         }
 
@@ -174,7 +259,27 @@ namespace SpatialBridge
                         port = _boundPort,
                         activeRequests = Volatile.Read(ref _activeRequests),
                         totalServed = Volatile.Read(ref _totalServed),
-                        idleTimeoutSec = _opts.IdleTimeoutSec
+                        idleTimeoutSec = _opts.IdleTimeoutSec,
+                        systemWideMode = _opts.SystemWideMode,
+                        systemWide = _opts.SystemWideMode ? new
+                        {
+                            patch = _lastPatchResult,
+                            sidecar = _sidecar?.GetTelemetry()
+                        } : null
+                    }, ct);
+                    return;
+                }
+
+                if (req.Path == "/internal/system-wide-status")
+                {
+                    TouchActivity();
+                    await WriteJsonResponseAsync(stream, 200, "OK", new
+                    {
+                        ok = true,
+                        systemWideMode = _opts.SystemWideMode,
+                        systemWideAllSw = _opts.SystemWideAllSw,
+                        patch = _lastPatchResult,
+                        sidecar = _sidecar?.GetTelemetry()
                     }, ct);
                     return;
                 }

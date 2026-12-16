@@ -1,0 +1,1685 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace SpatialBridge
+{
+    public sealed class SpatialPatchSite
+    {
+        public string Label { get; set; } = "";
+        public string TargetLib { get; set; } = "";
+        public uint FileOffset { get; set; }
+        public byte[] Expected { get; set; } = Array.Empty<byte>();
+        public byte[] Replacement { get; set; } = Array.Empty<byte>();
+    }
+
+    public sealed class SpatialCaveLayout
+    {
+        public uint CaveFileOffset { get; set; }
+        public uint HdrOffset { get; set; }
+        public uint StringsOffset { get; set; }
+        public uint HookOffset { get; set; }
+        public uint DestroyOffset { get; set; }
+        public uint ProbeOffset { get; set; }
+        public int TotalBytes { get; set; }
+        public byte[] CaveBytes { get; set; } = Array.Empty<byte>();
+    }
+
+    public sealed class SpatialFirmwarePlan
+    {
+        public bool Ok { get; set; }
+        public bool OtaBlocked { get; set; }
+        public string Error { get; set; } = "";
+        public string FirmwareId { get; set; } = "";
+        public string DiscoveryMode { get; set; } = "";
+        public string MmfPath { get; set; } = SystemWidePatcher.LIB_MMF;
+        public string FfPath { get; set; } = SystemWidePatcher.LIB_FF;
+        public string MmfSha256 { get; set; } = "";
+        public string FfSha256 { get; set; } = "";
+        public uint CaveFileOffset { get; set; }
+        public uint CaveMaxBytes { get; set; }
+        public uint FunEd500FileOffset { get; set; }
+        public uint HookSiteFileOffset { get; set; }
+        public uint HookContFileOffset { get; set; }
+        public List<SpatialPatchSite> FfPatches { get; set; } = new List<SpatialPatchSite>();
+        public List<SpatialPatchSite> MmfPatches { get; set; } = new List<SpatialPatchSite>();
+    }
+
+    public sealed class SystemWidePatchResult
+    {
+        public bool Ok { get; set; }
+        public bool OtaBlocked { get; set; }
+        public int MusePid { get; set; }
+        public string FirmwareId { get; set; } = "";
+        public string DiscoveryMode { get; set; } = "";
+        public int AppliedPatches { get; set; }
+        public int CaveBytes { get; set; }
+        public string Message { get; set; } = "";
+    }
+
+    public sealed class SystemWideVerifyResult
+    {
+        public bool Ok { get; set; }
+        public bool IsStock { get; set; }
+        public bool IsPatched { get; set; }
+        public bool OtaSupported { get; set; }
+        public int MusePid { get; set; }
+        public string FirmwareId { get; set; } = "";
+        public string MmfSha256 { get; set; } = "";
+        public string FfSha256 { get; set; } = "";
+        public string Message { get; set; } = "";
+    }
+
+    /// <summary>
+    /// Phase 2b S95H System-Wide Eclipsa Audio in-RAM COW patcher for muse-server.
+    /// Routes TrueHD / DTS / DTS-HD MA / DTS:X decoded by ffdec_truehd/ffdec_dca through:
+    ///   audioconvert -> capsfilter(S16LE) -> audioresample -> capsfilter(48k)
+    ///   -> identity(SpatialPadProbe + /dev/shm .NET Opus/IAMF sidecar)
+    ///   -> omx_audiodec(audio/x-iamf) -> mmaudiosink -> avocd (Eclipsa Audio / 8ch MCH PCM).
+    /// Zero ALSA writes, zero mmpcmsink patches, zero persistent flash writes, fail-closed OTA guard.
+    /// </summary>
+    public static unsafe class SystemWidePatcher
+    {
+        public const string LIB_MMF = "/usr/lib/libmmfplayer.so.0.0.0";
+        public const string LIB_FF  = "/usr/lib/gstreamer-1.0/libgstffmpeg.so";
+
+        // Verified Samsung S95H (T-RSMFDEUC-0090, Tizen 9.0 armv7l) disk SHA-256 baselines
+        public const string S95H_MMF_SHA256 = "02f64960975fdfbe3ebeba09d9459beb99a25b2184dc8ea704bdd39bf3836636";
+        public const string S95H_FF_SHA256  = "d67503aa84e3779f2ba8fde67a8c3139af1b5ddb7836b6c4e4b1521cd86a0c99";
+
+        // Verified S95H r-xp single-page zero cave: 0x13924c..0x139da8 (2908 B, page 0x139000..0x139fff)
+        public const uint CAVE_DEFAULT_OFFSET = 0x139260u;
+        public const int  HDR_SIZE            = 0x100; // 256 B
+        public const int  STRINGS_SIZE        = 0x120; // 288 B
+
+        // HDR field offsets (relative to cave base)
+        public const int HDR_ENABLED          = 0x00;
+        public const int HDR_INTERCEPT_ALL_SW = 0x04;
+        public const int HDR_RETIRED          = 0x08;
+        public const int HDR_IACB_LEN         = 0x0C;
+        public const int HDR_FN_GET_FACTORY   = 0x10;
+        public const int HDR_FN_GET_STATIC_PAD= 0x14;
+        public const int HDR_FN_PAD_ADD_PROBE = 0x18;
+        public const int HDR_FN_PAD_PUSH      = 0x1C;
+        public const int HDR_FN_EV_NEW_CAPS   = 0x20;
+        public const int HDR_FN_EV_PARSE_CAPS = 0x24;
+        public const int HDR_FN_CAPS_NEW_SIMP = 0x28;
+        public const int HDR_FN_CAPS_FROM_STR = 0x2C;
+        public const int HDR_FN_CAPS_GET_STR  = 0x30;
+        public const int HDR_FN_STRUCT_GET_INT= 0x34;
+        public const int HDR_FN_BUF_NEW_ALLOC = 0x38;
+        public const int HDR_FN_BUF_FILL      = 0x3C;
+        public const int HDR_FN_BUF_MAP       = 0x40;
+        public const int HDR_FN_BUF_UNMAP     = 0x44;
+        public const int HDR_FN_BUF_GET_TYPE  = 0x48;
+        public const int HDR_FN_MINI_UNREF    = 0x4C;
+        public const int HDR_FN_OBJ_UNREF     = 0x50;
+        public const int HDR_FN_Q_SET_CAPS    = 0x54;
+        public const int HDR_FN_Q_SET_ACCEPT  = 0x58;
+        public const int HDR_FN_G_MALLOC0     = 0x5C;
+        public const int HDR_FN_G_FREE        = 0x60;
+        public const int HDR_FN_G_USLEEP      = 0x64;
+        public const int HDR_FN_OPEN          = 0x68;
+        public const int HDR_FN_CLOSE         = 0x6C;
+        public const int HDR_FN_MMAP          = 0x70;
+        public const int HDR_FN_MUNMAP        = 0x74;
+        public const int HDR_FN_SYSCALL       = 0x78;
+        public const int HDR_FN_MEMCPY        = 0x7C;
+        public const int HDR_FN_STRCMP        = 0x80;
+        public const int HDR_FN_STRSTR        = 0x84;
+        public const int HDR_FN_FUN_ED500     = 0x88;
+        public const int HDR_TARGET_CONT_VA   = 0x8C;
+        public const int HDR_PROBE_FN_VA      = 0x90;
+        public const int HDR_DESTROY_FN_VA    = 0x94;
+        public const int HDR_IACB_BYTES       = 0x98; // up to 160 B -> 0x138
+        public const int HDR_IACB_MAX         = 160;
+
+        // Fixed string table offsets (relative to cave base = 0x140 + ...)
+        public const int STR_IDENTITY         = 0x140; // "identity"
+        public const int STR_TAP_NAME         = 0x14C; // "spatial-bridge-tap"
+        public const int STR_OMX_DEC          = 0x160; // "omx_audiodec"
+        public const int STR_OMX_NAME         = 0x170; // "spatial-iamf-dec"
+        public const int STR_SINK             = 0x184; // "sink"
+        public const int STR_SRC              = 0x18C; // "src"
+        public const int STR_SHM_PATH         = 0x194; // "/dev/shm/vetro_spatial_shm"
+        public const int STR_IAMF_MIME        = 0x1B4; // "audio/x-iamf"
+        public const int STR_RATE             = 0x1C4; // "rate"
+        public const int STR_CHANNELS         = 0x1CC; // "channels"
+        public const int STR_CODEC_DATA       = 0x1D8; // "codec_data"
+        public const int STR_FFDEC_TRUEHD     = 0x1E8; // "ffdec_truehd"
+        public const int STR_FFDEC_DCA        = 0x1F8; // "ffdec_dca"
+        public const int STR_RAW_CAPS         = 0x204; // "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, channels=(int)[1,8]" (99 B -> 0x267)
+        public const int CODE_START_REL       = 0x270; // 4-byte aligned
+
+        // Verified GStreamer 1.22 ARM32 constants (binary-confirmed on S95H libgstomx.so & libgstopus.so)
+        private const uint GST_PROBE_MASK       = 0x350u; // BUFFER(0x10) | EVENT_DS(0x40) | EVENT_FLUSH(0x100) | QUERY_DS(0x200)
+        private const uint GST_QUERY_ACCEPT_CAPS= 0xA003u;
+        private const uint GST_QUERY_CAPS       = 0xAA03u;
+        private const uint GST_EVENT_FLUSH_START= 0x0A03u;
+        private const uint GST_EVENT_FLUSH_STOP = 0x1407u;
+        private const uint GST_EVENT_CAPS       = 0x320Eu;
+        private const uint GST_EVENT_EOS        = 0x6E0Eu;
+
+        private const int O_RDONLY  = 0;
+        private const int O_RDWR    = 2;
+        private const int O_CLOEXEC = 0x80000;
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern int close(int fd);
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern IntPtr pread64(int fd, byte* buf, IntPtr count, long offset);
+
+        [DllImport("libc", SetLastError = true)]
+        private static extern IntPtr pwrite64(int fd, byte* buf, IntPtr count, long offset);
+
+        // =========================================================================
+        //  Minimal ELF32 ARM32 Inspector
+        // =========================================================================
+        private sealed class ElfLoadSeg
+        {
+            public uint Flags, Offset, VAddr, FileSz, MemSz;
+            public bool IsExec => (Flags & 1u) != 0;
+        }
+
+        private sealed class Elf32Mini
+        {
+            public byte[] Data = Array.Empty<byte>();
+            public List<ElfLoadSeg> Loads = new List<ElfLoadSeg>();
+            public uint RxpStart, RxpEnd, CaveStart, CaveEnd;
+            public Dictionary<string, uint> DynSyms = new Dictionary<string, uint>(StringComparer.Ordinal);
+            public Dictionary<string, uint> PltByName = new Dictionary<string, uint>(StringComparer.Ordinal);
+
+            public static Elf32Mini? TryParse(byte[] data, out string err)
+            {
+                err = "";
+                if (data == null || data.Length < 52 || data[0] != 0x7F || data[1] != (byte)'E' || data[2] != (byte)'L' || data[3] != (byte)'F')
+                { err = "not-elf"; return null; }
+                if (data[4] != 1 || data[5] != 1) { err = "not-elf32le"; return null; }
+                ushort machine = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(18, 2));
+                if (machine != 40) { err = $"not-arm(e_machine={machine})"; return null; }
+
+                uint phoff = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(28, 4));
+                ushort phentsize = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(42, 2));
+                ushort phnum = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(44, 2));
+                uint shoff = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(32, 4));
+                ushort shentsize = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(46, 2));
+                ushort shnum = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(48, 2));
+                ushort shstrndx = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(50, 2));
+
+                var elf = new Elf32Mini { Data = data };
+                for (int i = 0; i < phnum; i++)
+                {
+                    int o = (int)phoff + i * phentsize;
+                    if (o + 32 > data.Length) break;
+                    uint ptype = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
+                    if (ptype != 1u) continue; // PT_LOAD
+                    elf.Loads.Add(new ElfLoadSeg
+                    {
+                        Offset = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4)),
+                        VAddr  = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 8, 4)),
+                        FileSz = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 16, 4)),
+                        MemSz  = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 20, 4)),
+                        Flags  = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 24, 4))
+                    });
+                }
+
+                var rxp = elf.Loads.FirstOrDefault(s => s.IsExec);
+                var rw  = elf.Loads.FirstOrDefault(s => !s.IsExec);
+                if (rxp == null) { err = "no-rxp-segment"; return null; }
+                elf.RxpStart = rxp.Offset;
+                elf.RxpEnd = rxp.Offset + rxp.FileSz;
+
+                // Find zero-padded single-page cave right after r-xp PT_LOAD
+                uint pageEnd = (elf.RxpEnd + 0xFFFu) & ~0xFFFu;
+                uint limit = rw != null ? Math.Min(pageEnd, rw.Offset) : Math.Min(pageEnd, (uint)data.Length);
+                uint z = elf.RxpEnd;
+                while (z < limit && data[z] == 0) z++;
+                elf.CaveStart = (elf.RxpEnd + 15u) & ~15u;
+                elf.CaveEnd = z;
+
+                // Parse section headers for .dynsym / .dynstr / .rel.plt / .plt
+                if (shoff > 0 && shnum > 0 && shstrndx < shnum)
+                {
+                    int strSecOff = (int)shoff + shstrndx * shentsize;
+                    uint shstrFileOff = strSecOff + 20 <= data.Length ? BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(strSecOff + 16, 4)) : 0;
+                    uint dynsymOff = 0, dynsymSize = 0, dynsymEnt = 16;
+                    uint dynstrOff = 0, dynstrSize = 0;
+                    uint relpltOff = 0, relpltSize = 0, relpltEnt = 8;
+                    uint pltAddr = 0;
+
+                    for (int i = 0; i < shnum; i++)
+                    {
+                        int o = (int)shoff + i * shentsize;
+                        if (o + 40 > data.Length) break;
+                        uint nameIdx = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
+                        string sname = ReadCString(data, (int)(shstrFileOff + nameIdx));
+                        uint sAddr = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 12, 4));
+                        uint sOff = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 16, 4));
+                        uint sSize = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 20, 4));
+                        uint sEnt = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 36, 4));
+                        if (sname == ".dynsym") { dynsymOff = sOff; dynsymSize = sSize; if (sEnt > 0) dynsymEnt = sEnt; }
+                        else if (sname == ".dynstr") { dynstrOff = sOff; dynstrSize = sSize; }
+                        else if (sname == ".rel.plt") { relpltOff = sOff; relpltSize = sSize; if (sEnt > 0) relpltEnt = sEnt; }
+                        else if (sname == ".plt") { pltAddr = sAddr; }
+                    }
+
+                    if (dynsymOff > 0 && dynstrOff > 0 && dynsymSize > 0)
+                    {
+                        int count = (int)(dynsymSize / dynsymEnt);
+                        for (int i = 0; i < count; i++)
+                        {
+                            int o = (int)dynsymOff + i * (int)dynsymEnt;
+                            if (o + 16 > data.Length) break;
+                            uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
+                            uint stVal = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4));
+                            ushort stShndx = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(o + 14, 2));
+                            if (stShndx == 0 || stVal == 0 || stName >= dynstrSize) continue;
+                            string name = ReadCString(data, (int)(dynstrOff + stName));
+                            if (!string.IsNullOrEmpty(name) && !elf.DynSyms.ContainsKey(name))
+                                elf.DynSyms[name] = stVal;
+                        }
+
+                        if (relpltOff > 0 && pltAddr > 0)
+                        {
+                            int rcount = (int)(relpltSize / relpltEnt);
+                            for (int i = 0; i < rcount; i++)
+                            {
+                                int o = (int)relpltOff + i * (int)relpltEnt;
+                                if (o + 8 > data.Length) break;
+                                uint rInfo = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4));
+                                int symIdx = (int)(rInfo >> 8);
+                                int so = (int)dynsymOff + symIdx * (int)dynsymEnt;
+                                if (so + 16 > data.Length) continue;
+                                uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(so, 4));
+                                if (stName >= dynstrSize) continue;
+                                string name = ReadCString(data, (int)(dynstrOff + stName));
+                                if (!string.IsNullOrEmpty(name) && !elf.PltByName.ContainsKey(name))
+                                    elf.PltByName[name] = pltAddr + 20u + (uint)i * 12u;
+                            }
+                        }
+                    }
+                }
+                return elf;
+            }
+
+            private static string ReadCString(byte[] data, int off)
+            {
+                if (off < 0 || off >= data.Length) return "";
+                int end = off;
+                while (end < data.Length && data[end] != 0) end++;
+                return Encoding.ASCII.GetString(data, off, end - off);
+            }
+        }
+
+        // =========================================================================
+        //  Fail-Closed S95H Discovery (Verified Baseline + Semantic Pattern Guards)
+        // =========================================================================
+        public static SpatialFirmwarePlan DiscoverFromBuffers(byte[] mmfBytes, byte[] ffBytes, string mmfPath = LIB_MMF, string ffPath = LIB_FF)
+        {
+            var plan = new SpatialFirmwarePlan { MmfPath = mmfPath, FfPath = ffPath };
+            plan.MmfSha256 = Sha256Hex(mmfBytes);
+            plan.FfSha256 = Sha256Hex(ffBytes);
+
+            var mmfElf = Elf32Mini.TryParse(mmfBytes, out string mmfErr);
+            if (mmfElf == null) { plan.OtaBlocked = true; plan.Error = $"mmf-elf:{mmfErr}"; return plan; }
+            var ffElf = Elf32Mini.TryParse(ffBytes, out string ffErr);
+            if (ffElf == null) { plan.OtaBlocked = true; plan.Error = $"ff-elf:{ffErr}"; return plan; }
+
+            bool isVerifiedS95H =
+                string.Equals(plan.MmfSha256, S95H_MMF_SHA256, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(plan.FfSha256, S95H_FF_SHA256, StringComparison.OrdinalIgnoreCase);
+
+            plan.FirmwareId = isVerifiedS95H ? "s95h-tizen9-0090" : $"semantic-{plan.MmfSha256.Substring(0, 8)}";
+            plan.DiscoveryMode = isVerifiedS95H ? "verified-baseline" : "semantic-dynamic";
+
+            // 1. Discover libgstffmpeg.so 3 codec-unlock patches (TrueHD + DTS)
+            if (!DiscoverFfmpegPatches(ffElf, plan.FfPatches, out string ffReason))
+            { plan.OtaBlocked = true; plan.Error = $"ff:{ffReason}"; return plan; }
+
+            // 2. Discover r-xp zero-cave in libmmfplayer.so.0.0.0 (>= 2048 B within single 4 KiB page)
+            uint caveStart = isVerifiedS95H ? CAVE_DEFAULT_OFFSET : mmfElf.CaveStart;
+            if (caveStart < mmfElf.RxpEnd || mmfElf.CaveEnd <= caveStart || (mmfElf.CaveEnd - caveStart) < 2048u)
+            { plan.OtaBlocked = true; plan.Error = $"mmf:insufficient-rxp-cave({mmfElf.CaveEnd - caveStart}B)"; return plan; }
+            for (uint z = caveStart; z < caveStart + 2048u; z++)
+            {
+                if (mmfBytes[z] != 0) { plan.OtaBlocked = true; plan.Error = $"mmf:cave-not-zero@0x{z:x}"; return plan; }
+            }
+            plan.CaveFileOffset = caveStart;
+            plan.CaveMaxBytes = mmfElf.CaveEnd - caveStart;
+
+            // 3. Discover libmmfplayer.so.0.0.0 patches (check_caps, truehd_pad, no_2ch_1/2, resamp_univ, autoplug_truehd, spatial_hook)
+            if (!DiscoverMmfPatches(mmfElf, plan, out string mmfReason))
+            { plan.OtaBlocked = true; plan.Error = $"mmf:{mmfReason}"; return plan; }
+
+            plan.Ok = true;
+            return plan;
+        }
+
+        private static bool DiscoverFfmpegPatches(Elf32Mini elf, List<SpatialPatchSite> outList, out string err)
+        {
+            err = "";
+            byte[] thAnchor = Compat.FromHexString("45F23001C0F201018A42");
+            var hits = FindAll(elf.Data, thAnchor, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
+            if (hits.Count != 1) { err = $"ff-truehd-anchor={hits.Count}"; return false; }
+
+            uint thBranchOff = (uint)(hits[0] + thAnchor.Length);
+            if (!Thumb2Emitter.TryDecodeBccW(elf.Data, thBranchOff, thBranchOff, out uint thCond, out uint dtsVa) || thCond != 1u)
+            { err = "ff-truehd-not-bnew"; return false; }
+
+            byte[] dts1Anchor = Compat.FromHexString("45F20401C0F201018A42");
+            if (!SliceEq(elf.Data, (int)dtsVa, dts1Anchor)) { err = "ff-dts1-mismatch"; return false; }
+            uint dts1BranchOff = dtsVa + (uint)dts1Anchor.Length;
+            if (!Thumb2Emitter.TryDecodeBcc16(elf.Data, dts1BranchOff, dts1BranchOff, out uint c1, out uint d1Tgt) || c1 != 0u)
+            { err = "ff-dts1-not-beq"; return false; }
+
+            byte[] dts2Anchor = Compat.FromHexString("45F20701C0F201018A42");
+            uint dts2Off = dts1BranchOff + 2u;
+            if (!SliceEq(elf.Data, (int)dts2Off, dts2Anchor)) { err = "ff-dts2-mismatch"; return false; }
+            uint dts2BranchOff = dts2Off + (uint)dts2Anchor.Length;
+            if (!Thumb2Emitter.TryDecodeBcc16(elf.Data, dts2BranchOff, dts2BranchOff, out uint c2, out uint d2Tgt) || c2 != 1u)
+            { err = "ff-dts2-not-bne"; return false; }
+            if (d1Tgt != dts2BranchOff + 2u) { err = "ff-dts1-target"; return false; }
+
+            outList.Add(new SpatialPatchSite { Label = "ff_truehd", TargetLib = LIB_FF, FileOffset = thBranchOff, Expected = CopySlice(elf.Data, (int)thBranchOff, 4), Replacement = Thumb2Emitter.EncodeBW(thBranchOff, dtsVa) });
+            outList.Add(new SpatialPatchSite { Label = "ff_dts_1",  TargetLib = LIB_FF, FileOffset = dts1BranchOff, Expected = CopySlice(elf.Data, (int)dts1BranchOff, 2), Replacement = new byte[] { 0x00, 0xBF } });
+            outList.Add(new SpatialPatchSite { Label = "ff_dts_2",  TargetLib = LIB_FF, FileOffset = dts2BranchOff, Expected = CopySlice(elf.Data, (int)dts2BranchOff, 2), Replacement = Thumb2Emitter.EncodeB16(dts2BranchOff, d2Tgt) });
+            return true;
+        }
+
+        private static bool DiscoverMmfPatches(Elf32Mini elf, SpatialFirmwarePlan plan, out string err)
+        {
+            err = "";
+            byte[] d = elf.Data;
+
+            if (!elf.PltByName.TryGetValue("strstr", out uint pltStrstr))
+            { err = "missing-plt-strstr"; return false; }
+
+            // 1. mmf_check_caps: anchor movw ip, #0x9dbd (accept) & adjacent reject block before 0x9dc3
+            byte[] acceptAnchor = Compat.FromHexString("49F6BD5C"); // movw ip, #0x9dbd
+            var accHits = FindAll(d, acceptAnchor, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
+            if (accHits.Count != 1) { err = $"check-caps-accept={accHits.Count}"; return false; }
+            uint acceptVa = (uint)(accHits[0] - 2); // ldr r3, [pc, #imm] right before movw ip, #0x9dbd
+            // Reject block starts with ldr r3, [pc, #imm]; movs r1, #3 (0321) within +0x40..+0x90 after acceptVa
+            uint rejectVa = 0;
+            for (uint off = acceptVa + 0x40u; off < acceptVa + 0xB0u; off += 2)
+            {
+                ushort h0 = BinaryPrimitives.ReadUInt16LittleEndian(d.AsSpan((int)off, 2));
+                ushort h1 = BinaryPrimitives.ReadUInt16LittleEndian(d.AsSpan((int)off + 2, 2));
+                if ((h0 & 0xFF00) == 0x4B00 && h1 == 0x2103) { rejectVa = off; break; }
+            }
+            if (rejectVa == 0) { err = "check-caps-reject-not-found"; return false; }
+            plan.MmfPatches.Add(new SpatialPatchSite
+            {
+                Label = "mmf_check_caps", TargetLib = LIB_MMF, FileOffset = rejectVa,
+                Expected = CopySlice(d, (int)rejectVa, 2),
+                Replacement = Thumb2Emitter.EncodeB16(rejectVa, acceptVa)
+            });
+
+            // 2. mmf_truehd_pad: "x-true-hd" check followed by cmp r0,#0 (0028); bne <err> (7fd1)
+            byte[] thdPadPat = Compat.FromHexString("00287FD14846"); // cmp r0,#0; bne +0x102; mov r0, sb
+            var thdHits = FindAll(d, thdPadPat, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
+            if (thdHits.Count != 1) { err = $"truehd-pad-hits={thdHits.Count}"; return false; }
+            uint thdBneOff = (uint)(thdHits[0] + 2);
+            plan.MmfPatches.Add(new SpatialPatchSite
+            {
+                Label = "mmf_truehd_pad", TargetLib = LIB_MMF, FileOffset = thdBneOff,
+                Expected = CopySlice(d, (int)thdBneOff, 2),
+                Replacement = new byte[] { 0x00, 0xBF }
+            });
+
+            // 3. mmf_no_2ch_1, mmf_no_2ch_2, mmf_resamp_univ inside FUN_00073e60 (SW audio setup)
+            byte[] bicsPat = Compat.FromHexString("33F0020302D1");
+            var bicsHits = FindAll(d, bicsPat, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
+            if (bicsHits.Count != 1) { err = $"no2ch1-hits={bicsHits.Count}"; return false; }
+            uint no2ch1Off = (uint)(bicsHits[0] + bicsPat.Length + 4);
+            if (!Thumb2Emitter.TryDecodeBcc16(d, no2ch1Off, no2ch1Off, out uint gtCond, out _) || gtCond != 12u)
+            { err = "no2ch1-not-bgt"; return false; }
+
+            byte[] no2ch2Pre = Compat.FromHexString("46F67C23E35C002B");
+            var no2ch2Hits = FindAll(d, no2ch2Pre, (int)no2ch1Off, (int)no2ch1Off + 24, 2);
+            if (no2ch2Hits.Count != 1) { err = $"no2ch2-hits={no2ch2Hits.Count}"; return false; }
+            uint no2ch2Off = (uint)(no2ch2Hits[0] + no2ch2Pre.Length);
+            if (!Thumb2Emitter.TryDecodeBccW(d, no2ch2Off, no2ch2Off, out uint neCond, out uint s16BlockVa) || neCond != 1u)
+            { err = "no2ch2-not-bnew"; return false; }
+
+            byte[] rate96Pat = Compat.FromHexString("4FF4EE42C0F20102");
+            var rate96Hits = FindAll(d, rate96Pat, (int)no2ch2Off, (int)no2ch2Off + 0xA0, 2);
+            if (rate96Hits.Count != 1) { err = $"resamp-96k-hits={rate96Hits.Count}"; return false; }
+            uint resampOff = (uint)rate96Hits[0];
+
+            byte[] rate48Pat = Compat.FromHexString("4BF68032");
+            var rate48Hits = FindAll(d, rate48Pat, (int)resampOff + 8, (int)resampOff + 64, 2);
+            if (rate48Hits.Count != 1) { err = $"resamp-48k-hits={rate48Hits.Count}"; return false; }
+            uint target48Off = (uint)rate48Hits[0];
+            if (target48Off >= 2 && (BinaryPrimitives.ReadUInt16LittleEndian(d.AsSpan((int)target48Off - 2, 2)) & 0xFF00) == 0x4F00)
+                target48Off -= 2u;
+            byte[] b48 = Thumb2Emitter.EncodeB16(resampOff, target48Off);
+            byte[] resampRepl = { b48[0], b48[1], 0x00, 0xBF };
+
+            plan.MmfPatches.Add(new SpatialPatchSite { Label = "mmf_no_2ch_1", TargetLib = LIB_MMF, FileOffset = no2ch1Off, Expected = CopySlice(d, (int)no2ch1Off, 2), Replacement = new byte[] { 0x00, 0xBF } });
+            plan.MmfPatches.Add(new SpatialPatchSite { Label = "mmf_no_2ch_2", TargetLib = LIB_MMF, FileOffset = no2ch2Off, Expected = CopySlice(d, (int)no2ch2Off, 4), Replacement = Thumb2Emitter.EncodeBW(no2ch2Off, s16BlockVa) });
+            plan.MmfPatches.Add(new SpatialPatchSite { Label = "mmf_resamp_univ", TargetLib = LIB_MMF, FileOffset = resampOff, Expected = CopySlice(d, (int)resampOff, 4), Replacement = resampRepl });
+
+            // 4. mmf_autoplug_truehd_noini (skip HW omx_audiodec ONLY for audio/x-true-hd, leaving AC-3/E-AC-3/AAC/IAMF 100% stock!)
+            byte[] apHead = Compat.FromHexString("42F6D453E718E35623B9");
+            var apHits = FindAll(d, apHead, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
+            if (apHits.Count != 1) { err = $"autoplug-hits={apHits.Count}"; return false; }
+            uint apOff = (uint)apHits[0];
+            if (!Thumb2Emitter.TryDecodeB16(d, apOff + 10u, apOff + 10u, out uint apAllowVa))
+            { err = "autoplug-allow-b16"; return false; }
+            uint apSkipVa = apOff + 84u;
+            byte[] apRepl = BuildAutoplugTruehdOnlyPatch(apOff, apSkipVa, apAllowVa, pltStrstr);
+            plan.MmfPatches.Add(new SpatialPatchSite
+            {
+                Label = "mmf_autoplug_truehd_noini", TargetLib = LIB_MMF, FileOffset = apOff,
+                Expected = CopySlice(d, (int)apOff, 84),
+                Replacement = apRepl
+            });
+
+            // 5. mmf_hook_spatial inside FUN_000d55e4: add.w r8, r4, #0x1880; movw r1, #0x6188 ... cont @ 099b 0c22 2946 2046 ... bl FUN_000ed500
+            byte[] hookPre = Compat.FromHexString("04F5C45846F28811");
+            var hookHits = FindAll(d, hookPre, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
+            if (hookHits.Count != 1) { err = $"spatial-hook-hits={hookHits.Count}"; return false; }
+            uint hookSiteOff = (uint)hookHits[0];
+
+            byte[] contPat = Compat.FromHexString("099B0C2229462046");
+            var contHits = FindAll(d, contPat, (int)hookSiteOff + 8, (int)hookSiteOff + 0x70, 2);
+            if (contHits.Count != 1) { err = $"spatial-cont-hits={contHits.Count}"; return false; }
+            uint hookContOff = (uint)contHits[0];
+
+            // Decode bl FUN_000ed500 right after contPat (+16 bytes: 099b 0c22 2946 2046 0193 4346 cdf80080 -> bl @ +16)
+            uint blEd500Off = hookContOff + 16u;
+            if (!Thumb2Emitter.TryDecodeBL(d, blEd500Off, blEd500Off, out uint funEd500Off))
+            { err = "fun-ed500-bl-decode"; return false; }
+
+            plan.HookSiteFileOffset = hookSiteOff;
+            plan.HookContFileOffset = hookContOff;
+            plan.FunEd500FileOffset = funEd500Off;
+
+            uint hookCodeVa = plan.CaveFileOffset + CODE_START_REL;
+            plan.MmfPatches.Add(new SpatialPatchSite
+            {
+                Label = "mmf_hook_spatial", TargetLib = LIB_MMF, FileOffset = hookSiteOff,
+                Expected = CopySlice(d, (int)hookSiteOff, 4),
+                Replacement = Thumb2Emitter.EncodeBW(hookSiteOff, hookCodeVa)
+            });
+
+            return true;
+        }
+
+        /// <summary>
+        /// Builds the 84-byte mmf_autoplug_truehd_noini replacement:
+        ///   if (factory[0]=='o' && factory[1]=='m' && factory[2]=='x' && caps_str && strstr(caps_str, "true-hd"))
+        ///       { r7 = 2; goto apSkipVa; } // skip HW OMX so decodebin picks ffdec_truehd
+        ///   goto apAllowVa;               // leave AC-3, E-AC-3 Atmos, AAC, YouTube IAMF 100% stock!
+        /// </summary>
+        private static byte[] BuildAutoplugTruehdOnlyPatch(uint apVa, uint apSkipVa, uint apAllowVa, uint pltStrstr)
+        {
+            var e = new Thumb2Emitter(apVa);
+            // Input registers at apVa: r5 = factory_name (char*), r6 = caps_str (char*)
+            // Check factory[0] == 'o', [1] == 'm', [2] == 'x'
+            e.Emit16(0x7828); // ldrb r0, [r5, #0]
+            e.CmpImm(Thumb2Emitter.R0, (byte)'o');
+            e.BccW(Thumb2Emitter.COND_NE, "allow");
+            e.Emit16(0x7868); // ldrb r0, [r5, #1]
+            e.CmpImm(Thumb2Emitter.R0, (byte)'m');
+            e.BccW(Thumb2Emitter.COND_NE, "allow");
+            e.Emit16(0x78A8); // ldrb r0, [r5, #2]
+            e.CmpImm(Thumb2Emitter.R0, (byte)'x');
+            e.BccW(Thumb2Emitter.COND_NE, "allow");
+            e.CmpImm(Thumb2Emitter.R6, 0);
+            e.BccW(Thumb2Emitter.COND_EQ, "allow");
+            e.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
+            // PC-relative ADR to "true-hd\0" placed at apVa + 68 (4-byte aligned)
+            uint strVa = (apVa + 68u + 3u) & ~3u;
+            e.AdrW(Thumb2Emitter.R1, strVa);
+            e.EmitBytes(Thumb2Emitter.EncodeBLX(e.CurrentVa, pltStrstr));
+            e.CmpImm(Thumb2Emitter.R0, 0);
+            e.BccW(Thumb2Emitter.COND_EQ, "allow");
+            e.MovS(Thumb2Emitter.R7, 2);
+            e.BW(apSkipVa);
+            e.Label("allow");
+            e.BW(apAllowVa);
+            byte[] code = e.FinalizeCode();
+            if (code.Length > (int)(strVa - apVa))
+                throw new InvalidOperationException($"autoplug code overflow: {code.Length} > {strVa - apVa}");
+            byte[] block = new byte[84];
+            Array.Copy(code, 0, block, 0, code.Length);
+            Encoding.ASCII.GetBytes("true-hd\0").CopyTo(block, (int)(strVa - apVa));
+            return block;
+        }
+
+        // =========================================================================
+        //  Build Complete S95H Phase 2b r-xp Cave (HDR + STRINGS + 3 Thumb-2 Functions)
+        // =========================================================================
+        public static SpatialCaveLayout BuildSpatialCave(
+            SpatialFirmwarePlan plan,
+            uint mmfRuntimeBase,
+            IReadOnlyDictionary<string, uint> symVAs,
+            byte[] iacbBytes,
+            bool enabled = true,
+            bool interceptAllSw = false)
+        {
+            if (iacbBytes == null || iacbBytes.Length == 0 || iacbBytes.Length > HDR_IACB_MAX)
+                throw new ArgumentException($"iacbBytes must be 1..{HDR_IACB_MAX} bytes");
+
+            uint caveVa = mmfRuntimeBase + plan.CaveFileOffset;
+            uint codeStartVa = caveVa + CODE_START_REL;
+            var em = new Thumb2Emitter(codeStartVa);
+
+            // ---------------------------------------------------------------------
+            //  1. SpatialAudiobinHook (entered via b.w from 0x0c5f34 in FUN_000d55e4)
+            //     Entry: r4 = param_1, r5 = audiobin, [sp+0x24] = p_glist, [sp+0x28] = "mmaudiosink"
+            //     Exit:  r8 = sinkName ("mmaudiosink" or "mmpcmsink"), *(r4+0x6188) = 10 or 7, b.w hookContVa
+            // ---------------------------------------------------------------------
+            em.Label("SpatialAudiobinHook");
+            // Save callee-saved regs (8 regs = 32 B) + 16 B stack args = 48 B (0x30, 8-byte aligned!)
+            // After sub sp,#0x10: [sp+0x54] = entry [sp+0x24] (p_glist), [sp+0x58] = entry [sp+0x28] ("mmaudiosink")
+            em.PushW(0x4EF0); // push.w {r4, r5, r6, r7, r9, r10, r11, lr}
+            em.SubSp(0x10);
+
+            em.AdrW(Thumb2Emitter.R7, caveVa); // r7 = &HDR (cave base VA!)
+
+            // Check Enabled != 0 && Retired == 0
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_ENABLED);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_RETIRED);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_NE, "hook_fallback");
+
+            // Check decoder element: dec = *(*(*(r4 + 0x194) + 4) + 0xb4)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R4, 0x194);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R0, 4);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R0, 0xB4);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+
+            // fac = gst_element_get_factory(dec); name = *(fac + 0x14)
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_GET_FACTORY);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+            em.LdrW(Thumb2Emitter.R6, Thumb2Emitter.R0, 0x14); // r6 = factory name
+            em.CmpImm(Thumb2Emitter.R6, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+
+            // If InterceptAllSw == 0, match only ffdec_truehd or ffdec_dca
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_INTERCEPT_ALL_SW);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_NE, "hook_matched");
+
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_FFDEC_TRUEHD);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRCMP);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_matched");
+
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_FFDEC_DCA);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRCMP);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_NE, "hook_fallback");
+
+            em.Label("hook_matched");
+            // Open & mmap /dev/shm/vetro_spatial_shm (fail-safe to mmpcmsink if sidecar not running!)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_SHM_PATH);
+            em.MovS(Thumb2Emitter.R1, O_RDWR);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_OPEN);
+            em.Mov(Thumb2Emitter.R9, Thumb2Emitter.R0); // r9 = fd
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_LT, "hook_fallback");
+
+            // mmap(0, 0x40000, PROT_RW=3, MAP_SHARED=1, fd, 0)
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.MovImm32(Thumb2Emitter.R1, (uint)SpatialShmProtocol.TotalSize);
+            em.MovS(Thumb2Emitter.R2, 3);
+            em.MovS(Thumb2Emitter.R3, 1);
+            em.StrW(Thumb2Emitter.R9, Thumb2Emitter.SP, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 4);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 8);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 12);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MMAP);
+            em.Mov(Thumb2Emitter.R10, Thumb2Emitter.R0); // r10 = shm ptr
+
+            // close(fd) unconditionally
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_CLOSE);
+
+            // Check shm != NULL && shm != -1 && Magic == VSP2 && SidecarReady == 1
+            em.CmpImm(Thumb2Emitter.R10, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+            em.MovImm32(Thumb2Emitter.R1, 0xFFFFFFFFu);
+            em.CmpReg(Thumb2Emitter.R10, Thumb2Emitter.R1);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
+
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_MAGIC);
+            em.MovImm32(Thumb2Emitter.R1, SpatialShmProtocol.MagicValue);
+            em.CmpReg(Thumb2Emitter.R0, Thumb2Emitter.R1);
+            em.BccW(Thumb2Emitter.COND_NE, "hook_unmap_fallback");
+
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_SIDECAR_READY);
+            em.CmpImm(Thumb2Emitter.R0, 1);
+            em.BccW(Thumb2Emitter.COND_NE, "hook_unmap_fallback");
+
+            // Append slot 17 ("identity", "spatial-bridge-tap") via FUN_000ed500(r4, r5, 17, factory, name, p_glist)
+            em.LdrW(Thumb2Emitter.R6, Thumb2Emitter.SP, 0x54); // r6 = p_glist (&local_c0)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_TAP_NAME);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.StrW(Thumb2Emitter.R6, Thumb2Emitter.SP, 4);
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R4);
+            em.Mov(Thumb2Emitter.R1, Thumb2Emitter.R5);
+            em.MovS(Thumb2Emitter.R2, 17);
+            em.AddW(Thumb2Emitter.R3, Thumb2Emitter.R7, STR_IDENTITY);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_FUN_ED500);
+
+            // Verify slot 17 element ([r5 + 17*8 + 4] = [r5 + 0x8c]) created
+            em.LdrW(Thumb2Emitter.R11, Thumb2Emitter.R5, 0x8C); // r11 = identity GstElement*
+            em.CmpImm(Thumb2Emitter.R11, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_unmap_fallback");
+
+            // Append slot 18 ("omx_audiodec", "spatial-iamf-dec") via FUN_000ed500
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_OMX_NAME);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.StrW(Thumb2Emitter.R6, Thumb2Emitter.SP, 4);
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R4);
+            em.Mov(Thumb2Emitter.R1, Thumb2Emitter.R5);
+            em.MovS(Thumb2Emitter.R2, 18);
+            em.AddW(Thumb2Emitter.R3, Thumb2Emitter.R7, STR_OMX_DEC);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_FUN_ED500);
+
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 0x94); // slot 18 = omx_audiodec
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_unmap_fallback");
+
+            // Allocate ProbeState (32 B): [0]=hdr, [4]=shm, [8]=srcpad, [12]=raw_caps, [16]=in_ch(8), [20]=in_rate(48000), [24]=stream_gen(0)
+            em.MovS(Thumb2Emitter.R0, 32);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_G_MALLOC0);
+            em.Mov(Thumb2Emitter.R6, Thumb2Emitter.R0); // r6 = ProbeState*
+            em.CmpImm(Thumb2Emitter.R6, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_unmap_fallback");
+
+            em.StrW(Thumb2Emitter.R7, Thumb2Emitter.R6, 0);   // state->hdr = hdr
+            em.StrW(Thumb2Emitter.R10, Thumb2Emitter.R6, 4);  // state->shm = shm
+            em.MovS(Thumb2Emitter.R0, 8);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, 16);  // state->in_channels = 8
+            em.MovImm32(Thumb2Emitter.R0, 48000u);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, 20);  // state->in_rate = 48000
+
+            // state->raw_caps = gst_caps_from_string(STR_RAW_CAPS)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_RAW_CAPS);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_CAPS_FROM_STR);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, 12);
+
+            // state->srcpad = gst_element_get_static_pad(identity, "src")
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R11);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_SRC);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_GET_STATIC_PAD);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, 8);
+
+            // sinkpad = gst_element_get_static_pad(identity, "sink")
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R11);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_SINK);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_GET_STATIC_PAD);
+            em.Mov(Thumb2Emitter.R9, Thumb2Emitter.R0); // r9 = sinkpad
+            em.CmpImm(Thumb2Emitter.R9, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_set_hw_sink");
+
+            // gst_pad_add_probe(sinkpad, 0x350, ProbeFnVa, state, DestroyFnVa)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_DESTROY_FN_VA);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.MovImm32(Thumb2Emitter.R1, GST_PROBE_MASK);
+            em.LdrW(Thumb2Emitter.R2, Thumb2Emitter.R7, HDR_PROBE_FN_VA);
+            em.Mov(Thumb2Emitter.R3, Thumb2Emitter.R6);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_PAD_ADD_PROBE);
+
+            // gst_object_unref(sinkpad)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_OBJ_UNREF);
+
+            em.Label("hook_set_hw_sink");
+            // Set r8 = "mmaudiosink" ([sp+0x58]), *(r4 + 0x6188) = 10, restore regs & jump to hookContVa
+            em.LdrW(Thumb2Emitter.R8, Thumb2Emitter.SP, 0x58);
+            em.MovW(Thumb2Emitter.R1, 0x6188);
+            em.MovS(Thumb2Emitter.R0, 10);
+            em.StrReg(Thumb2Emitter.R0, Thumb2Emitter.R4, Thumb2Emitter.R1);
+            em.LdrW(Thumb2Emitter.R12, Thumb2Emitter.R7, HDR_TARGET_CONT_VA);
+            em.AddSp(0x10);
+            em.PopW(0x4EF0);
+            em.BxReg(Thumb2Emitter.R12);
+
+            em.Label("hook_unmap_fallback");
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
+            em.MovImm32(Thumb2Emitter.R1, (uint)SpatialShmProtocol.TotalSize);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MUNMAP);
+
+            em.Label("hook_fallback");
+            // Stock path: r8 = r4 + 0x1880 ("mmpcmsink"), *(r4 + 0x6188) = 7, jump to hookContVa
+            em.MovW(Thumb2Emitter.R0, 0x1880);
+            em.AddReg(Thumb2Emitter.R8, Thumb2Emitter.R4, Thumb2Emitter.R0);
+            em.MovW(Thumb2Emitter.R1, 0x6188);
+            em.MovS(Thumb2Emitter.R0, 7);
+            em.StrReg(Thumb2Emitter.R0, Thumb2Emitter.R4, Thumb2Emitter.R1);
+            em.LdrW(Thumb2Emitter.R12, Thumb2Emitter.R7, HDR_TARGET_CONT_VA);
+            em.AddSp(0x10);
+            em.PopW(0x4EF0);
+            em.BxReg(Thumb2Emitter.R12);
+
+            // ---------------------------------------------------------------------
+            //  2. SpatialProbeDestroy(ProbeState *state)
+            // ---------------------------------------------------------------------
+            em.Align4();
+            em.Label("SpatialProbeDestroy");
+            em.PushW(0x4070); // push.w {r4, r5, r6, lr} (16 B, 8-byte aligned)
+            em.Mov(Thumb2Emitter.R4, Thumb2Emitter.R0);
+            em.CmpImm(Thumb2Emitter.R4, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "destroy_done");
+            em.LdrW(Thumb2Emitter.R5, Thumb2Emitter.R4, 0); // r5 = hdr
+
+            // unref srcpad
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R4, 8);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "destroy_caps");
+            em.CallHdrFn(Thumb2Emitter.R5, HDR_FN_OBJ_UNREF);
+
+            em.Label("destroy_caps");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R4, 12);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "destroy_shm");
+            em.CallHdrFn(Thumb2Emitter.R5, HDR_FN_MINI_UNREF);
+
+            em.Label("destroy_shm");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R4, 4);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "destroy_free");
+            em.MovImm32(Thumb2Emitter.R1, (uint)SpatialShmProtocol.TotalSize);
+            em.CallHdrFn(Thumb2Emitter.R5, HDR_FN_MUNMAP);
+
+            em.Label("destroy_free");
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R4);
+            em.CallHdrFn(Thumb2Emitter.R5, HDR_FN_G_FREE);
+
+            em.Label("destroy_done");
+            em.PopW(0x8070); // pop.w {r4, r5, r6, pc}
+
+            // ---------------------------------------------------------------------
+            //  3. SpatialPadProbe(GstPad *pad, GstPadProbeInfo *info, ProbeState *state)
+            //     Stack frame (0x90 = 144 B, 8-byte aligned):
+            //       [sp+0x00..0x1F]: call stack args (up to 8 words for gst_caps_new_simple / syscall)
+            //       [sp+0x20..0x27]: struct timespec32 { 0, 50_000_000 } / parse tmp
+            //       [sp+0x28..0x2F]: local int tmp (ch/rate/in_caps)
+            //       [sp+0x30..0x37]: first_slice (0x30), wait_iters (0x34)
+            //       [sp+0x38..0x87]: GstMapInfo (0x50 B: data @ sp+0x40, size @ sp+0x44)
+            // ---------------------------------------------------------------------
+            em.Align4();
+            em.Label("SpatialPadProbe");
+            em.PushW(0x4FF0); // push.w {r4-r11, lr} (36 B)
+            em.SubSp(0x94);   // 36 + 148 = 184 B (8-byte aligned!)
+
+            em.Mov(Thumb2Emitter.R4, Thumb2Emitter.R1); // r4 = info
+            em.Mov(Thumb2Emitter.R5, Thumb2Emitter.R2); // r5 = state
+            em.CmpImm(Thumb2Emitter.R5, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
+
+            em.LdrW(Thumb2Emitter.R7, Thumb2Emitter.R5, 0); // r7 = hdr
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_RETIRED);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_NE, "probe_ret_remove");
+
+            em.LdrW(Thumb2Emitter.R6, Thumb2Emitter.R5, 4); // r6 = shm
+            em.LdrW(Thumb2Emitter.R8, Thumb2Emitter.R4, 0); // r8 = info->type
+            em.LdrW(Thumb2Emitter.R9, Thumb2Emitter.R4, 8); // r9 = info->data
+            em.CmpImm(Thumb2Emitter.R9, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
+
+            // --- Branch A: QUERY_DOWNSTREAM (0x200) ---
+            em.MovImm32(Thumb2Emitter.R0, 0x200u);
+            em.TstReg(Thumb2Emitter.R8, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_check_event");
+
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R9, 0x24); // query->type
+            em.MovImm32(Thumb2Emitter.R0, GST_QUERY_CAPS);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_NE, "probe_q_accept");
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R5, 12); // state->raw_caps
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_Q_SET_CAPS);
+            em.BW("probe_ret_handled");
+
+            em.Label("probe_q_accept");
+            em.MovImm32(Thumb2Emitter.R0, GST_QUERY_ACCEPT_CAPS);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_NE, "probe_ret_ok");
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.MovS(Thumb2Emitter.R1, 1);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_Q_SET_ACCEPT);
+            em.BW("probe_ret_handled");
+
+            // --- Branch B: EVENT_DOWNSTREAM | EVENT_FLUSH (0x140) ---
+            em.Label("probe_check_event");
+            em.MovImm32(Thumb2Emitter.R0, 0x140u);
+            em.TstReg(Thumb2Emitter.R8, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_check_buffer");
+
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R9, 0x24); // event->type
+            em.MovImm32(Thumb2Emitter.R0, GST_EVENT_FLUSH_START);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ev_flush");
+            em.MovImm32(Thumb2Emitter.R0, GST_EVENT_FLUSH_STOP);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ev_flush");
+            em.MovImm32(Thumb2Emitter.R0, GST_EVENT_EOS);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ev_flush");
+
+            em.MovImm32(Thumb2Emitter.R0, GST_EVENT_CAPS);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_NE, "probe_ret_ok");
+
+            // GST_EVENT_CAPS: parse incoming channels/rate, bump stream_gen, replace event with audio/x-iamf + iacb!
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x28); // in_caps = NULL
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.SP, 0x28);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_EV_PARSE_CAPS);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x28);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_caps_build");
+
+            em.MovS(Thumb2Emitter.R1, 0);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_CAPS_GET_STR);
+            em.Mov(Thumb2Emitter.R10, Thumb2Emitter.R0); // r10 = GstStructure*
+            em.CmpImm(Thumb2Emitter.R10, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_caps_build");
+
+            // gst_structure_get_int(st, "channels", &state->in_channels)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_CHANNELS);
+            em.AddW(Thumb2Emitter.R2, Thumb2Emitter.R5, 16);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRUCT_GET_INT);
+
+            // gst_structure_get_int(st, "rate", &state->in_rate)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_RATE);
+            em.AddW(Thumb2Emitter.R2, Thumb2Emitter.R5, 20);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRUCT_GET_INT);
+
+            em.Label("probe_caps_build");
+            // Update shm->InChannels, shm->InSampleRate, shm->StreamGen++
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 16);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_IN_CHANNELS);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 20);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_IN_RATE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_STREAM_GEN);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.DmbIsh();
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_STREAM_GEN);
+            em.DmbIsh();
+
+            // iacb_buf = gst_buffer_new_allocate(0, hdr->IacbLen, 0)
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R7, HDR_IACB_LEN);
+            em.MovS(Thumb2Emitter.R2, 0);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_NEW_ALLOC);
+            em.Mov(Thumb2Emitter.R10, Thumb2Emitter.R0); // r10 = iacb_buf
+            em.CmpImm(Thumb2Emitter.R10, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
+
+            // gst_buffer_fill(iacb_buf, 0, hdr + HDR_IACB_BYTES, hdr->IacbLen)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
+            em.MovS(Thumb2Emitter.R1, 0);
+            em.AddW(Thumb2Emitter.R2, Thumb2Emitter.R7, HDR_IACB_BYTES);
+            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R7, HDR_IACB_LEN);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_FILL);
+
+            // buf_gtype = gst_buffer_get_type()
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_GET_TYPE);
+            em.Mov(Thumb2Emitter.R11, Thumb2Emitter.R0); // r11 = GST_TYPE_BUFFER
+
+            // iamf_caps = gst_caps_new_simple("audio/x-iamf", "rate", 0x18, 48000, "channels", 0x18, 8, "codec_data", buf_gtype, iacb_buf, 0)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_CHANNELS);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.MovS(Thumb2Emitter.R0, 0x18);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 4);
+            em.MovS(Thumb2Emitter.R0, 8);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 8);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_CODEC_DATA);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 12);
+            em.StrW(Thumb2Emitter.R11, Thumb2Emitter.SP, 16);
+            em.StrW(Thumb2Emitter.R10, Thumb2Emitter.SP, 20);
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 24);
+
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_IAMF_MIME);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_RATE);
+            em.MovS(Thumb2Emitter.R2, 0x18);
+            em.MovImm32(Thumb2Emitter.R3, 48000u);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_CAPS_NEW_SIMP);
+            em.Mov(Thumb2Emitter.R11, Thumb2Emitter.R0); // r11 = iamf_caps
+
+            // gst_mini_object_unref(iacb_buf)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
+
+            em.CmpImm(Thumb2Emitter.R11, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
+
+            // new_ev = gst_event_new_caps(iamf_caps); unref(iamf_caps); unref(old_ev); info->data = new_ev
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R11);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_EV_NEW_CAPS);
+            em.Mov(Thumb2Emitter.R10, Thumb2Emitter.R0); // r10 = new_ev
+
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R11);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
+
+            em.CmpImm(Thumb2Emitter.R10, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
+
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
+            em.StrW(Thumb2Emitter.R10, Thumb2Emitter.R4, 8); // info->data = new_ev
+            em.BW("probe_ret_ok");
+
+            em.Label("probe_ev_flush");
+            em.DmbIsh();
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_FLUSH_GEN);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_FLUSH_GEN);
+            em.DmbIsh();
+            em.BW("probe_ret_ok");
+
+            // --- Branch C: BUFFER (0x10) ---
+            em.Label("probe_check_buffer");
+            em.MovS(Thumb2Emitter.R0, 0x10);
+            em.TstReg(Thumb2Emitter.R8, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
+
+            // Check shm->SidecarReady == 1 (never feed raw PCM into omx_audiodec!)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_SIDECAR_READY);
+            em.CmpImm(Thumb2Emitter.R0, 1);
+            em.BccW(Thumb2Emitter.COND_NE, "probe_ret_drop");
+
+            // gst_buffer_map(buf, &map @ sp+0x38, GST_MAP_READ=1)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.SP, 0x38);
+            em.MovS(Thumb2Emitter.R2, 1);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_MAP);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_drop");
+
+            // r10 = map.data ([sp+0x40]), r11 = map.size ([sp+0x44])
+            em.LdrW(Thumb2Emitter.R10, Thumb2Emitter.SP, 0x40);
+            em.LdrW(Thumb2Emitter.R11, Thumb2Emitter.SP, 0x44);
+            em.MovS(Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x30); // first_slice = 1
+
+            // Init timespec32 @ sp+0x20 = { 0, 50_000_000 }
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x20);
+            em.MovImm32(Thumb2Emitter.R0, 50_000_000u);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x24);
+
+            em.Label("buf_slice_loop");
+            em.CmpImm(Thumb2Emitter.R11, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_unmap_drop");
+
+            // chunk (r8) = min(r11, 0x10000)
+            em.MovImm32(Thumb2Emitter.R8, (uint)SpatialShmProtocol.MAX_REQ_PCM_BYTES);
+            em.CmpReg(Thumb2Emitter.R11, Thumb2Emitter.R8);
+            em.BccW(Thumb2Emitter.COND_HI, "buf_chunk_capped");
+            em.Mov(Thumb2Emitter.R8, Thumb2Emitter.R11);
+            em.Label("buf_chunk_capped");
+
+            // memcpy(shm + 0x100, pcm_ptr, chunk)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_BUF);
+            em.Mov(Thumb2Emitter.R1, Thumb2Emitter.R10);
+            em.Mov(Thumb2Emitter.R2, Thumb2Emitter.R8);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MEMCPY);
+
+            // Populate shm request header
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 16);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_IN_CHANNELS);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 20);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_IN_RATE);
+            em.StrW(Thumb2Emitter.R8, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_PCM_BYTES);
+
+            // PTS + flags (only on first_slice)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x30);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_no_pts");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R9, 0x28); // buf->pts lo
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R9, 0x2C); // buf->pts hi
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_PTS_NS);
+            em.StrW(Thumb2Emitter.R1, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_PTS_NS + 4);
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.FLAG_HAS_PTS);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_FLAGS);
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x30); // first_slice = 0
+            em.BW("buf_kick_sidecar");
+
+            em.Label("buf_no_pts");
+            em.MovImm32(Thumb2Emitter.R0, 0xFFFFFFFFu);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_PTS_NS);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_PTS_NS + 4);
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_FLAGS);
+
+            em.Label("buf_kick_sidecar");
+            em.DmbIsh();
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_SEQ);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_SEQ);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x28); // target_seq = new_seq
+            em.DmbIsh();
+
+            // syscall(SYS_futex=240, &shm->ReqSeq, FUTEX_WAKE=1, 1, 0, 0, 0)
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 4);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 8);
+            em.MovS(Thumb2Emitter.R0, SpatialShmProtocol.ARM32_SYS_FUTEX);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_SEQ);
+            em.MovS(Thumb2Emitter.R2, SpatialShmProtocol.FUTEX_WAKE);
+            em.MovS(Thumb2Emitter.R3, 1);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_SYSCALL);
+
+            // Wait for shm->RespSeq == target_seq (up to 4 x 50 ms = 200 ms safety bound)
+            em.MovS(Thumb2Emitter.R0, 4);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x34); // wait_iters = 4
+
+            em.Label("buf_wait_resp");
+            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R6, SpatialShmProtocol.OFF_RESP_SEQ);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x28);
+            em.CmpReg(Thumb2Emitter.R3, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_got_resp");
+
+            // Abort immediately if sidecar stopped or probe retired
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_SIDECAR_READY);
+            em.CmpImm(Thumb2Emitter.R0, 1);
+            em.BccW(Thumb2Emitter.COND_NE, "buf_unmap_drop");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_RETIRED);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_NE, "buf_unmap_drop");
+
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x34);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_unmap_drop");
+            em.SubW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x34);
+
+            // syscall(SYS_futex=240, &shm->RespSeq, FUTEX_WAIT=0, observed_resp(r3), &ts_50ms, 0, 0)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x20);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 4);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 8);
+            em.MovS(Thumb2Emitter.R0, SpatialShmProtocol.ARM32_SYS_FUTEX);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R6, SpatialShmProtocol.OFF_RESP_SEQ);
+            em.MovS(Thumb2Emitter.R2, SpatialShmProtocol.FUTEX_WAIT);
+            // r3 already holds observed_resp!
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_SYSCALL);
+            em.BW("buf_wait_resp");
+
+            // Push 0..RespCount IAMF Temporal Units from RespBuf -> state->srcpad!
+            em.Label("buf_got_resp");
+            em.DmbIsh();
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_RESP_COUNT);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_next_slice");
+            em.CmpImm(Thumb2Emitter.R0, SpatialShmProtocol.MAX_RESP_RECORDS);
+            em.BccW(Thumb2Emitter.COND_LS, "buf_cnt_ok");
+            em.MovS(Thumb2Emitter.R0, SpatialShmProtocol.MAX_RESP_RECORDS);
+            em.Label("buf_cnt_ok");
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x2C); // rem_recs
+
+            // Save pcm_ptr/pcm_rem/chunk across push loop in [sp+0x88..0x90]? We have [sp+0x28] free now; reuse r4? No, keep r4=rec_ptr, push loop only needs r4=rec_ptr!
+            // Save r4 (info) isn't needed anymore in BUFFER branch!
+            em.MovImm32(Thumb2Emitter.R0, (uint)SpatialShmProtocol.OFF_RESP_BUF);
+            em.AddReg(Thumb2Emitter.R4, Thumb2Emitter.R6, Thumb2Emitter.R0); // r4 = cur_rec ptr
+
+            em.Label("buf_push_loop");
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x2C);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_next_slice");
+            em.SubW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x2C);
+
+            // rec_len = [r4 + 0x10]
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_LEN);
+            em.CmpImm(Thumb2Emitter.R1, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_advance_rec");
+
+            // out_buf = gst_buffer_new_allocate(0, rec_len, 0)
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.MovS(Thumb2Emitter.R2, 0);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_NEW_ALLOC);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x28); // save out_buf
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "buf_advance_rec");
+
+            // gst_buffer_fill(out_buf, 0, r4 + 24, rec_len)
+            em.MovS(Thumb2Emitter.R1, 0);
+            em.AddW(Thumb2Emitter.R2, Thumb2Emitter.R4, SpatialShmProtocol.REC_HDR_SIZE);
+            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_LEN);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_FILL);
+
+            // Stamp pts (+0x28), dts (+0x30), duration (+0x38) on out_buf
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.SP, 0x28); // out_buf
+            em.LdrW(Thumb2Emitter.R2, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_PTS_NS);
+            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_PTS_NS + 4);
+            em.StrW(Thumb2Emitter.R2, Thumb2Emitter.R1, 0x28); // pts lo
+            em.StrW(Thumb2Emitter.R3, Thumb2Emitter.R1, 0x2C); // pts hi
+            em.StrW(Thumb2Emitter.R2, Thumb2Emitter.R1, 0x30); // dts lo
+            em.StrW(Thumb2Emitter.R3, Thumb2Emitter.R1, 0x34); // dts hi
+            em.LdrW(Thumb2Emitter.R2, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_DUR_NS);
+            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_DUR_NS + 4);
+            em.StrW(Thumb2Emitter.R2, Thumb2Emitter.R1, 0x38); // dur lo
+            em.StrW(Thumb2Emitter.R3, Thumb2Emitter.R1, 0x3C); // dur hi
+
+            // gst_pad_push(state->srcpad, out_buf) (takes ownership of out_buf!)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 8);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_PAD_PUSH);
+
+            em.Label("buf_advance_rec");
+            // r4 += 24 + Align4(rec_len)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R4, SpatialShmProtocol.REC_OFF_LEN);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 3);
+            em.BicImm8(Thumb2Emitter.R0, Thumb2Emitter.R0, 3);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, SpatialShmProtocol.REC_HDR_SIZE);
+            em.AddReg(Thumb2Emitter.R4, Thumb2Emitter.R4, Thumb2Emitter.R0);
+            em.BW("buf_push_loop");
+
+            em.Label("buf_next_slice");
+            em.AddReg(Thumb2Emitter.R10, Thumb2Emitter.R10, Thumb2Emitter.R8);
+            em.SubReg(Thumb2Emitter.R11, Thumb2Emitter.R11, Thumb2Emitter.R8);
+            em.BW("buf_slice_loop");
+
+            em.Label("buf_unmap_drop");
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.SP, 0x38);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_UNMAP);
+
+            em.Label("probe_ret_drop");
+            em.MovS(Thumb2Emitter.R0, 0); // GST_PAD_PROBE_DROP
+            em.BW("probe_epilogue");
+
+            em.Label("probe_ret_ok");
+            em.MovS(Thumb2Emitter.R0, 1); // GST_PAD_PROBE_OK
+            em.BW("probe_epilogue");
+
+            em.Label("probe_ret_remove");
+            em.MovS(Thumb2Emitter.R0, 2); // GST_PAD_PROBE_REMOVE
+            em.BW("probe_epilogue");
+
+            em.Label("probe_ret_handled");
+            em.MovS(Thumb2Emitter.R0, 4); // GST_PAD_PROBE_HANDLED
+
+            em.Label("probe_epilogue");
+            em.AddSp(0x94);
+            em.PopW(0x8FF0); // pop.w {r4-r11, pc}
+
+            byte[] codeBytes = em.FinalizeCode();
+            int totalBytes = CODE_START_REL + codeBytes.Length;
+            if ((uint)totalBytes > plan.CaveMaxBytes)
+                throw new InvalidOperationException($"Spatial cave ({totalBytes} B) exceeds r-xp slack ({plan.CaveMaxBytes} B)");
+
+            byte[] cave = new byte[totalBytes];
+
+            // Populate HDR
+            uint GetSym(string name) => symVAs.TryGetValue(name, out uint v) ? v : 0u;
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_ENABLED, 4), enabled ? 1u : 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_INTERCEPT_ALL_SW, 4), interceptAllSw ? 1u : 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_RETIRED, 4), 0u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_IACB_LEN, 4), (uint)iacbBytes.Length);
+
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_GET_FACTORY, 4),    GetSym("gst_element_get_factory"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_GET_STATIC_PAD, 4), GetSym("gst_element_get_static_pad"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_PAD_ADD_PROBE, 4),  GetSym("gst_pad_add_probe"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_PAD_PUSH, 4),       GetSym("gst_pad_push"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_EV_NEW_CAPS, 4),    GetSym("gst_event_new_caps"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_EV_PARSE_CAPS, 4),  GetSym("gst_event_parse_caps"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_CAPS_NEW_SIMP, 4),  GetSym("gst_caps_new_simple"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_CAPS_FROM_STR, 4),  GetSym("gst_caps_from_string"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_CAPS_GET_STR, 4),   GetSym("gst_caps_get_structure"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_STRUCT_GET_INT, 4), GetSym("gst_structure_get_int"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_BUF_NEW_ALLOC, 4),  GetSym("gst_buffer_new_allocate"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_BUF_FILL, 4),       GetSym("gst_buffer_fill"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_BUF_MAP, 4),        GetSym("gst_buffer_map"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_BUF_UNMAP, 4),      GetSym("gst_buffer_unmap"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_BUF_GET_TYPE, 4),   GetSym("gst_buffer_get_type"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_MINI_UNREF, 4),     GetSym("gst_mini_object_unref"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_OBJ_UNREF, 4),      GetSym("gst_object_unref"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_Q_SET_CAPS, 4),     GetSym("gst_query_set_caps_result"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_Q_SET_ACCEPT, 4),   GetSym("gst_query_set_accept_caps_result"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_G_MALLOC0, 4),      GetSym("g_malloc0"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_G_FREE, 4),         GetSym("g_free"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_G_USLEEP, 4),       GetSym("g_usleep"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_OPEN, 4),           GetSym("open"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_CLOSE, 4),          GetSym("close"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_MMAP, 4),           GetSym("mmap"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_MUNMAP, 4),         GetSym("munmap"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_SYSCALL, 4),        GetSym("syscall"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_MEMCPY, 4),         GetSym("memcpy"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_STRCMP, 4),         GetSym("strcmp"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_STRSTR, 4),         GetSym("strstr"));
+
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_FUN_ED500, 4),      (mmfRuntimeBase + plan.FunEd500FileOffset) | 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_TARGET_CONT_VA, 4),    (mmfRuntimeBase + plan.HookContFileOffset) | 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_PROBE_FN_VA, 4),       em.GetLabelVa("SpatialPadProbe") | 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_DESTROY_FN_VA, 4),     em.GetLabelVa("SpatialProbeDestroy") | 1u);
+            iacbBytes.CopyTo(cave, HDR_IACB_BYTES);
+
+            // Populate STRINGS
+            WriteAsciiZ(cave, STR_IDENTITY,     "identity");
+            WriteAsciiZ(cave, STR_TAP_NAME,     "spatial-bridge-tap");
+            WriteAsciiZ(cave, STR_OMX_DEC,      "omx_audiodec");
+            WriteAsciiZ(cave, STR_OMX_NAME,     "spatial-iamf-dec");
+            WriteAsciiZ(cave, STR_SINK,         "sink");
+            WriteAsciiZ(cave, STR_SRC,          "src");
+            WriteAsciiZ(cave, STR_SHM_PATH,     SpatialShmProtocol.DefaultShmPath);
+            WriteAsciiZ(cave, STR_IAMF_MIME,    "audio/x-iamf");
+            WriteAsciiZ(cave, STR_RATE,         "rate");
+            WriteAsciiZ(cave, STR_CHANNELS,     "channels");
+            WriteAsciiZ(cave, STR_CODEC_DATA,   "codec_data");
+            WriteAsciiZ(cave, STR_FFDEC_TRUEHD, "ffdec_truehd");
+            WriteAsciiZ(cave, STR_FFDEC_DCA,    "ffdec_dca");
+            WriteAsciiZ(cave, STR_RAW_CAPS,     "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, channels=(int)[1,8]");
+
+            Array.Copy(codeBytes, 0, cave, CODE_START_REL, codeBytes.Length);
+
+            return new SpatialCaveLayout
+            {
+                CaveFileOffset = plan.CaveFileOffset,
+                HdrOffset = plan.CaveFileOffset,
+                StringsOffset = plan.CaveFileOffset + STR_IDENTITY,
+                HookOffset = plan.CaveFileOffset + (em.GetLabelVa("SpatialAudiobinHook") - caveVa),
+                DestroyOffset = plan.CaveFileOffset + (em.GetLabelVa("SpatialProbeDestroy") - caveVa),
+                ProbeOffset = plan.CaveFileOffset + (em.GetLabelVa("SpatialPadProbe") - caveVa),
+                TotalBytes = totalBytes,
+                CaveBytes = cave
+            };
+        }
+
+        // =========================================================================
+        //  Live Linux /proc/<muse_pid>/mem COW Apply, Verify & Restore (Zero Flash!)
+        // =========================================================================
+        public static readonly string[] RequiredRuntimeSymbols =
+        {
+            "gst_element_get_factory", "gst_element_get_static_pad", "gst_pad_add_probe", "gst_pad_push",
+            "gst_event_new_caps", "gst_event_parse_caps", "gst_caps_new_simple", "gst_caps_from_string",
+            "gst_caps_get_structure", "gst_structure_get_int", "gst_buffer_new_allocate", "gst_buffer_fill",
+            "gst_buffer_map", "gst_buffer_unmap", "gst_buffer_get_type", "gst_mini_object_unref",
+            "gst_object_unref", "gst_query_set_caps_result", "gst_query_set_accept_caps_result",
+            "g_malloc0", "g_free", "g_usleep", "open", "close", "mmap", "munmap", "syscall", "memcpy", "strcmp", "strstr"
+        };
+
+        public static int FindMuseServerPid()
+        {
+            if (!Compat.IsLinux()) return 0;
+            try
+            {
+                foreach (string dir in Directory.EnumerateDirectories("/proc"))
+                {
+                    string name = Path.GetFileName(dir);
+                    if (!int.TryParse(name, out int pid) || pid <= 1) continue;
+                    try
+                    {
+                        string comm = File.ReadAllText(Path.Combine(dir, "comm")).Trim();
+                        if (comm == "muse-server") return pid;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        private static Dictionary<string, (uint BaseVa, string Path)> ParseProcMapsRxp(int pid)
+        {
+            var result = new Dictionary<string, (uint, string)>(StringComparer.Ordinal);
+            foreach (string line in File.ReadLines($"/proc/{pid}/maps"))
+            {
+                if (!line.Contains(" r-xp ")) continue;
+                string[] parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 6) continue;
+                string[] range = parts[0].Split('-');
+                if (range.Length != 2) continue;
+                if (!uint.TryParse(range[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint start)) continue;
+                if (!uint.TryParse(parts[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint fileOff)) continue;
+                string libPath = parts[parts.Length - 1];
+                string baseName = Path.GetFileName(libPath);
+                if (!result.ContainsKey(baseName))
+                    result[baseName] = (start - fileOff, libPath);
+            }
+            return result;
+        }
+
+        private static Dictionary<string, uint> ResolveRuntimeSymbols(Dictionary<string, (uint BaseVa, string Path)> maps, out List<string> missing)
+        {
+            var resolved = new Dictionary<string, uint>(StringComparer.Ordinal);
+            var needed = new HashSet<string>(RequiredRuntimeSymbols, StringComparer.Ordinal);
+            string[] searchLibs = { "libgstreamer-1.0.so.0", "libglib-2.0.so.0", "libc.so.6", "libmmfplayer.so.0.0.0" };
+
+            foreach (var kv in maps)
+            {
+                bool match = false;
+                foreach (string prefix in searchLibs)
+                {
+                    if (kv.Key.StartsWith(prefix, StringComparison.Ordinal)) { match = true; break; }
+                }
+                if (!match) continue;
+                try
+                {
+                    byte[] bytes = File.ReadAllBytes(kv.Value.Path);
+                    var elf = Elf32Mini.TryParse(bytes, out _);
+                    if (elf == null) continue;
+                    foreach (string sym in needed.ToArray())
+                    {
+                        if (elf.DynSyms.TryGetValue(sym, out uint stVal))
+                        {
+                            resolved[sym] = kv.Value.BaseVa + stVal;
+                            needed.Remove(sym);
+                        }
+                    }
+                }
+                catch { }
+            }
+            missing = needed.OrderBy(s => s, StringComparer.Ordinal).ToList();
+            return resolved;
+        }
+
+        public static SystemWideVerifyResult VerifyLiveStock()
+        {
+            var res = new SystemWideVerifyResult();
+            if (!Compat.IsLinux())
+            {
+                res.Message = "non-linux-host";
+                return res;
+            }
+            if (!File.Exists(LIB_MMF) || !File.Exists(LIB_FF))
+            {
+                res.Message = "missing-system-libs";
+                return res;
+            }
+            byte[] mmfBytes = File.ReadAllBytes(LIB_MMF);
+            byte[] ffBytes = File.ReadAllBytes(LIB_FF);
+            var plan = DiscoverFromBuffers(mmfBytes, ffBytes);
+            res.FirmwareId = plan.FirmwareId;
+            res.MmfSha256 = plan.MmfSha256;
+            res.FfSha256 = plan.FfSha256;
+            res.OtaSupported = plan.Ok;
+            res.MusePid = FindMuseServerPid();
+            if (!plan.Ok)
+            {
+                res.Message = $"ota-unsupported:{plan.Error}";
+                return res;
+            }
+            if (res.MusePid <= 0)
+            {
+                res.Ok = true;
+                res.IsStock = true;
+                res.Message = "muse-server-not-running";
+                return res;
+            }
+            var maps = ParseProcMapsRxp(res.MusePid);
+            if (!maps.TryGetValue(Path.GetFileName(LIB_MMF), out var mmfMap))
+            {
+                res.Ok = true;
+                res.IsStock = true;
+                res.Message = "libmmfplayer-not-mapped";
+                return res;
+            }
+            int fd = open($"/proc/{res.MusePid}/mem", O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+            {
+                res.Message = $"open-proc-mem-failed(errno={Marshal.GetLastWin32Error()})";
+                return res;
+            }
+            try
+            {
+                byte[] hookCur = new byte[4];
+                if (!ReadMem(fd, mmfMap.BaseVa + plan.HookSiteFileOffset, hookCur))
+                {
+                    res.Message = "pread64-failed";
+                    return res;
+                }
+                var hookPatch = plan.MmfPatches.First(p => p.Label == "mmf_hook_spatial");
+                res.IsStock = hookCur.AsSpan().SequenceEqual(hookPatch.Expected);
+                res.IsPatched = hookCur.AsSpan().SequenceEqual(hookPatch.Replacement);
+                res.Ok = res.IsStock || res.IsPatched;
+                res.Message = res.IsPatched ? "patched-active" : (res.IsStock ? "stock-clean" : "unknown-bytes-at-hook");
+                return res;
+            }
+            finally { close(fd); }
+        }
+
+        public static SystemWidePatchResult ApplyLive(byte[] iacbBytes, bool interceptAllSw = false)
+        {
+            var res = new SystemWidePatchResult();
+            if (!Compat.IsLinux()) { res.Message = "linux-only"; return res; }
+            if (!File.Exists(LIB_MMF) || !File.Exists(LIB_FF)) { res.Message = "missing-system-libs"; return res; }
+
+            byte[] mmfBytes = File.ReadAllBytes(LIB_MMF);
+            byte[] ffBytes = File.ReadAllBytes(LIB_FF);
+            var plan = DiscoverFromBuffers(mmfBytes, ffBytes);
+            res.FirmwareId = plan.FirmwareId;
+            res.DiscoveryMode = plan.DiscoveryMode;
+            if (!plan.Ok)
+            {
+                res.OtaBlocked = true;
+                res.Message = $"ota-fail-closed:{plan.Error}";
+                return res;
+            }
+
+            int pid = FindMuseServerPid();
+            res.MusePid = pid;
+            if (pid <= 0) { res.Message = "muse-server-not-found"; return res; }
+
+            var maps = ParseProcMapsRxp(pid);
+            if (!maps.TryGetValue(Path.GetFileName(LIB_MMF), out var mmfMap))
+            { res.Message = "libmmfplayer-not-mapped-in-muse-server"; return res; }
+
+            var symVAs = ResolveRuntimeSymbols(maps, out var missingSyms);
+            if (missingSyms.Count > 0)
+            {
+                res.OtaBlocked = true;
+                res.Message = "missing-runtime-symbols:" + string.Join(",", missingSyms);
+                return res;
+            }
+
+            var cave = BuildSpatialCave(plan, mmfMap.BaseVa, symVAs, iacbBytes, enabled: true, interceptAllSw: interceptAllSw);
+            res.CaveBytes = cave.TotalBytes;
+
+            int fd = open($"/proc/{pid}/mem", O_RDWR | O_CLOEXEC);
+            if (fd < 0) { res.Message = $"open-proc-mem-rw-failed(errno={Marshal.GetLastWin32Error()})"; return res; }
+            try
+            {
+                // Step 1: Write single-page r-xp cave BEFORE installing hook branch!
+                if (!WriteMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, cave.CaveBytes))
+                { res.Message = "write-cave-failed"; return res; }
+
+                int applied = 0;
+                // Step 2: Apply libmmfplayer.so patches (with strict expected-or-already-patched guard)
+                foreach (var p in plan.MmfPatches)
+                {
+                    if (!ApplyOnePatch(fd, mmfMap.BaseVa + p.FileOffset, p.Expected, p.Replacement, out string perr))
+                    { res.OtaBlocked = true; res.Message = $"mmf-patch-mismatch:{p.Label}:{perr}"; return res; }
+                    applied++;
+                }
+
+                // Step 3: Apply libgstffmpeg.so patches if already mapped (may be lazy-loaded on first playback)
+                if (maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
+                {
+                    foreach (var p in plan.FfPatches)
+                    {
+                        if (!ApplyOnePatch(fd, ffMap.BaseVa + p.FileOffset, p.Expected, p.Replacement, out string perr))
+                        { res.OtaBlocked = true; res.Message = $"ff-patch-mismatch:{p.Label}:{perr}"; return res; }
+                        applied++;
+                    }
+                }
+
+                res.Ok = true;
+                res.AppliedPatches = applied;
+                res.Message = $"applied({applied} patches, cave={cave.TotalBytes}B, pid={pid})";
+                return res;
+            }
+            finally { close(fd); }
+        }
+
+        public static SystemWidePatchResult RestoreLiveToStock()
+        {
+            var res = new SystemWidePatchResult();
+            if (!Compat.IsLinux()) { res.Message = "linux-only"; return res; }
+            if (!File.Exists(LIB_MMF) || !File.Exists(LIB_FF)) { res.Ok = true; res.Message = "no-libs"; return res; }
+
+            byte[] mmfBytes = File.ReadAllBytes(LIB_MMF);
+            byte[] ffBytes = File.ReadAllBytes(LIB_FF);
+            var plan = DiscoverFromBuffers(mmfBytes, ffBytes);
+            res.FirmwareId = plan.FirmwareId;
+            if (!plan.Ok) { res.Message = $"plan-unavailable:{plan.Error}"; return res; }
+
+            int pid = FindMuseServerPid();
+            res.MusePid = pid;
+            if (pid <= 0) { res.Ok = true; res.Message = "muse-server-not-running"; return res; }
+
+            var maps = ParseProcMapsRxp(pid);
+            int fd = open($"/proc/{pid}/mem", O_RDWR | O_CLOEXEC);
+            if (fd < 0) { res.Message = $"open-proc-mem-rw-failed(errno={Marshal.GetLastWin32Error()})"; return res; }
+            try
+            {
+                int restored = 0;
+                if (maps.TryGetValue(Path.GetFileName(LIB_MMF), out var mmfMap))
+                {
+                    // Step 1: Retire active probes first (HDR_ENABLED=0, HDR_RETIRED=1)
+                    byte[] retireHdr = new byte[12];
+                    BinaryPrimitives.WriteUInt32LittleEndian(retireHdr.AsSpan(HDR_ENABLED, 4), 0u);
+                    BinaryPrimitives.WriteUInt32LittleEndian(retireHdr.AsSpan(HDR_RETIRED, 4), 1u);
+                    WriteMem(fd, mmfMap.BaseVa + plan.CaveFileOffset, retireHdr);
+
+                    // Step 2: Restore all libmmfplayer patch sites in reverse order (hook first!)
+                    for (int i = plan.MmfPatches.Count - 1; i >= 0; i--)
+                    {
+                        var p = plan.MmfPatches[i];
+                        if (WriteMem(fd, mmfMap.BaseVa + p.FileOffset, p.Expected)) restored++;
+                    }
+                }
+                if (maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
+                {
+                    foreach (var p in plan.FfPatches)
+                    {
+                        if (WriteMem(fd, ffMap.BaseVa + p.FileOffset, p.Expected)) restored++;
+                    }
+                }
+                res.Ok = true;
+                res.AppliedPatches = restored;
+                res.Message = $"restored-stock({restored} sites, pid={pid})";
+                return res;
+            }
+            finally { close(fd); }
+        }
+
+        private static bool ApplyOnePatch(int fd, uint addr, byte[] expected, byte[] replacement, out string err)
+        {
+            err = "";
+            byte[] cur = new byte[expected.Length];
+            if (!ReadMem(fd, addr, cur)) { err = "pread64-failed"; return false; }
+            if (cur.AsSpan().SequenceEqual(replacement)) return true; // idempotent
+            if (!cur.AsSpan().SequenceEqual(expected))
+            {
+                err = $"expected={BitConverter.ToString(expected).Replace("-", "")},got={BitConverter.ToString(cur).Replace("-", "")}";
+                return false;
+            }
+            if (!WriteMem(fd, addr, replacement)) { err = "pwrite64-failed"; return false; }
+            return true;
+        }
+
+        private static bool ReadMem(int fd, uint addr, byte[] buf)
+        {
+            fixed (byte* p = buf)
+            {
+                int total = 0;
+                while (total < buf.Length)
+                {
+                    long n = pread64(fd, p + total, (IntPtr)(buf.Length - total), (long)addr + total).ToInt64();
+                    if (n <= 0) return false;
+                    total += (int)n;
+                }
+            }
+            return true;
+        }
+
+        private static bool WriteMem(int fd, uint addr, byte[] buf)
+        {
+            fixed (byte* p = buf)
+            {
+                int total = 0;
+                while (total < buf.Length)
+                {
+                    long n = pwrite64(fd, p + total, (IntPtr)(buf.Length - total), (long)addr + total).ToInt64();
+                    if (n <= 0) return false;
+                    total += (int)n;
+                }
+            }
+            return true;
+        }
+
+        // =========================================================================
+        //  Helpers
+        // =========================================================================
+        public static string Sha256Hex(byte[] data)
+        {
+            using var sha = SHA256.Create();
+            byte[] hash = sha.ComputeHash(data);
+            var sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+
+        private static List<int> FindAll(byte[] data, byte[] needle, int start, int end, int step)
+        {
+            var hits = new List<int>();
+            int limit = Math.Min(end, data.Length) - needle.Length;
+            for (int i = Math.Max(0, start); i <= limit; i += step)
+            {
+                if (SliceEq(data, i, needle)) hits.Add(i);
+            }
+            return hits;
+        }
+
+        private static bool SliceEq(byte[] data, int off, byte[] pat)
+        {
+            if (off < 0 || off + pat.Length > data.Length) return false;
+            for (int i = 0; i < pat.Length; i++)
+                if (data[off + i] != pat[i]) return false;
+            return true;
+        }
+
+        private static byte[] CopySlice(byte[] data, int off, int len)
+        {
+            byte[] res = new byte[len];
+            Buffer.BlockCopy(data, off, res, 0, len);
+            return res;
+        }
+
+        private static void WriteAsciiZ(byte[] dst, int off, string s)
+        {
+            byte[] b = Encoding.ASCII.GetBytes(s);
+            Buffer.BlockCopy(b, 0, dst, off, b.Length);
+            dst[off + b.Length] = 0;
+        }
+    }
+}

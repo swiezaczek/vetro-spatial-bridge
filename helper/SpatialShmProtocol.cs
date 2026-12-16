@@ -1,0 +1,259 @@
+using System;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+
+namespace SpatialBridge
+{
+    /// <summary>
+    /// Binary shared-memory RPC protocol between muse-server (SpatialPadProbe in libmmfplayer.so)
+    /// and the .NET SpatialShmSidecar process via /dev/shm/vetro_spatial_shm (256 KiB RAM-only).
+    /// All multi-byte integers are little-endian (ARM32/x86_64).
+    /// </summary>
+    public static unsafe class SpatialShmProtocol
+    {
+        public const string DefaultShmPath = "/dev/shm/vetro_spatial_shm";
+        public const uint MagicValue = 0x56535032u; // "VSP2"
+        public const uint ProtocolVersion = 1u;
+        public const int TotalSize = 262144;        // 256 KiB (0x40000)
+
+        // Header field offsets (0x0000 .. 0x00FF)
+        public const int OFF_MAGIC           = 0x00;
+        public const int OFF_VERSION         = 0x04;
+        public const int OFF_SIDECAR_READY   = 0x08;
+        public const int OFF_SIDECAR_PID     = 0x0C;
+        public const int OFF_REQ_SEQ         = 0x10;
+        public const int OFF_RESP_SEQ        = 0x14;
+        public const int OFF_STREAM_GEN      = 0x18;
+        public const int OFF_FLUSH_GEN       = 0x1C;
+        public const int OFF_IN_RATE         = 0x20;
+        public const int OFF_IN_CHANNELS     = 0x24;
+        public const int OFF_REQ_PCM_BYTES   = 0x28;
+        public const int OFF_REQ_FLAGS       = 0x2C;
+        public const int OFF_REQ_PTS_NS      = 0x30; // uint64
+        public const int OFF_RESP_COUNT      = 0x38;
+        public const int OFF_RESP_STATUS     = 0x3C;
+        public const int OFF_TOTAL_FRAMES_IN = 0x40; // uint64
+        public const int OFF_TOTAL_TUS_OUT   = 0x48; // uint64
+        public const int OFF_HEARTBEAT_MS    = 0x50; // uint64
+        public const int OFF_UPMIX_MODE      = 0x58;
+        public const int OFF_BITRATE_KBPS    = 0x5C;
+        public const int OFF_PRESKIP_SAMPLES = 0x60;
+        public const int OFF_IACB_LEN        = 0x64;
+        public const int OFF_IACB_BYTES      = 0x68; // up to 160 bytes -> 0x108
+        public const int MAX_IACB_BYTES      = 160;
+
+        // Request / Response payload regions
+        public const int OFF_REQ_BUF         = 0x0200;
+        public const int MAX_REQ_PCM_BYTES   = 0x10000; // 64 KiB
+        public const int OFF_RESP_BUF        = 0x10200;
+        public const int MAX_RESP_BUF_BYTES  = TotalSize - OFF_RESP_BUF; // 196 096 B
+        public const int MAX_RESP_RECORDS    = 16;
+
+        // Response record header (24 bytes, followed by PayloadLen bytes, 4-byte aligned)
+        public const int REC_HDR_SIZE        = 24;
+        public const int REC_OFF_PTS_NS      = 0x00; // uint64
+        public const int REC_OFF_DUR_NS      = 0x08; // uint64
+        public const int REC_OFF_LEN         = 0x10; // uint32
+        public const int REC_OFF_RESERVED    = 0x14; // uint32
+
+        public const ulong GST_CLOCK_TIME_NONE = ulong.MaxValue;
+        public const ulong IAMF_FRAME_DUR_NS   = 20_000_000UL; // 960 / 48000 = 20 ms
+
+        public const uint FLAG_HAS_PTS     = 1u << 0;
+        public const uint FLAG_FLUSH_DRAIN = 1u << 1;
+
+        public const uint UPMIX_ELEVATE_SURROUNDS = 0u;
+        public const uint UPMIX_REAR_TO_HEIGHT    = 1u;
+        public const uint UPMIX_DIRECT            = 2u;
+
+        // ARM32/x86_64 Linux shared futex constants
+        // Note: __NR_futex is 240 on ARM32 EABI and 202 on x86_64 (never use FUTEX_PRIVATE_FLAG across processes!)
+        public const int ARM32_SYS_FUTEX = 240;
+        public const int X64_SYS_FUTEX   = 202;
+        public const int FUTEX_WAIT      = 0;
+        public const int FUTEX_WAKE      = 1;
+
+        public static uint UpmixModeToCode(string? mode)
+        {
+            string m = (mode ?? "elevate-surrounds").Trim().ToLowerInvariant();
+            if (m == "rear-to-height") return UPMIX_REAR_TO_HEIGHT;
+            if (m == "direct") return UPMIX_DIRECT;
+            return UPMIX_ELEVATE_SURROUNDS;
+        }
+
+        public static string CodeToUpmixMode(uint code) => code switch
+        {
+            UPMIX_REAR_TO_HEIGHT => "rear-to-height",
+            UPMIX_DIRECT => "direct",
+            _ => "elevate-surrounds"
+        };
+
+        public static void InitializeHeader(
+            Span<byte> shm,
+            int sidecarPid,
+            int bitrateKbps,
+            string upmixMode,
+            int preSkipSamples,
+            ReadOnlySpan<byte> iacbBytes)
+        {
+            if (shm.Length < TotalSize)
+                throw new ArgumentException($"SHM buffer must be >= {TotalSize} bytes");
+            shm.Slice(0, OFF_REQ_BUF).Clear();
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_MAGIC, 4), MagicValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_VERSION, 4), ProtocolVersion);
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_SIDECAR_READY, 4), 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_SIDECAR_PID, 4), (uint)Math.Max(0, sidecarPid));
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_IN_RATE, 4), 48000u);
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_IN_CHANNELS, 4), 8u);
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_UPMIX_MODE, 4), UpmixModeToCode(upmixMode));
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_BITRATE_KBPS, 4), (uint)Math.Clamp(bitrateKbps, 192, 1024));
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_PRESKIP_SAMPLES, 4), (uint)Math.Max(0, preSkipSamples));
+            int iacbCopy = Math.Min(iacbBytes.Length, MAX_IACB_BYTES);
+            BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_IACB_LEN, 4), (uint)iacbCopy);
+            if (iacbCopy > 0) iacbBytes.Slice(0, iacbCopy).CopyTo(shm.Slice(OFF_IACB_BYTES, iacbCopy));
+            BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(OFF_HEARTBEAT_MS, 8), (ulong)Compat.MonotonicMs());
+        }
+
+        public static int Align4(int n) => (n + 3) & ~3;
+
+        // Linux native mmap/futex P/Invoke for live TV operation
+        private const int O_CREAT   = 0x40;
+        private const int O_RDWR    = 0x02;
+        private const int O_CLOEXEC = 0x80000;
+        private const int PROT_RW   = 0x03;
+        private const int MAP_SHARED = 0x01;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Timespec32
+        {
+            public int tv_sec;
+            public int tv_nsec;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Timespec64
+        {
+            public long tv_sec;
+            public long tv_nsec;
+        }
+
+        [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+        private static extern int NativeOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mode);
+
+        [DllImport("libc", EntryPoint = "chmod", SetLastError = true)]
+        private static extern int NativeChmod([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
+
+        [DllImport("libc", EntryPoint = "ftruncate", SetLastError = true)]
+        private static extern int NativeFtruncate(int fd, IntPtr length);
+
+        [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+        private static extern int NativeClose(int fd);
+
+        [DllImport("libc", EntryPoint = "unlink", SetLastError = true)]
+        private static extern int NativeUnlink([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
+        [DllImport("libc", EntryPoint = "mmap", SetLastError = true)]
+        private static extern IntPtr NativeMmap(IntPtr addr, IntPtr length, int prot, int flags, int fd, IntPtr offset);
+
+        [DllImport("libc", EntryPoint = "munmap", SetLastError = true)]
+        private static extern int NativeMunmap(IntPtr addr, IntPtr length);
+
+        [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+        private static extern int NativeSyscallFutex(int sysno, void* uaddr, int op, uint val, void* timeout, void* uaddr2, uint val3);
+
+        public static int LinuxFutexSysno => RuntimeInformation.ProcessArchitecture == Architecture.X64
+            ? X64_SYS_FUTEX
+            : ARM32_SYS_FUTEX;
+
+        public static void FutexWait(uint* uaddr, uint expectedVal, int timeoutMs)
+        {
+            if (!Compat.IsLinux() || uaddr == null) return;
+            int sec = timeoutMs / 1000;
+            int nsec = (timeoutMs % 1000) * 1_000_000;
+            if (IntPtr.Size == 4)
+            {
+                Timespec32 ts = new Timespec32 { tv_sec = sec, tv_nsec = nsec };
+                NativeSyscallFutex(LinuxFutexSysno, uaddr, FUTEX_WAIT, expectedVal, &ts, null, 0);
+            }
+            else
+            {
+                Timespec64 ts = new Timespec64 { tv_sec = sec, tv_nsec = nsec };
+                NativeSyscallFutex(LinuxFutexSysno, uaddr, FUTEX_WAIT, expectedVal, &ts, null, 0);
+            }
+        }
+
+        public static void FutexWake(uint* uaddr, uint count = 1u)
+        {
+            if (!Compat.IsLinux() || uaddr == null) return;
+            NativeSyscallFutex(LinuxFutexSysno, uaddr, FUTEX_WAKE, count, null, null, 0);
+        }
+
+        public sealed class MappedShmRegion : IDisposable
+        {
+            private IntPtr _ptr;
+            private readonly int _size;
+            private readonly string _path;
+            private readonly bool _unlinkOnDispose;
+            private bool _disposed;
+
+            public byte* Pointer => (byte*)_ptr;
+            public int Size => _size;
+            public string Path => _path;
+            public Span<byte> AsSpan() => _ptr == IntPtr.Zero ? Span<byte>.Empty : new Span<byte>((void*)_ptr, _size);
+
+            private MappedShmRegion(IntPtr ptr, int size, string path, bool unlinkOnDispose)
+            {
+                _ptr = ptr;
+                _size = size;
+                _path = path;
+                _unlinkOnDispose = unlinkOnDispose;
+            }
+
+            public static MappedShmRegion CreateOrOpenLinux(string path, int size = TotalSize, bool unlinkOnDispose = true)
+            {
+                if (!Compat.IsLinux())
+                    throw new PlatformNotSupportedException("POSIX mmap /dev/shm is Linux-only");
+                int fd = NativeOpen(path, O_CREAT | O_RDWR | O_CLOEXEC, 0x1B6 /* 0666 */);
+                if (fd < 0)
+                    throw new InvalidOperationException($"open({path}) failed errno={Marshal.GetLastWin32Error()}");
+                try
+                {
+                    NativeChmod(path, 0x1B6 /* 0666 so muse-server can open O_RDWR */);
+                    if (NativeFtruncate(fd, (IntPtr)size) != 0)
+                        throw new InvalidOperationException($"ftruncate({path}, {size}) failed errno={Marshal.GetLastWin32Error()}");
+                    IntPtr p = NativeMmap(IntPtr.Zero, (IntPtr)size, PROT_RW, MAP_SHARED, fd, IntPtr.Zero);
+                    if (p == IntPtr.Zero || p == new IntPtr(-1))
+                        throw new InvalidOperationException($"mmap({path}) failed errno={Marshal.GetLastWin32Error()}");
+                    return new MappedShmRegion(p, size, path, unlinkOnDispose);
+                }
+                finally
+                {
+                    NativeClose(fd);
+                }
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (_ptr != IntPtr.Zero)
+                {
+                    try
+                    {
+                        uint* ready = (uint*)((byte*)_ptr + OFF_SIDECAR_READY);
+                        *ready = 0u;
+                        System.Threading.Thread.MemoryBarrier();
+                        FutexWake((uint*)((byte*)_ptr + OFF_RESP_SEQ), 4u);
+                    }
+                    catch { }
+                    try { NativeMunmap(_ptr, (IntPtr)_size); } catch { }
+                    _ptr = IntPtr.Zero;
+                }
+                if (_unlinkOnDispose && Compat.IsLinux())
+                {
+                    try { NativeUnlink(_path); } catch { }
+                }
+            }
+        }
+    }
+}

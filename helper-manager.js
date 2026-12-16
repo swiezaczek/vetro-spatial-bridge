@@ -4,11 +4,14 @@ var fs = require('fs');
 var path = require('path');
 var http = require('http');
 var configLib = require('./config.js');
+var ppWhitelist = require('./pp-whitelist.js');
 
 var WORK_DIR = '/tmp/vetro-spatial-bridge';
 var DLL_PATH = WORK_DIR + '/spatial-bridge.dll';
 var RUNTIME_CFG_PATH = WORK_DIR + '/spatial-bridge.runtimeconfig.json';
+var VERSION_PATH = WORK_DIR + '/version.txt';
 var STATUS_PATH = WORK_DIR + '/status.json';
+var SHM_PATH = '/dev/shm/vetro_spatial_shm';
 var UNIT_NAME = 'vetro-spatial-bridge';
 var DOTNET_BIN = '/usr/bin/dotnet';
 
@@ -124,6 +127,7 @@ function delayMs(ms) {
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
+    var expectedVersion = String(opts.version || '0.3.0-beta.1');
     var execFn = opts.execute;
     var healthFn = typeof opts.probeHealth === 'function' ? opts.probeHealth : probeHelperHealth;
     var log = typeof opts.log === 'function' ? opts.log : function () {};
@@ -175,6 +179,7 @@ function createHelperManager(opts) {
                 'chmod 0644 ' + DLL_PATH + '.tmp; ' +
                 'chsmack -a "_" ' + DLL_PATH + '.tmp >/dev/null 2>&1 || true; ' +
                 'mv -f ' + DLL_PATH + '.tmp ' + DLL_PATH + '; ' +
+                'printf %s ' + shellQuote(expectedVersion) + ' > ' + VERSION_PATH + '; ' +
                 'echo "EXTRACTED_BYTES=$(wc -c < ' + DLL_PATH + ')"';
             return execChecked(cmd, 15000, 'extractBinary').then(function (r) {
                 stagedReady = true;
@@ -250,6 +255,81 @@ function createHelperManager(opts) {
         return runOneShot(['--probe-url', String(sourceUrl || '')], 15000, 'probeUrl');
     }
 
+    function runVerifySystemWide() {
+        return runOneShot(['--verify-system-wide'], 15000, 'verifySystemWide');
+    }
+
+    function runRestoreSystemWide() {
+        return runOneShot(['--restore-system-wide'], 12000, 'restoreSystemWide');
+    }
+
+    function readPpWhitelistStatus() {
+        return ensureExec().then(function () {
+            return execFn(ppWhitelist.buildStatusCommand(''), 5000).then(function (r) {
+                return ppWhitelist.parseStatusOutput(r && r.stdout);
+            });
+        });
+    }
+
+    function installPpWhitelist() {
+        return ensureExec().then(function () {
+            return execFn(ppWhitelist.buildStatusCommand(''), 5000).then(function (r) {
+                var st = ppWhitelist.parseStatusOutput(r && r.stdout);
+                if (!st.available) {
+                    return { ok: false, skipped: true, reason: st.reason || 'not-found', status: st };
+                }
+                if (st.mounted && st.ppAllowAllHttpApps === false) {
+                    return { ok: true, alreadyMounted: true, path: st.path, status: st };
+                }
+                var rawJson = ppWhitelist.buildStatusCommand(st.path);
+                return execFn(rawJson, 5000).then(function (r2) {
+                    var out2 = String((r2 && r2.stdout) || '');
+                    var bIdx = out2.indexOf('PP_JSON_BEGIN');
+                    var eIdx = out2.indexOf('PP_JSON_END', bIdx >= 0 ? bIdx : 0);
+                    var jsonStr = (bIdx >= 0 && eIdx > bIdx) ? out2.slice(bIdx + 13, eIdx).replace(/^\s+|\s+$/g, '') : '';
+                    var xform = ppWhitelist.transformWhitelistJson(jsonStr);
+                    var b64 = toBuf(xform.source, 'utf8').toString('base64');
+                    return execChecked(ppWhitelist.buildInstallFromBase64Command(b64, st.path), 6000, 'installPpWhitelist').then(function () {
+                        return { ok: true, mounted: true, path: st.path, stockSha256: xform.stockSha256 };
+                    });
+                });
+            });
+        });
+    }
+
+    function uninstallPpWhitelist() {
+        return ensureExec().then(function () {
+            return execFn(ppWhitelist.buildUninstallCommand(''), 6000).then(function (r) {
+                return { ok: true, status: ppWhitelist.parseStatusOutput(r && r.stdout) };
+            });
+        });
+    }
+
+    function probeSystemWideHealth(port) {
+        return new Promise(function (resolve) {
+            var done = false;
+            var req = http.request({
+                hostname: '127.0.0.1',
+                port: port,
+                path: '/internal/system-wide-status',
+                method: 'GET'
+            }, function (res) {
+                var chunks = [];
+                res.on('data', function (c) { chunks.push(c); });
+                res.on('end', function () {
+                    if (done) return;
+                    done = true;
+                    var parsed = null;
+                    try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (e) {}
+                    resolve({ ok: res.statusCode === 200, body: parsed });
+                });
+            });
+            req.on('error', function () { if (!done) { done = true; resolve({ ok: false }); } });
+            req.setTimeout(500, function () { if (!done) { done = true; try { req.abort(); } catch (e) {} resolve({ ok: false }); } });
+            req.end();
+        });
+    }
+
     function readStatus() {
         return ensureExec().then(function () {
             var cmd = 'u=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null || echo inactive); echo "UNIT=${u:-inactive}"; ' +
@@ -257,7 +337,8 @@ function createHelperManager(opts) {
                 'apid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null || echo 0); ' +
                 'amnt=$(grep -c -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null || echo 0); ' +
                 'echo "AUDIO=${a:-inactive} AUDIO_PID=${apid:-0} AUDIO_MNT=${amnt:-0}"; ' +
-                'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ]; then echo "STAGED=1"; else echo "STAGED=0"; fi; ' +
+                'sver=$(cat ' + VERSION_PATH + ' 2>/dev/null || true); ' +
+                'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ] && [ "$sver" = ' + shellQuote(expectedVersion) + ' ]; then echo "STAGED=1"; else echo "STAGED=0"; fi; ' +
                 'if [ -f ' + STATUS_PATH + ' ]; then cat ' + STATUS_PATH + '; fi';
             return execFn(cmd, 4000).then(function (r) {
                 var out = String((r && r.stdout) || '');
@@ -285,11 +366,54 @@ function createHelperManager(opts) {
 
     function stopHelper() {
         return ensureExec().then(function () {
-            return execChecked(buildStopUnitCommand(), 8000, 'stopHelper').then(function (r) {
+            return execChecked(buildStopUnitCommand() + '; rm -f ' + SHM_PATH, 8000, 'stopHelper').then(function (r) {
                 stagedReady = false;
                 log('helper stopped & tmpfs cleaned');
                 return { ok: true, output: String((r && r.stdout) || '').trim() };
             });
+        });
+    }
+
+    function startSystemWideHelper(cfg) {
+        var norm = configLib.normalize(cfg);
+        return extractBinary(true).then(function () {
+            return execChecked(buildStopUnitOnlyCommand(), 5000, 'stopBeforeSystemWide');
+        }).then(function () {
+            var stopPost = 'rm -f ' + SHM_PATH + ';' + ppWhitelist.buildExecStopPostSnippet('');
+            var args = [
+                'systemd-run',
+                '--unit=' + UNIT_NAME,
+                '--collect',
+                '--no-block',
+                '-p', 'TimeoutStopSec=8s',
+                '-p', 'ExecStopPost=/bin/sh -c ' + shellQuote(stopPost),
+                '-p', 'Environment=DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 DOTNET_ReadyToRun=1 DOTNET_TieredCompilation=0 COMPlus_TieredCompilation=0',
+                '-p', 'StandardOutput=null',
+                '-p', 'StandardError=null',
+                DOTNET_BIN, DLL_PATH,
+                '--serve',
+                '--system-wide',
+                '--host', '127.0.0.1',
+                '--port', String(norm.helperPort),
+                '--idle-timeout-sec', String(norm.idleTimeoutSec),
+                '--bitrate', String(norm.bitrateKbps),
+                '--test-duration', String(norm.testDurationSec),
+                '--video', norm.includeTestVideo ? '1' : '0',
+                '--upmix', norm.upmixMode,
+                '--status-file', STATUS_PATH
+            ];
+            if (norm.systemWideAllSw) {
+                args.push('--system-wide-all-sw');
+            }
+            var parts = [];
+            for (var i = 0; i < args.length; i++) {
+                var a = String(args[i]);
+                parts.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
+            }
+            var runCmd = 'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' + parts.join(' ');
+            return execChecked(runCmd, 12000, 'startSystemWideHelper');
+        }).then(function () {
+            return waitForHealthy(norm.helperPort, 12000);
         });
     }
 
@@ -389,6 +513,13 @@ function createHelperManager(opts) {
         runPreflight: runPreflight,
         runSelfTest: runSelfTest,
         runProbeUrl: runProbeUrl,
+        runVerifySystemWide: runVerifySystemWide,
+        runRestoreSystemWide: runRestoreSystemWide,
+        readPpWhitelistStatus: readPpWhitelistStatus,
+        installPpWhitelist: installPpWhitelist,
+        uninstallPpWhitelist: uninstallPpWhitelist,
+        probeSystemWideHealth: probeSystemWideHealth,
+        startSystemWideHelper: startSystemWideHelper,
         readStatus: readStatus,
         stopHelper: stopHelper,
         ensureServerRunning: ensureServerRunning

@@ -9,7 +9,10 @@ var DEFAULTS = {
     includeTestVideo: true,
     testDurationSec: 18,
     layoutMode: 'dual-512-stereo',
-    upmixMode: 'elevate-surrounds'
+    upmixMode: 'elevate-surrounds',
+    systemWideMode: false,
+    systemWideAllSw: false,
+    systemWidePpWhitelist: true
 };
 
 var VALID_LAYOUT_MODES = ['dual-512-stereo'];
@@ -67,7 +70,10 @@ function normalize(raw) {
         includeTestVideo: raw.includeTestVideo !== false,
         testDurationSec: testDurationSec,
         layoutMode: layoutMode,
-        upmixMode: upmixMode
+        upmixMode: upmixMode,
+        systemWideMode: raw.systemWideMode === true,
+        systemWideAllSw: raw.systemWideAllSw === true,
+        systemWidePpWhitelist: raw.systemWidePpWhitelist !== false
     };
 }
 

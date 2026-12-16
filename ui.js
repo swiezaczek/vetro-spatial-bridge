@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '0.2.2-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '0.3.0-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -37,8 +37,8 @@ function renderPage(version) {
         '</style>\n' +
         '</head>\n' +
         '<body>\n' +
-        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 · 5.1.2 IAMF_OPUS</span></h1>\n' +
-        '<p class="sub">On-demand, 100% RAM-only 5.1.2 Eclipsa/IAMF fMP4 bridge for Samsung Tizen 9+ eARC. Real-time TrueHD / DTS-HD MA / DTS:X / E-AC-3 / AC-3 / Opus / PCM transcode via system decoders + /usr/lib/libopus.so.0, zero ALSA writes, 0 MB idle helper RAM.</p>\n' +
+        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 + Phase 2b · 5.1.2 IAMF_OPUS</span></h1>\n' +
+        '<p class="sub">100% RAM-only 5.1.2 Eclipsa/IAMF bridge for Samsung Tizen 9+ eARC. Phase 1.5 on-demand fMP4 proxy (:47622, 0 MB idle) + Phase 2b opt-in System-Wide Eclipsa Audio (muse-server COW + /dev/shm .NET Opus/IAMF sidecar for Plex, Jellyfin, Nuvio &amp; USB/DLNA). Zero ALSA writes.</p>\n' +
         '<div id="warnOpus" class="banner" role="alert">System /usr/lib/libopus.so.0 not detected during preflight. Live IAMF Opus encoding requires system libopus.so.0 (present on Samsung S95H / Tizen 9+ Eclipsa models).</div>\n' +
         '<div class="grid">\n' +
         '  <div class="card">\n' +
@@ -69,6 +69,21 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">7.1 / 5.1 Spatial Height Mapping</div><div class="hint">How 7.1/5.1 movie beds (TrueHD/DTS-HD MA/E-AC-3) map to 5.1.2 TFL/TFR up-firing speakers</div></div><select tabindex="0" id="cfgUpmix"><option value="elevate-surrounds">Elevate Surrounds (HPF Ambient -> TFL/TFR, Recommended)</option><option value="rear-to-height">Rear-to-Height 1:1 (7.1 BL/BR -> TFL/TFR)</option><option value="direct">Direct (5.1.2 Native / 7.1 Bed Fold)</option></select></div>\n' +
         '    <div class="actions"><button type="button" tabindex="0" id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
+        '</div>\n' +
+        '<div class="card" style="margin-bottom:14px">\n' +
+        '  <h2>Phase 2b: System-Wide Eclipsa Audio (S95H · Opt-In)</h2>\n' +
+        '  <div class="row"><span class="lbl">System-Wide Status</span><span id="stSwMode" class="chip">off (on-demand proxy only)</span></div>\n' +
+        '  <div class="row"><span class="lbl">muse-server COW Patch / OTA Guard</span><span id="stSwPatch" class="chip">not checked</span></div>\n' +
+        '  <div class="row"><span class="lbl">PlusPlayer HTTP Whitelist (RAM Bind)</span><span id="stSwPp" class="chip">not checked</span></div>\n' +
+        '  <div class="row"><span class="lbl">/dev/shm Sidecar Telemetry</span><span id="stSwStats" class="mono">-</span></div>\n' +
+        '  <div class="row"><div><div class="lbl">Auto-Route HTTP Apps (Plex / Jellyfin / Nuvio)</div><div class="hint">Reversible RAM bind-mount on /etc/multimedia/models/plusplayer_whitelist_conf.ini (pp_allow_all_HTTP_apps=false)</div></div><input type="checkbox" tabindex="0" id="cfgSwPp"></div>\n' +
+        '  <div class="row"><div><div class="lbl">Intercept All SW Decoders (FLAC / Vorbis / PCM)</div><div class="hint">OFF (Recommended): only TrueHD &amp; DTS/DTS-HD MA/DTS:X route to Eclipsa IAMF; AC-3/E-AC-3 Atmos/AAC stay 100% stock OMX</div></div><input type="checkbox" tabindex="0" id="cfgSwAll"></div>\n' +
+        '  <div class="actions">\n' +
+        '    <button type="button" tabindex="0" id="btnSwEnable" class="primary">Enable System-Wide Eclipsa</button>\n' +
+        '    <button type="button" tabindex="0" id="btnSwDisable">Disable &amp; Restore Stock</button>\n' +
+        '    <button type="button" tabindex="0" id="btnSwVerify">Verify Stock / OTA</button>\n' +
+        '  </div>\n' +
+        '  <div class="hint" style="margin-top:6px">Fail-closed S95H SHA-256 verification before any in-RAM COW write; full byte-for-byte restore on Disable or service stop. Stop vetro-audio-bridge before enabling to avoid dual muse-server patching.</div>\n' +
         '</div>\n' +
         '<div class="card" style="margin-bottom:14px">\n' +
         '  <h2>TV-Local Stream Endpoints &amp; Phase 1.5 Movie Tester</h2>\n' +
@@ -195,6 +210,33 @@ function renderPage(version) {
         '    $("cfgVideo").checked = cfg.includeTestVideo !== false;\n' +
         '    $("cfgDur").value = cfg.testDurationSec != null ? cfg.testDurationSec : 18;\n' +
         '    $("cfgUpmix").value = cfg.upmixMode || "elevate-surrounds";\n' +
+        '    $("cfgSwPp").checked = cfg.systemWidePpWhitelist !== false;\n' +
+        '    $("cfgSwAll").checked = Boolean(cfg.systemWideAllSw);\n' +
+        '    var swOn = Boolean(st.systemWideMode);\n' +
+        '    var swModeChip = $("stSwMode");\n' +
+        '    swModeChip.textContent = swOn ? "ACTIVE (muse-server + /dev/shm)" : "off (on-demand proxy only)";\n' +
+        '    swModeChip.className = "chip " + (swOn ? "ok" : "");\n' +
+        '    var swVer = st.systemWideVerify || null;\n' +
+        '    var swSt = st.systemWideState || null;\n' +
+        '    var swPatchChip = $("stSwPatch");\n' +
+        '    if (swSt && swSt.patch){\n' +
+        '      swPatchChip.textContent = swSt.patch.ok ? ("patched (" + (swSt.patch.firmwareId || "s95h") + " · " + swSt.patch.appliedPatches + " sites)") : (swSt.patch.message || "error");\n' +
+        '      swPatchChip.className = "chip " + (swSt.patch.ok ? "ok" : "err");\n' +
+        '    } else if (swVer){\n' +
+        '      swPatchChip.textContent = swVer.otaSupported ? ((swVer.isPatched ? "patched" : "stock-clean") + " (" + (swVer.firmwareId || "s95h") + ")") : ("OTA blocked: " + (swVer.message || ""));\n' +
+        '      swPatchChip.className = "chip " + (swVer.otaSupported ? "ok" : "err");\n' +
+        '    } else {\n' +
+        '      swPatchChip.textContent = "not checked";\n' +
+        '      swPatchChip.className = "chip";\n' +
+        '    }\n' +
+        '    var pp = st.ppWhitelist || null;\n' +
+        '    var ppChip = $("stSwPp");\n' +
+        '    if (!pp){ ppChip.textContent = "not checked"; ppChip.className = "chip"; }\n' +
+        '    else if (pp.mounted){ ppChip.textContent = "mounted (HTTP -> muse-server)"; ppChip.className = "chip ok"; }\n' +
+        '    else if (pp.available){ ppChip.textContent = "stock (" + (pp.path || "") + ")"; ppChip.className = "chip"; }\n' +
+        '    else { ppChip.textContent = pp.reason || "unavailable"; ppChip.className = "chip warn"; }\n' +
+        '    var sc = swSt && swSt.sidecar;\n' +
+        '    $("stSwStats").textContent = sc ? ("framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus")) : "-";\n' +
         '    updateBuiltMovieUrl();\n' +
         '  }\n' +
         '  function loadStatus(){ return api("GET", "status").then(renderStatus, function(e){ setMsg("Status error: " + e.message); }); }\n' +
@@ -206,7 +248,9 @@ function renderPage(version) {
         '      idleTimeoutSec: Number($("cfgIdle").value || 15),\n' +
         '      includeTestVideo: $("cfgVideo").checked,\n' +
         '      testDurationSec: Number($("cfgDur").value || 18),\n' +
-        '      upmixMode: $("cfgUpmix").value\n' +
+        '      upmixMode: $("cfgUpmix").value,\n' +
+        '      systemWidePpWhitelist: $("cfgSwPp").checked,\n' +
+        '      systemWideAllSw: $("cfgSwAll").checked\n' +
         '    };\n' +
         '  }\n' +
         '  bindAction($("btnRefresh"), function(){ setMsg("Refreshing..."); return loadStatus().then(function(){ setMsg("Updated."); }); });\n' +
@@ -247,6 +291,28 @@ function renderPage(version) {
         '  bindAction($("btnDiag"), function(){\n' +
         '    setMsg("Collecting read-only diagnostics...");\n' +
         '    return api("POST", "diagnostics/report", {}).then(function(r){ $("diagOut").textContent = r.report || ""; setMsg("Diagnostics ready."); }, function(e){ setMsg("Diagnostics error: " + e.message); });\n' +
+        '  });\n' +
+        '  bindAction($("btnSwVerify"), function(){\n' +
+        '    setMsg("Verifying S95H binaries & PlusPlayer whitelist...");\n' +
+        '    return api("POST", "system-wide/verify", {}).then(function(r){\n' +
+        '      $("diagOut").textContent = JSON.stringify(r, null, 2);\n' +
+        '      setMsg(r.ok ? ("Verify OK: " + (r.verify && r.verify.firmwareId || "s95h") + " (" + (r.verify && r.verify.message || "") + ")") : ("Verify warning: " + (r.verify && r.verify.message || "unsupported")));\n' +
+        '      return loadStatus();\n' +
+        '    }, function(e){ setMsg("Verify error: " + e.message); });\n' +
+        '  });\n' +
+        '  bindAction($("btnSwEnable"), function(){\n' +
+        '    setMsg("Enabling Phase 2b System-Wide Eclipsa Audio...");\n' +
+        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked }).then(function(st){\n' +
+        '      renderStatus(st);\n' +
+        '      setMsg("System-Wide Eclipsa Audio ENABLED.");\n' +
+        '    }, function(e){ setMsg("Enable blocked/failed: " + e.message); return loadStatus(); });\n' +
+        '  });\n' +
+        '  bindAction($("btnSwDisable"), function(){\n' +
+        '    setMsg("Disabling System-Wide Eclipsa & restoring stock muse-server...");\n' +
+        '    return api("POST", "system-wide/disable", {}).then(function(st){\n' +
+        '      renderStatus(st);\n' +
+        '      setMsg("Restored to 100% stock (0 MB idle).");\n' +
+        '    }, function(e){ setMsg("Disable error: " + e.message); return loadStatus(); });\n' +
         '  });\n' +
         '  $("movieUrl").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("movieStart").addEventListener("input", updateBuiltMovieUrl);\n' +

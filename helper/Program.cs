@@ -42,6 +42,12 @@ namespace SpatialBridge
             if (HasFlag(args, "--verify-fmp4"))
                 return RunVerifyFmp4(args);
 
+            if (HasFlag(args, "--verify-system-wide"))
+                return RunVerifySystemWide(args);
+
+            if (HasFlag(args, "--restore-system-wide"))
+                return RunRestoreSystemWide();
+
             PrintJson(new { ok = false, error = "unknown-command" });
             return 2;
         }
@@ -178,7 +184,9 @@ namespace SpatialBridge
                 UpmixMode = GetStringArg(args, "--upmix") ?? "elevate-surrounds",
                 StatusFilePath = GetStringArg(args, "--status-file"),
                 AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
-                AllowFfmpegCli = HasFlag(args, "--allow-ffmpeg-cli")
+                AllowFfmpegCli = HasFlag(args, "--allow-ffmpeg-cli"),
+                SystemWideMode = HasFlag(args, "--system-wide"),
+                SystemWideAllSw = HasFlag(args, "--system-wide-all-sw")
             };
 
             using var cts = new CancellationTokenSource();
@@ -263,6 +271,48 @@ namespace SpatialBridge
             var val = Fmp4Muxer.ValidateFmp4(bytes);
             PrintJson(val);
             return val.Ok ? 0 : 1;
+        }
+
+        private static int RunVerifySystemWide(string[] args)
+        {
+            string? mmfPath = GetStringArg(args, "--mmf");
+            string? ffPath = GetStringArg(args, "--ff");
+            if (!string.IsNullOrWhiteSpace(mmfPath) && !string.IsNullOrWhiteSpace(ffPath))
+            {
+                if (!File.Exists(mmfPath) || !File.Exists(ffPath))
+                {
+                    PrintJson(new { ok = false, error = "file-not-found" });
+                    return 1;
+                }
+                byte[] mmf = File.ReadAllBytes(mmfPath);
+                byte[] ff = File.ReadAllBytes(ffPath);
+                var plan = SystemWidePatcher.DiscoverFromBuffers(mmf, ff, mmfPath, ffPath);
+                PrintJson(new
+                {
+                    ok = plan.Ok,
+                    otaBlocked = plan.OtaBlocked,
+                    error = plan.Error,
+                    firmwareId = plan.FirmwareId,
+                    discoveryMode = plan.DiscoveryMode,
+                    mmfSha256 = plan.MmfSha256,
+                    ffSha256 = plan.FfSha256,
+                    caveFileOffset = $"0x{plan.CaveFileOffset:x}",
+                    caveMaxBytes = plan.CaveMaxBytes,
+                    ffPatchCount = plan.FfPatches.Count,
+                    mmfPatchCount = plan.MmfPatches.Count
+                });
+                return plan.Ok ? 0 : 1;
+            }
+            var live = SystemWidePatcher.VerifyLiveStock();
+            PrintJson(live);
+            return live.Ok ? 0 : 1;
+        }
+
+        private static int RunRestoreSystemWide()
+        {
+            var r = SystemWidePatcher.RestoreLiveToStock();
+            PrintJson(r);
+            return r.Ok ? 0 : 1;
         }
 
         private static IOpus512Encoder CreateCliEncoder(int bitrateKbps, bool allowStub)

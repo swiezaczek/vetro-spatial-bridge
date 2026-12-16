@@ -20,6 +20,7 @@ var PLUGIN_FILES = [
     'index.js',
     'config.js',
     'address.js',
+    'pp-whitelist.js',
     'helper-manager.js',
     'diagnostics.js',
     'ui.js',

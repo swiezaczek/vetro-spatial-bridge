@@ -35,6 +35,30 @@ namespace SpatialBridge
             }
             return new string(chars);
         }
+
+        public static long MonotonicMs() => Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+
+        public static byte[] FromHexString(string hex)
+        {
+            if (string.IsNullOrEmpty(hex)) return Array.Empty<byte>();
+            if ((hex.Length & 1) != 0) throw new ArgumentException("Hex string must have even length", nameof(hex));
+            byte[] res = new byte[hex.Length / 2];
+            for (int i = 0; i < res.Length; i++)
+            {
+                int hi = HexVal(hex[i * 2]);
+                int lo = HexVal(hex[i * 2 + 1]);
+                res[i] = (byte)((hi << 4) | lo);
+            }
+            return res;
+        }
+
+        private static int HexVal(char c) => c switch
+        {
+            >= '0' and <= '9' => c - '0',
+            >= 'a' and <= 'f' => c - 'a' + 10,
+            >= 'A' and <= 'F' => c - 'A' + 10,
+            _ => throw new ArgumentException($"Invalid hex char: '{c}'")
+        };
     }
 
     internal sealed record CpuProbeInfo(

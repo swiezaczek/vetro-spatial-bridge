@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using SpatialBridge;
 
@@ -33,6 +34,10 @@ namespace SpatialBridge.Tests
             await RunAsync("LocalHttpServer serves health, HEAD/Range 206, finite fMP4, blocks file://, and auto-exits when idle", TestLocalHttpServerOnDemand);
             await RunAsync("LocalHttpServer answers Range: bytes=0-65535 & mid-file early-window Range on /stream.mp4 with HTTP 206", TestStreamPrefixRange206);
             await RunAsync("v0.2.2 Pause/Resume survives pause > idleTimeoutSec + mid-stream upstream origin drop via Range reconnect", TestPauseResumeOverIdleTimeoutAndUpstreamDrop);
+            Run("v0.3.0 Phase 2b SpatialShmSidecar handles 40/512/1024-sample PCM chunks, monotonic 20ms PTS, and FlushGen/StreamGen seek reset", TestSpatialShmSidecarProtocol);
+            Run("v0.3.0 Phase 2b Thumb2Emitter branch/call encoders round-trip cleanly", TestThumb2EmitterRoundTrip);
+            Run("v0.3.0 Phase 2b SystemWidePatcher verifies S95H real binaries, applies + restores byte-for-byte, and fails closed on OTA mismatch", TestS95hSystemWidePatchAndRestoreOffline);
+            await RunAsync("v0.3.0 Phase 2b LocalHttpServer exposes /internal/system-wide-status and stays alive in SystemWideMode", TestSystemWideServerMode);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
@@ -844,6 +849,204 @@ namespace SpatialBridge.Tests
 
             byte[] seg = EbmlElem(new byte[] { 0x18, 0x53, 0x80, 0x67 }, Concat(segParts.ToArray()));
             return Concat(ebmlHdr, seg);
+        }
+
+        private static void TestSpatialShmSidecarProtocol()
+        {
+            using var enc = new OfflineSilenceOpus512Encoder(640000);
+            using var sidecar = new SpatialShmSidecar(enc, 640, "elevate-surrounds");
+            byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+            SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "elevate-surrounds", enc.PreSkipSamples, sidecar.IacbBytes);
+
+            Assert(BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_MAGIC) == SpatialShmProtocol.MagicValue, "SHM magic");
+            Assert(BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_SIDECAR_READY) == 1u, "Sidecar ready flag");
+            uint iacbLen = BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_IACB_LEN);
+            Assert(iacbLen >= 40 && iacbLen <= SpatialShmProtocol.MAX_IACB_BYTES, $"iacbLen={iacbLen}");
+
+            // Simulate TrueHD 40-sample (0.833 ms) 8ch S16LE chunks: 24 chunks = 960 samples = 1 IAMF Temporal Unit!
+            int totalTus = 0;
+            ulong lastPts = ulong.MaxValue;
+            ulong basePts = 1_000_000_000UL; // 1.0 s
+            for (int c = 0; c < 48; c++)
+            {
+                int pcmBytes = 40 * 8 * 2; // 640 B
+                Array.Clear(shm, SpatialShmProtocol.OFF_REQ_BUF, pcmBytes);
+                BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_IN_RATE, 4), 48000u);
+                BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_IN_CHANNELS, 4), 8u);
+                BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PCM_BYTES, 4), (uint)pcmBytes);
+                BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_FLAGS, 4), SpatialShmProtocol.FLAG_HAS_PTS);
+                ulong pts = basePts + (ulong)c * 833_333UL;
+                BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PTS_NS, 8), pts);
+
+                int n = sidecar.ProcessSingleRequest(shm);
+                if (n > 0)
+                {
+                    int off = SpatialShmProtocol.OFF_RESP_BUF;
+                    for (int i = 0; i < n; i++)
+                    {
+                        ulong rPts = BitConverter.ToUInt64(shm, off + SpatialShmProtocol.REC_OFF_PTS_NS);
+                        ulong rDur = BitConverter.ToUInt64(shm, off + SpatialShmProtocol.REC_OFF_DUR_NS);
+                        uint rLen = BitConverter.ToUInt32(shm, off + SpatialShmProtocol.REC_OFF_LEN);
+                        Assert(rDur == SpatialShmProtocol.IAMF_FRAME_DUR_NS, $"Expected 20ms dur, got {rDur}");
+                        Assert(rLen >= 10, $"TU too small: {rLen}");
+                        // First byte must be OBU_IA_AUDIO_FRAME_ID0 (type 6 -> 6<<3 = 0x30)
+                        byte firstObu = shm[off + SpatialShmProtocol.REC_HDR_SIZE];
+                        Assert((firstObu & 0xF8) == 0x30, $"Expected ID0 OBU 0x30, got 0x{firstObu:x2}");
+                        if (lastPts != ulong.MaxValue)
+                            Assert(rPts == lastPts + SpatialShmProtocol.IAMF_FRAME_DUR_NS, $"Monotonic 20ms PTS broken: {lastPts} -> {rPts}");
+                        else
+                            Assert(rPts == basePts, $"First TU PTS should match basePts: {rPts} vs {basePts}");
+                        lastPts = rPts;
+                        totalTus++;
+                        off += SpatialShmProtocol.REC_HDR_SIZE + SpatialShmProtocol.Align4((int)rLen);
+                    }
+                }
+            }
+            Assert(totalTus == 2, $"48 x 40 = 1920 samples should produce exactly 2 TUs, got {totalTus}");
+
+            // Simulate seek (FlushGen++ + new PTS = 120s + 1024-sample DTS 5.1 chunks)
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_FLUSH_GEN, 4), 1u);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_IN_CHANNELS, 4), 6u);
+            int dtsBytes = 1024 * 6 * 2;
+            Array.Clear(shm, SpatialShmProtocol.OFF_REQ_BUF, dtsBytes);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PCM_BYTES, 4), (uint)dtsBytes);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PTS_NS, 8), 120_000_000_000UL);
+            int afterSeek = sidecar.ProcessSingleRequest(shm);
+            Assert(afterSeek == 1, $"1024-sample DTS frame after seek should emit 1 TU, got {afterSeek}");
+            ulong seekPts = BitConverter.ToUInt64(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_PTS_NS);
+            Assert(seekPts == 120_000_000_000UL, $"Post-seek PTS mismatch: {seekPts}");
+        }
+
+        private static void TestThumb2EmitterRoundTrip()
+        {
+            byte[] b16 = Thumb2Emitter.EncodeB16(0x083d5cu, 0x083ceeu);
+            Assert(Thumb2Emitter.TryDecodeB16(b16, 0, 0x083d5cu, out uint t16) && t16 == 0x083ceeu, "B16 round-trip");
+
+            byte[] bccw = Thumb2Emitter.EncodeBccW(0x139480u, 0x139580u, Thumb2Emitter.COND_NE);
+            Assert(Thumb2Emitter.TryDecodeBccW(bccw, 0, 0x139480u, out uint c, out uint tbcc) && c == Thumb2Emitter.COND_NE && tbcc == 0x139580u, "Bcc.W round-trip");
+
+            byte[] bl = Thumb2Emitter.EncodeBL(0x0c5f7eu, 0x0dd500u);
+            Assert(Thumb2Emitter.TryDecodeBL(bl, 0, 0x0c5f7eu, out uint tbl) && tbl == 0x0dd500u, "BL round-trip");
+        }
+
+        private static void TestS95hSystemWidePatchAndRestoreOffline()
+        {
+            string mmfPath = @"E:\tmp\s95h-issue1\rootfs\usr\lib\libmmfplayer.so.0.0.0";
+            string ffPath  = @"E:\tmp\s95h-issue1\rootfs\usr\lib\gstreamer-1.0\libgstffmpeg.so";
+            if (!File.Exists(mmfPath) || !File.Exists(ffPath))
+            {
+                Console.WriteLine("  (skipped real S95H binary test: local dump not present)");
+                return;
+            }
+
+            byte[] mmfStock = File.ReadAllBytes(mmfPath);
+            byte[] ffStock  = File.ReadAllBytes(ffPath);
+            var plan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, ffStock, mmfPath, ffPath);
+            Assert(plan.Ok && !plan.OtaBlocked, $"DiscoverFromBuffers failed: {plan.Error}");
+            Assert(plan.FirmwareId == "s95h-tizen9-0090", $"FirmwareId={plan.FirmwareId}");
+            Assert(plan.DiscoveryMode == "verified-baseline", $"DiscoveryMode={plan.DiscoveryMode}");
+            Assert(plan.FfPatches.Count == 3, $"FfPatches={plan.FfPatches.Count}");
+            Assert(plan.MmfPatches.Count == 7, $"MmfPatches={plan.MmfPatches.Count}");
+            Assert(plan.CaveFileOffset == SystemWidePatcher.CAVE_DEFAULT_OFFSET, $"CaveOff=0x{plan.CaveFileOffset:x}");
+            Assert(plan.CaveMaxBytes == 2888u, $"CaveMax={plan.CaveMaxBytes}");
+
+            // Build SpatialCave with synthetic runtime base + symbol VAs
+            var fakeSyms = new Dictionary<string, uint>(StringComparer.Ordinal);
+            uint symAddr = 0xB6001001u;
+            foreach (string s in SystemWidePatcher.RequiredRuntimeSymbols)
+            {
+                fakeSyms[s] = symAddr;
+                symAddr += 0x100u;
+            }
+            byte[] iacb = Iamf512Builder.BuildIacbPayload(312);
+            var cave = SystemWidePatcher.BuildSpatialCave(plan, 0xA0000000u, fakeSyms, iacb, enabled: true, interceptAllSw: false);
+            Assert(cave.TotalBytes > 800 && cave.TotalBytes < (int)plan.CaveMaxBytes, $"Cave size out of expected bounds: {cave.TotalBytes} / {plan.CaveMaxBytes}");
+            // Verify entire cave stays strictly inside single 4 KiB page 0x139000..0x139fff!
+            Assert((cave.CaveFileOffset >> 12) == ((cave.CaveFileOffset + (uint)cave.TotalBytes - 1u) >> 12), "Cave must fit inside a single 4 KiB r-xp page");
+
+            // Optional dump for Capstone instruction-by-instruction verification
+            if (Environment.GetEnvironmentVariable("SPATIAL_DUMP_CAVE") == "1")
+            {
+                var apPatch = plan.MmfPatches.First(p => p.Label == "mmf_autoplug_truehd_noini");
+                string json = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    caveBaseVa = 0xA0000000u + cave.CaveFileOffset,
+                    hookVa = 0xA0000000u + cave.HookOffset,
+                    destroyVa = 0xA0000000u + cave.DestroyOffset,
+                    probeVa = 0xA0000000u + cave.ProbeOffset,
+                    caveTotalBytes = cave.TotalBytes,
+                    caveHex = Compat.ToHexLower(cave.CaveBytes),
+                    apOff = apPatch.FileOffset,
+                    apHex = Compat.ToHexLower(apPatch.Replacement),
+                    hookSiteOff = plan.HookSiteFileOffset,
+                    hookContOff = plan.HookContFileOffset,
+                    funEd500Off = plan.FunEd500FileOffset
+                });
+                File.WriteAllText(@"E:\tmp\s95h-phase2\verify_cave.json", json);
+            }
+
+            // Simulate in-memory apply + byte-for-byte restore on copies of REAL S95H binaries
+            byte[] mmfMem = (byte[])mmfStock.Clone();
+            byte[] ffMem  = (byte[])ffStock.Clone();
+            Buffer.BlockCopy(cave.CaveBytes, 0, mmfMem, (int)cave.CaveFileOffset, cave.CaveBytes.Length);
+            foreach (var p in plan.MmfPatches)
+            {
+                Assert(mmfMem.AsSpan((int)p.FileOffset, p.Expected.Length).SequenceEqual(p.Expected), $"Expected mismatch at {p.Label}");
+                Buffer.BlockCopy(p.Replacement, 0, mmfMem, (int)p.FileOffset, p.Replacement.Length);
+            }
+            foreach (var p in plan.FfPatches)
+            {
+                Assert(ffMem.AsSpan((int)p.FileOffset, p.Expected.Length).SequenceEqual(p.Expected), $"Expected mismatch at {p.Label}");
+                Buffer.BlockCopy(p.Replacement, 0, ffMem, (int)p.FileOffset, p.Replacement.Length);
+            }
+            Assert(SystemWidePatcher.Sha256Hex(mmfMem) != plan.MmfSha256, "Patched mmf must differ from stock");
+            Assert(SystemWidePatcher.Sha256Hex(ffMem) != plan.FfSha256, "Patched ff must differ from stock");
+
+            // Restore byte-for-byte
+            Array.Clear(mmfMem, (int)cave.CaveFileOffset, cave.CaveBytes.Length);
+            foreach (var p in plan.MmfPatches)
+                Buffer.BlockCopy(p.Expected, 0, mmfMem, (int)p.FileOffset, p.Expected.Length);
+            foreach (var p in plan.FfPatches)
+                Buffer.BlockCopy(p.Expected, 0, ffMem, (int)p.FileOffset, p.Expected.Length);
+            Assert(SystemWidePatcher.Sha256Hex(mmfMem) == plan.MmfSha256, "Restored mmf SHA-256 must match stock");
+            Assert(SystemWidePatcher.Sha256Hex(ffMem) == plan.FfSha256, "Restored ff SHA-256 must match stock");
+
+            // OTA Fail-Closed Test: corrupt anchor -> MUST refuse to patch!
+            byte[] badFf = (byte[])ffStock.Clone();
+            badFf[plan.FfPatches[0].FileOffset - 2] ^= 0xFF;
+            var badPlan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, badFf);
+            Assert(!badPlan.Ok && badPlan.OtaBlocked, "Corrupted binary MUST fail closed with OtaBlocked=true");
+        }
+
+        private static async Task TestSystemWideServerMode()
+        {
+            using var srv = new LocalHttpServer(new OnDemandServerOptions
+            {
+                Host = "127.0.0.1",
+                Port = 0,
+                IdleTimeoutSec = 2,
+                BitrateKbps = 640,
+                SystemWideMode = true,
+                SystemWideAllSw = false,
+                AllowOfflineSilenceStub = true
+            });
+            using var cts = new CancellationTokenSource();
+            var runTask = srv.RunAsync(cts.Token);
+            for (int i = 0; i < 50 && srv.BoundPort == 0; i++) await Task.Delay(20);
+            Assert(srv.BoundPort > 0, "SystemWide server did not bind");
+
+            using var http = new HttpClient();
+            string swJson = await http.GetStringAsync($"http://127.0.0.1:{srv.BoundPort}/internal/system-wide-status");
+            Assert(swJson.Contains("\"systemWideMode\":true"), $"Missing systemWideMode: {swJson}");
+            Assert(swJson.Contains("\"encoderBackend\":\"offline-rfc6716-silence-stub\""), $"Missing sidecar telemetry: {swJson}");
+
+            // Confirm it does NOT idle-exit after IdleTimeoutSec when SystemWideMode=true!
+            await Task.Delay(2300);
+            string health2 = await http.GetStringAsync($"http://127.0.0.1:{srv.BoundPort}/internal/health");
+            Assert(health2.Contains("\"systemWideMode\":true"), "SystemWideMode server should stay resident");
+
+            cts.Cancel();
+            await runTask;
         }
     }
 }

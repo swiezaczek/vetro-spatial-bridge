@@ -23,6 +23,10 @@ function buildDiagnosticsProbeCommand() {
         'abpid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null || echo 0); ' +
         'abmnt=$(grep -c -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null || echo 0); ' +
         'echo "audio-bridge=$ab mainPid=$abpid mounts=$abmnt"; ' +
+        'echo "=== PHASE2_SYSTEM_WIDE ==="; ' +
+        'sha256sum /usr/lib/libmmfplayer.so.0.0.0 /usr/lib/gstreamer-1.0/libgstffmpeg.so 2>/dev/null || true; ' +
+        'ls -la /dev/shm/vetro_spatial_shm /etc/multimedia/models/plusplayer_whitelist_conf.ini 2>/dev/null || true; ' +
+        'grep -E "plusplayer_whitelist" /proc/1/mountinfo 2>/dev/null || echo "(no pp-whitelist mount)"; ' +
         'echo "=== TMP_STATUS ==="; ' +
         'ls -la /tmp/vetro-spatial-bridge 2>/dev/null || echo "(not staged)"; ' +
         'cat /tmp/vetro-spatial-bridge/status.json 2>/dev/null || echo "(idle/none)"';
