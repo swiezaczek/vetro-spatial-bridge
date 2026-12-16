@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '0.1.0-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '0.2.0-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -21,22 +21,24 @@ function renderPage(version) {
         '.row:first-of-type{border-top:0}.lbl{font-weight:500}.hint{font-size:12px;color:var(--muted)}\n' +
         '.chip{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--border)}\n' +
         '.chip.ok{color:var(--ok);border-color:var(--ok)}.chip.warn{color:var(--warn);border-color:var(--warn)}.chip.err{color:var(--err);border-color:var(--err)}\n' +
-        '.actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}\n' +
-        'button{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 11px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}\n' +
+        '.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}\n' +
+        'button{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}\n' +
         'button.primary{background:var(--accent);border-color:var(--accent);color:#061318}\n' +
+        'button:focus,button:focus-visible,input:focus,select:focus{outline:3px solid var(--accent);outline-offset:2px;box-shadow:0 0 0 4px rgba(6,182,212,0.28)}\n' +
         'button:disabled,input:disabled,select:disabled{opacity:.45;cursor:not-allowed}\n' +
-        'select,input[type=number]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 8px;font:inherit}\n' +
+        'select,input[type=number],input[type=text],input[type=url]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font:inherit}\n' +
         'input[type=number]{width:92px;text-align:right}\n' +
+        'input[type=url],input[type=text]{width:100%;max-width:460px}\n' +
         '.mono{font:12px/1.4 ui-monospace,Consolas,monospace;word-break:break-all}\n' +
         '.banner{display:none;margin-bottom:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--err);background:rgba(239,68,68,0.12);color:var(--err);font-size:13px}\n' +
         '.banner.show{display:block}\n' +
-        'pre{margin:8px 0 0;padding:10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;max-height:240px;overflow:auto;font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap}\n' +
+        'pre{margin:8px 0 0;padding:10px;background:var(--bg);border:1px solid var(--border);border-radius:8px;max-height:260px;overflow:auto;font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap}\n' +
         '#msg{margin-top:8px;font-size:13px;min-height:18px;color:var(--muted)}\n' +
         '</style>\n' +
         '</head>\n' +
         '<body>\n' +
-        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · 5.1.2 IAMF_OPUS</span></h1>\n' +
-        '<p class="sub">On-demand, 100% RAM-only 5.1.2 Eclipsa/IAMF fMP4 bridge for Samsung Tizen 9+ eARC. P/Invoke system /usr/lib/libopus.so.0, zero ALSA writes, 0 MB idle helper RAM.</p>\n' +
+        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 · 5.1.2 IAMF_OPUS</span></h1>\n' +
+        '<p class="sub">On-demand, 100% RAM-only 5.1.2 Eclipsa/IAMF fMP4 bridge for Samsung Tizen 9+ eARC. Real-time TrueHD / DTS-HD MA / DTS:X / E-AC-3 / AC-3 / Opus / PCM transcode via system decoders + /usr/lib/libopus.so.0, zero ALSA writes, 0 MB idle helper RAM.</p>\n' +
         '<div id="warnOpus" class="banner" role="alert">System /usr/lib/libopus.so.0 not detected during preflight. Live IAMF Opus encoding requires system libopus.so.0 (present on Samsung S95H / Tizen 9+ Eclipsa models).</div>\n' +
         '<div class="grid">\n' +
         '  <div class="card">\n' +
@@ -44,45 +46,52 @@ function renderPage(version) {
         '    <div class="row"><span class="lbl">Local Proxy Listener</span><span id="stProxy" class="chip">Loading...</span></div>\n' +
         '    <div class="row"><span class="lbl">.NET Helper (On-Demand)</span><span id="stHelper" class="chip">idle (0 MB RAM)</span></div>\n' +
         '    <div class="row"><span class="lbl">System libopus.so.0</span><span id="stOpus" class="chip">not checked</span></div>\n' +
+        '    <div class="row"><span class="lbl">Phase 1.5 Movie Decoders</span><span id="stDecoders" class="chip">not checked</span></div>\n' +
         '    <div class="row"><span class="lbl">CPU Cores (/proc/cpuinfo)</span><span id="stCpu" class="mono">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Audio Bridge Coexistence</span><span id="stAudio" class="chip">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Active Streams / Served</span><span id="stStreams" class="mono">0 / 0</span></div>\n' +
         '    <div class="actions">\n' +
-        '      <button id="btnRefresh">Refresh</button>\n' +
-        '      <button id="btnPreflight" class="primary">Run Preflight</button>\n' +
-        '      <button id="btnSelfTest">Run 5.1.2 Self-Test</button>\n' +
-        '      <button id="btnStopHelper">Stop Helper Now</button>\n' +
+        '      <button type="button" tabindex="0" id="btnRefresh">Refresh</button>\n' +
+        '      <button type="button" tabindex="0" id="btnPreflight" class="primary">Run Preflight</button>\n' +
+        '      <button type="button" tabindex="0" id="btnSelfTest">Run 5.1.2 Self-Test</button>\n' +
+        '      <button type="button" tabindex="0" id="btnStopHelper">Stop Helper Now</button>\n' +
         '    </div>\n' +
-        '    <div id="msg"></div>\n' +
+        '    <div id="msg" role="status" aria-live="polite"></div>\n' +
         '  </div>\n' +
         '  <div class="card">\n' +
         '    <h2>On-Demand fMP4 Proxy Settings</h2>\n' +
-        '    <div class="row"><div><div class="lbl">Enable Local HTTP Proxy <span class="chip ok">On-Demand</span></div><div class="hint">Listens for TV-local requests only (address.isLocal: 127.0.0.0/8, ::1, TV own IP for Tizen 9+ WRT). Spawns helper only during active streams.</div></div><input type="checkbox" id="cfgEnabled"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Proxy Listen Port</div><div class="hint">TV-local endpoint port (default 47622; helper uses port+1 on loopback)</div></div><input type="number" id="cfgPort" min="1024" max="65534" step="1"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Opus 5.1.2 Total Bitrate (kbps)</div><div class="hint">5 substreams (3 coupled + 2 mono, 48 kHz, 20 ms). Recommended: 640 kbps</div></div><input type="number" id="cfgBitrate" min="192" max="1024" step="32"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Helper Idle Auto-Exit (sec)</div><div class="hint">Helper terminates completely after N idle seconds (0 MB RAM / 0% CPU)</div></div><input type="number" id="cfgIdle" min="5" max="120" step="5"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Include Minimal H.264 Video in Test Stream</div><div class="hint">Recommended ON for Samsung AVPlay / PlusPlayer compatibility</div></div><input type="checkbox" id="cfgVideo"></div>\n' +
-        '    <div class="row"><div><div class="lbl">5.1.2 Test Clip Duration (sec)</div><div class="hint">Default 18 s (2 s intro chime + 8 x 2 s FL/FR/FC/LFE/SL/SR/TFL/TFR)</div></div><input type="number" id="cfgDur" min="6" max="60" step="2"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Source PCM Upmix Mapping</div><div class="hint">Direct maps 8-ch PCM 1:1; Elevate routes surround cues to TFL/TFR for 5.1 sources</div></div><select id="cfgUpmix"><option value="direct">Direct (5.1.2 / 7.1 bed)</option><option value="elevate-surrounds">Elevate Surrounds (5.1 -> 5.1.2)</option></select></div>\n' +
-        '    <div class="actions"><button id="btnSave" class="primary">Apply Settings</button></div>\n' +
+        '    <div class="row"><div><div class="lbl">Enable Local HTTP Proxy <span class="chip ok">On-Demand</span></div><div class="hint">Pre-stages helper in RAM tmpfs (0 processes / 0% CPU at idle) for fast cold start. Enforces TV-local address.isLocal (127.0.0.0/8, ::1, TV own IP).</div></div><input type="checkbox" tabindex="0" id="cfgEnabled"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Proxy Listen Port</div><div class="hint">TV-local endpoint port (default 47622; helper uses port+1 on loopback)</div></div><input type="number" tabindex="0" id="cfgPort" min="1024" max="65534" step="1"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Opus 5.1.2 Total Bitrate (kbps)</div><div class="hint">5 substreams (3 coupled + 2 mono, 48 kHz, 20 ms). Recommended: 640 kbps</div></div><input type="number" tabindex="0" id="cfgBitrate" min="192" max="1024" step="32"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Helper Idle Auto-Exit (sec)</div><div class="hint">Helper terminates completely after N idle seconds (0 MB RAM / 0% CPU)</div></div><input type="number" tabindex="0" id="cfgIdle" min="5" max="120" step="5"></div>\n' +
+        '    <div class="row"><div><div class="lbl">Include Minimal H.264 Video in Test Stream</div><div class="hint">Recommended ON for Samsung AVPlay / PlusPlayer compatibility</div></div><input type="checkbox" tabindex="0" id="cfgVideo"></div>\n' +
+        '    <div class="row"><div><div class="lbl">5.1.2 Test Clip Duration (sec)</div><div class="hint">Default 18 s (2 s intro chime + 8 x 2 s FL/FR/FC/LFE/SL/SR/TFL/TFR)</div></div><input type="number" tabindex="0" id="cfgDur" min="6" max="60" step="2"></div>\n' +
+        '    <div class="row"><div><div class="lbl">7.1 / 5.1 Spatial Height Mapping</div><div class="hint">How 7.1/5.1 movie beds (TrueHD/DTS-HD MA/E-AC-3) map to 5.1.2 TFL/TFR up-firing speakers</div></div><select tabindex="0" id="cfgUpmix"><option value="elevate-surrounds">Elevate Surrounds (HPF Ambient -> TFL/TFR, Recommended)</option><option value="rear-to-height">Rear-to-Height 1:1 (7.1 BL/BR -> TFL/TFR)</option><option value="direct">Direct (5.1.2 Native / 7.1 Bed Fold)</option></select></div>\n' +
+        '    <div class="actions"><button type="button" tabindex="0" id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
         '</div>\n' +
         '<div class="card" style="margin-bottom:14px">\n' +
-        '  <h2>TV-Local Stream Endpoints (address.isLocal Enforced)</h2>\n' +
+        '  <h2>TV-Local Stream Endpoints &amp; Phase 1.5 Movie Tester</h2>\n' +
         '  <div class="row"><span class="lbl">5.1.2 Channel-ID fMP4 (Loopback)</span><span id="urlLoopTest" class="mono">-</span></div>\n' +
         '  <div class="row"><span class="lbl">5.1.2 Channel-ID fMP4 (Tizen 9 WRT TV IP)</span><span id="urlLanTest" class="mono">-</span></div>\n' +
         '  <div class="row"><span class="lbl">Live Continuous 5.1.2 Stream</span><span id="urlLoopLive" class="mono">-</span></div>\n' +
-        '  <div class="row"><span class="lbl">Source Remux / Transcode Endpoint</span><span id="urlRemux" class="mono">-</span></div>\n' +
+        '  <div class="row"><span class="lbl">Movie Remux / Transcode Endpoint</span><span id="urlRemux" class="mono">-</span></div>\n' +
+        '  <div class="row"><div><div class="lbl">Test Movie URL (HTTP MKV / MP4 / WAV)</div><div class="hint">Paste a local LAN/Plex/Jellyfin HTTP URL (TrueHD / DTS-HD MA / DTS:X / E-AC-3) to probe tracks &amp; build a TV-local 5.1.2 stream URL</div></div><input type="url" tabindex="0" id="movieUrl" placeholder="http://192.0.2.10:8096/.../movie.mkv"></div>\n' +
+        '  <div class="row"><div><div class="lbl">Seek Start Offset (sec)</div><div class="hint">Optional seek offset via MKV Cues / MP4 stss + upstream HTTP Range (0 = beginning)</div></div><input type="number" tabindex="0" id="movieStart" min="0" max="36000" step="10" value="0"></div>\n' +
+        '  <div class="row"><span class="lbl">Generated TV-Local Movie Stream URL</span><span id="urlMovieBuilt" class="mono">-</span></div>\n' +
+        '  <div class="actions"><button type="button" tabindex="0" id="btnProbeUrl">Probe Movie URL</button></div>\n' +
         '  <div class="hint" style="margin-top:6px">Note: Direct connections from other LAN devices to the proxy port are rejected with HTTP 403 (TV-local only). Set soundbar to STANDARD mode (AI/Adaptive/Surround OFF) to verify discrete TFL/TFR height separation.</div>\n' +
         '</div>\n' +
         '<div class="card">\n' +
         '  <h2>Preflight, Self-Test &amp; Read-Only Diagnostics</h2>\n' +
-        '  <div class="actions"><button id="btnDiag">Collect Read-Only Diagnostics</button></div>\n' +
-        '  <pre id="diagOut">Click Run Preflight or Run 5.1.2 Self-Test to verify /usr/lib/libopus.so.0 and IAMF 5.1.2 muxing.</pre>\n' +
+        '  <div class="actions"><button type="button" tabindex="0" id="btnDiag">Collect Read-Only Diagnostics</button></div>\n' +
+        '  <pre id="diagOut">Click Run Preflight or Run 5.1.2 Self-Test to verify /usr/lib/libopus.so.0, Phase 1.5 decoders, and IAMF 5.1.2 muxing.</pre>\n' +
         '</div>\n' +
         '<script>\n' +
         '(function(){\n' +
         '  var base = location.pathname.replace(/\\/ui\\/?$/, "");\n' +
+        '  var lastPort = 47622;\n' +
+        '  var lastLanIp = null;\n' +
         '  function $(id){ return document.getElementById(id); }\n' +
         '  function setMsg(t){ $("msg").textContent = t || ""; }\n' +
         '  function api(method, sub, body){\n' +
@@ -92,13 +101,62 @@ function renderPage(version) {
         '      return r.json().then(function(j){ if (!r.ok) throw new Error(j && j.error || ("HTTP " + r.status)); return j; });\n' +
         '    });\n' +
         '  }\n' +
+        '  function bindAction(btn, fn){\n' +
+        '    if (!btn) return;\n' +
+        '    var busy = false;\n' +
+        '    var lastTs = 0;\n' +
+        '    function invoke(ev){\n' +
+        '      var now = Date.now();\n' +
+        '      if (busy || (now - lastTs < 300)) return;\n' +
+        '      lastTs = now;\n' +
+        '      busy = true;\n' +
+        '      btn.disabled = true;\n' +
+        '      var p;\n' +
+        '      try { p = fn(ev); } catch (err) { setMsg("Error: " + (err && err.message || err)); busy = false; btn.disabled = false; return; }\n' +
+        '      Promise.resolve(p).then(function(){ busy = false; btn.disabled = false; }, function(){ busy = false; btn.disabled = false; });\n' +
+        '    }\n' +
+        '    btn.addEventListener("click", function(ev){ invoke(ev); });\n' +
+        '    btn.addEventListener("keydown", function(ev){\n' +
+        '      var k = ev.key || "";\n' +
+        '      var kc = ev.keyCode || 0;\n' +
+        '      if (k === "Enter" || k === " " || kc === 13 || kc === 32){\n' +
+        '        ev.preventDefault();\n' +
+        '        invoke(ev);\n' +
+        '      }\n' +
+        '    });\n' +
+        '  }\n' +
+        '  function updateBuiltMovieUrl(){\n' +
+        '    var raw = String($("movieUrl").value || "").replace(/^\\s+|\\s+$/g, "");\n' +
+        '    if (!raw){ $("urlMovieBuilt").textContent = "-"; return; }\n' +
+        '    var host = lastLanIp || "127.0.0.1";\n' +
+        '    var startSec = parseInt($("movieStart").value, 10) || 0;\n' +
+        '    var upmix = $("cfgUpmix").value || "elevate-surrounds";\n' +
+        '    var u = "http://" + host + ":" + lastPort + "/stream.mp4?url=" + encodeURIComponent(raw) + "&upmix=" + encodeURIComponent(upmix);\n' +
+        '    if (startSec > 0) u += "&start=" + String(startSec);\n' +
+        '    $("urlMovieBuilt").textContent = u;\n' +
+        '  }\n' +
+        '  function formatDecodersChip(pf){\n' +
+        '    if (!pf || !pf.decoders) return { text: "not checked", cls: "chip" };\n' +
+        '    var d = pf.decoders;\n' +
+        '    var list = [];\n' +
+        '    if (d.truehd) list.push("TrueHD");\n' +
+        '    if (d.dts) list.push("DTS/XLL");\n' +
+        '    if (d.eac3) list.push("E-AC-3");\n' +
+        '    if (d.ac3) list.push("AC-3");\n' +
+        '    if (d.flac) list.push("FLAC");\n' +
+        '    if (d.aac) list.push("AAC");\n' +
+        '    if (!list.length) return { text: "PCM/Opus only (" + (pf.decoderBackend || "none") + ")", cls: "chip warn" };\n' +
+        '    return { text: list.join(", ") + " [" + (pf.decoderBackend || "native") + "]", cls: "chip ok" };\n' +
+        '  }\n' +
         '  function renderStatus(st){\n' +
+        '    lastPort = st.listenPort || 47622;\n' +
+        '    lastLanIp = st.lanIp || null;\n' +
         '    var proxyChip = $("stProxy");\n' +
         '    proxyChip.textContent = st.proxyListening ? ("listening :" + st.listenPort + " (local-only)") : (st.enabled ? "starting" : "disabled");\n' +
         '    proxyChip.className = "chip " + (st.proxyListening ? "ok" : (st.enabled ? "warn" : ""));\n' +
         '    var hChip = $("stHelper");\n' +
         '    var hActive = st.helperUnitState === "active" || st.helperUnitState === "activating";\n' +
-        '    hChip.textContent = hActive ? ("active (" + st.helperUnitState + ")") : "idle (0 MB RAM / 0% CPU)";\n' +
+        '    hChip.textContent = hActive ? ("active (" + st.helperUnitState + ")") : ("idle (0 MB RAM" + (st.helperStaged ? " · staged" : "") + ")");\n' +
         '    hChip.className = "chip " + (hActive ? "ok" : "");\n' +
         '    var pf = st.lastPreflight || null;\n' +
         '    var oChip = $("stOpus");\n' +
@@ -115,8 +173,14 @@ function renderPage(version) {
         '      oChip.className = "chip err";\n' +
         '      $("warnOpus").className = "banner show";\n' +
         '    }\n' +
+        '    var dc = formatDecodersChip(pf);\n' +
+        '    $("stDecoders").textContent = dc.text;\n' +
+        '    $("stDecoders").className = dc.cls;\n' +
         '    $("stCpu").textContent = pf ? (String(pf.cpuCores || "?") + " cores · " + (pf.architecture || "?") + (pf.cpuModel ? " (" + pf.cpuModel + ")" : "")) : "-";\n' +
-        '    $("stAudio").textContent = "audio-bridge: " + (st.audioBridgeState || "inactive");\n' +
+        '    var abState = st.audioBridgeState || "inactive";\n' +
+        '    var abChip = $("stAudio");\n' +
+        '    abChip.textContent = "audio-bridge: " + abState;\n' +
+        '    abChip.className = "chip " + (abState === "active" ? "ok" : (abState === "failed" ? "warn" : ""));\n' +
         '    $("stStreams").textContent = String(st.activeStreams || 0) + " active / " + String(st.totalStreamsServed || 0) + " served";\n' +
         '    var urls = st.endpoints || {};\n' +
         '    $("urlLoopTest").textContent = urls.loopbackTest || "-";\n' +
@@ -130,7 +194,8 @@ function renderPage(version) {
         '    $("cfgIdle").value = cfg.idleTimeoutSec != null ? cfg.idleTimeoutSec : 15;\n' +
         '    $("cfgVideo").checked = cfg.includeTestVideo !== false;\n' +
         '    $("cfgDur").value = cfg.testDurationSec != null ? cfg.testDurationSec : 18;\n' +
-        '    $("cfgUpmix").value = cfg.upmixMode || "direct";\n' +
+        '    $("cfgUpmix").value = cfg.upmixMode || "elevate-surrounds";\n' +
+        '    updateBuiltMovieUrl();\n' +
         '  }\n' +
         '  function loadStatus(){ return api("GET", "status").then(renderStatus, function(e){ setMsg("Status error: " + e.message); }); }\n' +
         '  function readForm(){\n' +
@@ -144,35 +209,48 @@ function renderPage(version) {
         '      upmixMode: $("cfgUpmix").value\n' +
         '    };\n' +
         '  }\n' +
-        '  $("btnRefresh").addEventListener("click", function(){ setMsg("Refreshing..."); loadStatus().then(function(){ setMsg("Updated."); }); });\n' +
-        '  $("btnSave").addEventListener("click", function(){\n' +
+        '  bindAction($("btnRefresh"), function(){ setMsg("Refreshing..."); return loadStatus().then(function(){ setMsg("Updated."); }); });\n' +
+        '  bindAction($("btnSave"), function(){\n' +
         '    setMsg("Saving settings...");\n' +
-        '    api("POST", "config", readForm()).then(function(st){ renderStatus(st); setMsg("Settings applied."); }, function(e){ setMsg("Save failed: " + e.message); });\n' +
+        '    return api("POST", "config", readForm()).then(function(st){ renderStatus(st); setMsg("Settings applied."); }, function(e){ setMsg("Save failed: " + e.message); });\n' +
         '  });\n' +
-        '  $("btnPreflight").addEventListener("click", function(){\n' +
-        '    setMsg("Running one-shot libopus + CPU preflight...");\n' +
-        '    api("POST", "preflight", {}).then(function(r){\n' +
+        '  bindAction($("btnPreflight"), function(){\n' +
+        '    setMsg("Running one-shot libopus + Phase 1.5 decoder preflight...");\n' +
+        '    return api("POST", "preflight", {}).then(function(r){\n' +
         '      $("diagOut").textContent = JSON.stringify(r, null, 2);\n' +
-        '      setMsg(r.opusAvailable ? ("Preflight OK: " + (r.opusVersion || "libopus.so.0")) : ("Preflight failed: " + (r.opusError || "unavailable")));\n' +
+        '      setMsg(r.opusAvailable ? ("Preflight OK: " + (r.opusVersion || "libopus.so.0") + " · decoders: " + (r.decoderBackend || "none")) : ("Preflight failed: " + (r.opusError || "unavailable")));\n' +
         '      return loadStatus();\n' +
         '    }, function(e){ setMsg("Preflight error: " + e.message); });\n' +
         '  });\n' +
-        '  $("btnSelfTest").addEventListener("click", function(){\n' +
+        '  bindAction($("btnSelfTest"), function(){\n' +
         '    setMsg("Running in-RAM 5.1.2 IAMF_OPUS encode + fMP4 self-test...");\n' +
-        '    api("POST", "self-test", {}).then(function(r){\n' +
+        '    return api("POST", "self-test", {}).then(function(r){\n' +
         '      $("diagOut").textContent = JSON.stringify(r, null, 2);\n' +
         '      setMsg(r.ok ? ("Self-test PASS (" + r.fmp4Bytes + " B fMP4, " + r.temporalUnits + " TUs)") : ("Self-test failed: " + (r.error || "error")));\n' +
         '      return loadStatus();\n' +
         '    }, function(e){ setMsg("Self-test error: " + e.message); });\n' +
         '  });\n' +
-        '  $("btnStopHelper").addEventListener("click", function(){\n' +
+        '  bindAction($("btnStopHelper"), function(){\n' +
         '    setMsg("Stopping helper & cleaning tmpfs...");\n' +
-        '    api("POST", "stop-helper", {}).then(function(){ setMsg("Helper stopped (0 MB RAM)."); return loadStatus(); }, function(e){ setMsg("Stop error: " + e.message); });\n' +
+        '    return api("POST", "stop-helper", {}).then(function(){ setMsg("Helper stopped (0 MB RAM)."); return loadStatus(); }, function(e){ setMsg("Stop error: " + e.message); });\n' +
         '  });\n' +
-        '  $("btnDiag").addEventListener("click", function(){\n' +
+        '  bindAction($("btnProbeUrl"), function(){\n' +
+        '    var u = String($("movieUrl").value || "").replace(/^\\s+|\\s+$/g, "");\n' +
+        '    if (!u){ setMsg("Enter an http:// or https:// movie URL first."); return; }\n' +
+        '    updateBuiltMovieUrl();\n' +
+        '    setMsg("Probing movie container & audio tracks...");\n' +
+        '    return api("POST", "probe-url", { url: u }).then(function(r){\n' +
+        '      $("diagOut").textContent = JSON.stringify(r, null, 2);\n' +
+        '      setMsg(r.ok ? ("Probe OK: " + (r.container || "?") + " · audio=" + (r.selectedAudioCodec || "?") + " (" + (r.selectedAudioChannels || "?") + "ch)") : ("Probe failed: " + (r.error || "error")));\n' +
+        '    }, function(e){ setMsg("Probe error: " + e.message); });\n' +
+        '  });\n' +
+        '  bindAction($("btnDiag"), function(){\n' +
         '    setMsg("Collecting read-only diagnostics...");\n' +
-        '    api("POST", "diagnostics/report", {}).then(function(r){ $("diagOut").textContent = r.report || ""; setMsg("Diagnostics ready."); }, function(e){ setMsg("Diagnostics error: " + e.message); });\n' +
+        '    return api("POST", "diagnostics/report", {}).then(function(r){ $("diagOut").textContent = r.report || ""; setMsg("Diagnostics ready."); }, function(e){ setMsg("Diagnostics error: " + e.message); });\n' +
         '  });\n' +
+        '  $("movieUrl").addEventListener("input", updateBuiltMovieUrl);\n' +
+        '  $("movieStart").addEventListener("input", updateBuiltMovieUrl);\n' +
+        '  $("cfgUpmix").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  loadStatus();\n' +
         '})();\n' +
         '</script>\n' +

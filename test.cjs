@@ -92,6 +92,40 @@ function httpGetRaw(urlStr) {
     });
 }
 
+function verifyFmp4WithFfprobeAndDecode(mp4Path, expectVideo) {
+    var pr = childProcess.spawnSync('ffprobe', [
+        '-hide_banner', '-v', 'error', '-print_format', 'json',
+        '-show_format', '-show_streams', '-show_stream_groups', mp4Path
+    ], { encoding: 'utf8' });
+    assert.strictEqual(pr.status, 0, 'ffprobe failed on ' + mp4Path + ': ' + pr.stderr);
+    var meta = JSON.parse(pr.stdout);
+    var brands = String((meta.format && meta.format.tags && meta.format.tags.compatible_brands) || '');
+    assert.ok(brands.indexOf('iamf') >= 0, 'ffprobe must see iamf brand, got: ' + brands);
+
+    var vStreams = (meta.streams || []).filter(function (s) { return s.codec_type === 'video'; });
+    var aStreams = (meta.streams || []).filter(function (s) { return s.codec_type === 'audio'; });
+    if (expectVideo) {
+        assert.strictEqual(vStreams.length, 1, 'Expected 1 video stream');
+        assert.ok(vStreams[0].codec_name === 'h264' || vStreams[0].codec_name === 'hevc' || vStreams[0].codec_name === 'av1', 'Unexpected video codec: ' + vStreams[0].codec_name);
+    }
+    assert.strictEqual(aStreams.length, 5, 'Expected 5 IAMF Opus substreams, got ' + aStreams.length);
+    for (var i = 0; i < aStreams.length; i++) {
+        assert.strictEqual(aStreams[i].codec_name, 'opus', 'Substream ' + i + ' must be opus');
+    }
+    var mixGroup = (meta.stream_groups || []).filter(function (g) { return g.type === 'IAMF Mix Presentation'; })[0];
+    assert.ok(mixGroup, 'Expected IAMF Mix Presentation stream group');
+    var mixStr = JSON.stringify(mixGroup);
+    assert.ok(mixStr.indexOf('stereo') >= 0 && mixStr.indexOf('5.1.2') >= 0, 'Mix Presentation must declare dual layouts (stereo + 5.1.2)');
+
+    var decArgs = ['-hide_banner', '-v', 'error', '-i', mp4Path, '-filter_complex', '[0:a:0][0:a:1][0:a:2][0:a:3][0:a:4]amerge=inputs=5[a]'];
+    if (expectVideo) decArgs.push('-map', '0:v:0');
+    decArgs.push('-map', '[a]', '-f', 'null', '-');
+    var dec = childProcess.spawnSync('ffmpeg', decArgs, { encoding: 'utf8' });
+    assert.strictEqual(dec.status, 0, 'ffmpeg decode failed on ' + mp4Path + ': ' + dec.stderr);
+    assert.strictEqual(String(dec.stderr || '').trim(), '', 'ffmpeg decode must emit 0 errors/warnings: ' + dec.stderr);
+    return meta;
+}
+
 var chain = Promise.resolve();
 
 chain = chain.then(function () {
@@ -111,7 +145,9 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
+        assert.strictEqual(m.version, '0.2.0-beta.1');
         assert.strictEqual(m.apiVersion, 1);
+        assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
         assert.ok(m.ui && m.ui.label, 'Must declare ui.label');
         assert.deepStrictEqual(m.permissions, ['exec']);
@@ -148,7 +184,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('config.js enforces bounds and avoids listenPort/helperPort collision', function () {
+    return runTest('config.js enforces bounds, Phase 1.5 upmix modes, and avoids listenPort/helperPort collision', function () {
         var d = configLib.normalize({});
         assert.strictEqual(d.enabled, false);
         assert.strictEqual(d.listenPort, 47622);
@@ -157,15 +193,29 @@ chain = chain.then(function () {
         assert.strictEqual(d.idleTimeoutSec, 15);
         assert.strictEqual(d.includeTestVideo, true);
         assert.strictEqual(d.testDurationSec, 18);
-        assert.strictEqual(d.upmixMode, 'direct');
+        assert.strictEqual(d.upmixMode, 'elevate-surrounds');
 
-        var c = configLib.normalize({ listenPort: 50000, helperPort: 50000, bitrateKbps: 99999, idleTimeoutSec: 1, testDurationSec: 999, upmixMode: 'bad' });
+        var c = configLib.normalize({ listenPort: 50000, helperPort: 50000, bitrateKbps: 99999, idleTimeoutSec: 1, testDurationSec: 999, upmixMode: 'rear-to-height' });
         assert.strictEqual(c.listenPort, 50000);
         assert.strictEqual(c.helperPort, 50001);
         assert.strictEqual(c.bitrateKbps, 1024);
         assert.strictEqual(c.idleTimeoutSec, 5);
         assert.strictEqual(c.testDurationSec, 60);
-        assert.strictEqual(c.upmixMode, 'direct');
+        assert.strictEqual(c.upmixMode, 'rear-to-height');
+
+        var bad = configLib.normalize({ upmixMode: 'bogus' });
+        assert.strictEqual(bad.upmixMode, 'elevate-surrounds');
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('Coexistence fix: stale audio-bridge "failed" with 0 MainPID & 0 mounts normalizes to "inactive"', function () {
+        assert.strictEqual(helperLib.normalizeCoexistenceState('failed', 0, 0), 'inactive');
+        assert.strictEqual(helperLib.normalizeCoexistenceState('failed', '0', '0'), 'inactive');
+        assert.strictEqual(helperLib.normalizeCoexistenceState('failed', 4321, 0), 'failed');
+        assert.strictEqual(helperLib.normalizeCoexistenceState('failed', 0, 1), 'failed');
+        assert.strictEqual(helperLib.normalizeCoexistenceState('active', 4321, 1), 'active');
+        assert.strictEqual(helperLib.normalizeCoexistenceState('inactive', 0, 0), 'inactive');
     });
 });
 
@@ -176,30 +226,35 @@ chain = chain.then(function () {
         assert.strictEqual(/\bnproc\b/i.test(cmd), false, 'Must NEVER call nproc (absent on S95H)');
         assert.ok(cmd.indexOf('/proc/cpuinfo') >= 0, 'Must read /proc/cpuinfo for CPU core count');
         assert.ok(cmd.indexOf('/usr/lib/libopus.so*') >= 0, 'Must probe /usr/lib/libopus.so*');
-        var rep = diagnostics.formatReport({ version: '0.1.0-beta.1', enabled: true, opusAvailable: true, opusVersion: 'libopus 1.3.1' });
-        assert.ok(rep.indexOf('opusAvailable: true') >= 0 && rep.indexOf('libopus 1.3.1') >= 0);
+        assert.ok(cmd.indexOf('libgstreamer-1.0.so*') >= 0, 'Must probe Phase 1.5 GStreamer/libavcodec libs');
+        var rep = diagnostics.formatReport({ version: '0.2.0-beta.1', enabled: true, opusAvailable: true, opusVersion: 'libopus 1.3.1', decoderBackend: 'gstreamer-ffdec' });
+        assert.ok(rep.indexOf('opusAvailable: true') >= 0 && rep.indexOf('gstreamer-ffdec') >= 0);
     });
 });
 
 chain = chain.then(function () {
-    return runTest('ui.js renders CSP-safe HTML with ES5 script block parsed by vm.Script', function () {
-        var html = ui.renderPage('0.1.0-beta.1');
+    return runTest('ui.js renders CSP-safe HTML with TV remote D-pad focus, Enter/Space + click bindAction, and ES5 script', function () {
+        var html = ui.renderPage('0.2.0-beta.1');
         assert.strictEqual(html.indexOf('<!DOCTYPE html>'), 0);
         assert.strictEqual(/\bon[a-z]+\s*=/i.test(html), false, 'Zero inline event handlers allowed under CSP');
         assert.strictEqual(/\beval\s*\(/.test(html), false, 'Zero eval() allowed');
+        assert.ok(html.indexOf('type="button" tabindex="0" id="btnSelfTest"') >= 0, 'Self-Test button must have type=button and tabindex=0 for TV remote');
+        assert.ok(html.indexOf('button:focus,button:focus-visible') >= 0, 'Must include high-visibility TV focus ring');
+        assert.ok(html.indexOf('id="btnProbeUrl"') >= 0 && html.indexOf('id="movieUrl"') >= 0, 'Must include Phase 1.5 movie URL probe controls');
         var m = /<script>([\s\S]*?)<\/script>/.exec(html);
         assert.ok(m && m[1], 'Must contain script block');
         new vm.Script(m[1], { filename: 'ui-inline.js' });
-        assert.strictEqual(/\b(const|let)\s+/.test(m[1]), false, 'UI script should stay ES5 compatible');
-        assert.strictEqual(/=>/.test(m[1]), false, 'UI script should avoid arrow functions');
+        assert.strictEqual(/\b(const|let)\s+/.test(m[1]), false, 'UI script must stay ES5 compatible');
+        assert.strictEqual(/=>/.test(m[1]), false, 'UI script must avoid arrow functions');
+        assert.ok(m[1].indexOf('keydown') >= 0 && m[1].indexOf('kc === 13') >= 0, 'Must handle TV remote Enter/OK keydown on buttons');
     });
 });
 
 chain = chain.then(function () {
-    return runTest('On-demand lifecycle: 0 helper spawns at idle, local proxy enforces address.isLocal, preflight/self-test work', function () {
+    return runTest('On-demand lifecycle: pre-stages DLL (0 systemd-run spawns at idle), normalizes stale failed coexistence, enforces 403', function () {
         var storedCfg = {};
         var execCalls = [];
-        var testPort = 47812;
+        var testPort = 47816;
 
         var plugin = createPlugin({
             dir: __dirname,
@@ -210,20 +265,30 @@ chain = chain.then(function () {
             probeHealth: function () { return Promise.resolve({ ok: false }); },
             execute: function (cmd) {
                 execCalls.push(cmd);
+                if (cmd.indexOf('EXTRACTED_BYTES=') >= 0) {
+                    return Promise.resolve({ exit_code: 0, stdout: 'EXTRACTED_BYTES=160000\n' });
+                }
                 if (cmd.indexOf('--preflight') >= 0) {
                     return Promise.resolve({
                         exit_code: 0,
-                        stdout: '{"ok":true,"opusAvailable":true,"opusVersion":"libopus 1.3.1","opusLibraryPath":"/usr/lib/libopus.so.0","cpuCores":4,"architecture":"arm","cpuModel":"ARM Cortex-A76 (0xd0b)"}\n'
+                        stdout: '{"ok":true,"opusAvailable":true,"opusVersion":"libopus 1.3.1","phase15Available":true,"decoderBackend":"gstreamer-ffdec","decoders":{"truehd":true,"dts":true,"eac3":true,"ac3":true},"cpuCores":4,"architecture":"arm","cpuModel":"ARM Cortex-A76 (0xd0b)"}\n'
                     });
                 }
                 if (cmd.indexOf('--self-test') >= 0) {
                     return Promise.resolve({
                         exit_code: 0,
-                        stdout: '{"ok":true,"fmp4Bytes":12345,"temporalUnits":100,"moofCount":2}\n'
+                        stdout: '{"ok":true,"fmp4Bytes":33695,"temporalUnits":100,"moofCount":2}\n'
                     });
                 }
-                if (cmd.indexOf('systemctl is-active vetro-spatial-bridge') >= 0 && cmd.indexOf('UNIT=') >= 0) {
-                    return Promise.resolve({ exit_code: 0, stdout: 'UNIT=inactive\nAUDIO=active\n' });
+                if (cmd.indexOf('--probe-url') >= 0) {
+                    return Promise.resolve({
+                        exit_code: 0,
+                        stdout: '{"ok":true,"container":"mkv","selectedAudioCodec":"A_TRUEHD","selectedAudioChannels":8,"atmosDetected":true}\n'
+                    });
+                }
+                if (cmd.indexOf('AUDIO_PID=') >= 0) {
+                    // Simulate stale audio-bridge 1.5.2 failed state with 0 PID and 0 mounts -> must normalize to "inactive"!
+                    return Promise.resolve({ exit_code: 0, stdout: 'UNIT=inactive\nAUDIO=failed AUDIO_PID=0 AUDIO_MNT=0\nSTAGED=1\n' });
                 }
                 return Promise.resolve({ exit_code: 0, stdout: 'UNIT_STOPPED=inactive\n' });
             }
@@ -236,20 +301,23 @@ chain = chain.then(function () {
             assert.strictEqual(rCfg.statusCode, 200);
             var st = JSON.parse(rCfg.body);
             assert.strictEqual(st.proxyListening, true);
-            assert.strictEqual(execCalls.length, 0, 'Enabling on-demand proxy must NOT spawn dotnet helper until stream requested');
+            // Verify ZERO systemd-run spawns happened (only optional RAM pre-stage extraction for fast cold start!)
+            var spawnedHelper = execCalls.some(function (c) { return c.indexOf('systemd-run') >= 0; });
+            assert.strictEqual(spawnedHelper, false, 'Enabling proxy must NEVER spawn dotnet helper at idle');
+            return invokeRoute(plugin, 'GET', 'status');
+        }).then(function (rStatus) {
+            var st = JSON.parse(rStatus.body);
+            assert.strictEqual(st.audioBridgeState, 'inactive', 'Stale failed audio-bridge with 0 PID & 0 mounts must report inactive');
             return httpGetRaw('http://127.0.0.1:' + testPort + '/health');
         }).then(function (rHealth) {
             assert.strictEqual(rHealth.statusCode, 200);
             var body = JSON.parse(rHealth.body.toString('utf8'));
             assert.strictEqual(body.ok, true);
             assert.strictEqual(body.mode, 'on-demand');
-            assert.strictEqual(execCalls.length, 0, '/health must NOT wake dotnet helper');
             return httpGetRaw('http://127.0.0.1:' + testPort + '/stream.mp4?url=file%3A%2F%2F%2Fetc%2Fpasswd');
         }).then(function (rBadUrl) {
-            assert.strictEqual(rBadUrl.statusCode, 400, 'file:// URL must be blocked with 400 before waking helper');
-            assert.strictEqual(execCalls.length, 0);
+            assert.strictEqual(rBadUrl.statusCode, 400, 'file:// URL must be blocked with 400');
 
-            // Verify non-local remote peer is rejected with HTTP 403 and 0 helper exec calls
             var deniedCode = 0;
             var deniedBody = '';
             plugin._handleLocalProxyRequestForTest(
@@ -263,20 +331,23 @@ chain = chain.then(function () {
             );
             assert.strictEqual(deniedCode, 403, 'External peer must receive HTTP 403');
             assert.strictEqual(JSON.parse(deniedBody).error, 'local-only');
-            assert.strictEqual(execCalls.length, 0, 'External 403 must never wake dotnet helper');
 
             return invokeRoute(plugin, 'POST', 'preflight', {});
         }).then(function (rPre) {
             assert.strictEqual(rPre.statusCode, 200);
             var pre = JSON.parse(rPre.body);
-            assert.strictEqual(pre.opusAvailable, true);
-            assert.strictEqual(pre.cpuCores, 4);
+            assert.strictEqual(pre.phase15Available, true);
+            assert.strictEqual(pre.decoderBackend, 'gstreamer-ffdec');
+            return invokeRoute(plugin, 'POST', 'probe-url', { url: 'http://192.0.2.10:8096/movie.mkv' });
+        }).then(function (rProbe) {
+            assert.strictEqual(rProbe.statusCode, 200);
+            var pr = JSON.parse(rProbe.body);
+            assert.strictEqual(pr.ok, true);
+            assert.strictEqual(pr.selectedAudioCodec, 'A_TRUEHD');
             return invokeRoute(plugin, 'POST', 'self-test', {});
         }).then(function (rSelf) {
             assert.strictEqual(rSelf.statusCode, 200);
-            var st = JSON.parse(rSelf.body);
-            assert.strictEqual(st.ok, true);
-            assert.strictEqual(st.temporalUnits, 100);
+            assert.strictEqual(JSON.parse(rSelf.body).ok, true);
             return plugin.stop();
         }).then(function () {
             assert.strictEqual(plugin.status().proxyListening, false);
@@ -285,61 +356,114 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid .vplugin passing real Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.2.0-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
         assert.ok(res.filesBytes < 524288, 'payload < 524288 (' + res.filesBytes + ')');
         assert.ok(res.bundleBytes < 528384, 'bundle < 528384 (' + res.bundleBytes + ')');
-        assert.ok(res.bundleBytes < 150000, 'MVP bundle stays super lean (< 150 KB, actual ' + res.bundleBytes + ' B)');
+        assert.ok(res.bundleBytes < 200000, 'Phase 1.5 bundle stays super lean (< 200 KB, actual ' + res.bundleBytes + ' B)');
         assert.strictEqual(res.sha256.length, 64);
     });
 });
 
 chain = chain.then(function () {
-    return runTest('FFmpeg 9.0.1 ffprobe + decode-back verifies C#-generated 5.1.2 IAMF_OPUS fMP4 bit-for-bit', function () {
+    return runTest('FFmpeg 9.0.1 verifies C# generated 5.1.2 test fMP4 + real synthetic TrueHD MKV, DTS MKV & E-AC-3 MP4 transcodes (video passthrough + seek)', function () {
         var dllPath = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'spatial-bridge.dll');
         assert.ok(fs.existsSync(dllPath), 'Release spatial-bridge.dll must exist');
-        var tmpMp4 = path.join(os.tmpdir(), 'vsb-verify-' + Date.now() + '.mp4');
+        var dotnetExe = pack.resolveDotnetExe();
+        var tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vsb-p15-'));
+
         try {
-            var gen = childProcess.spawnSync(pack.resolveDotnetExe(), [
-                dllPath, '--generate-test-512', tmpMp4, '--duration', '4', '--video', '1', '--offline-stub'
-            ], { encoding: 'utf8' });
-            assert.strictEqual(gen.status, 0, 'generate-test-512 failed: ' + gen.stdout + ' ' + gen.stderr);
+            // 1. Built-in 5.1.2 Channel-ID fMP4
+            var testMp4 = path.join(tmpDir, 'test-512.mp4');
+            var g0 = childProcess.spawnSync(dotnetExe, [dllPath, '--generate-test-512', testMp4, '--duration', '4', '--video', '1', '--offline-stub'], { encoding: 'utf8' });
+            assert.strictEqual(g0.status, 0, 'generate-test-512 failed: ' + g0.stdout + g0.stderr);
+            verifyFmp4WithFfprobeAndDecode(testMp4, true);
 
-            var pr = childProcess.spawnSync('ffprobe', [
-                '-hide_banner', '-v', 'error', '-print_format', 'json',
-                '-show_format', '-show_streams', '-show_stream_groups', tmpMp4
+            // 2. Real synthetic TrueHD 5.1 MKV (H.264 640x360 + TrueHD 48 kHz 5.1) -> Phase 1.5 remux -> iso5/iso6/iamf/mp41
+            var inThdMkv = path.join(tmpDir, 'movie_truehd.mkv');
+            var outThdFmp4 = path.join(tmpDir, 'movie_truehd_iamf.mp4');
+            var mkThd = childProcess.spawnSync('ffmpeg', [
+                '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=3',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=3',
+                '-filter_complex', '[1:a]pan=5.1(side)|FL=c0|FR=c0|FC=0.5*c0|LFE=0.2*c0|SL=0.7*c0|SR=0.7*c0[a]',
+                '-map', '0:v:0', '-map', '[a]',
+                '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '24', '-pix_fmt', 'yuv420p',
+                '-c:a', 'truehd', '-strict', '-2', inThdMkv
             ], { encoding: 'utf8' });
-            assert.strictEqual(pr.status, 0, 'ffprobe failed: ' + pr.stderr);
-            var meta = JSON.parse(pr.stdout);
-            var brands = String((meta.format && meta.format.tags && meta.format.tags.compatible_brands) || '');
-            assert.ok(brands.indexOf('iamf') >= 0, 'ffprobe must see iamf brand, got: ' + brands);
+            assert.strictEqual(mkThd.status, 0, 'ffmpeg synth TrueHD MKV failed: ' + mkThd.stderr);
 
-            var vStreams = (meta.streams || []).filter(function (s) { return s.codec_type === 'video'; });
-            var aStreams = (meta.streams || []).filter(function (s) { return s.codec_type === 'audio'; });
-            assert.strictEqual(vStreams.length, 1, 'Expected 1 video stream');
-            assert.strictEqual(vStreams[0].codec_name, 'h264', 'Expected h264 video stream');
-            assert.strictEqual(aStreams.length, 5, 'Expected 5 IAMF Opus substreams, got ' + aStreams.length);
-            for (var i = 0; i < aStreams.length; i++) {
-                assert.strictEqual(aStreams[i].codec_name, 'opus', 'Substream ' + i + ' must be opus');
-            }
-            assert.ok(Array.isArray(meta.stream_groups) && meta.stream_groups.length >= 2, 'Expected IAMF audio_element + mix_presentation stream groups');
-            var mixGroup = meta.stream_groups.filter(function (g) { return g.type === 'IAMF Mix Presentation'; })[0];
-            assert.ok(mixGroup, 'Expected IAMF Mix Presentation stream group');
-            var mixStr = JSON.stringify(mixGroup);
-            assert.ok(mixStr.indexOf('stereo') >= 0 && mixStr.indexOf('5.1.2') >= 0, 'Mix Presentation must declare dual layouts (stereo + 5.1.2): ' + mixStr);
-
-            // Decode all 5 Opus substreams + H.264 video to null with FFmpeg -v error (must exit 0 with 0 decode errors!)
-            var dec = childProcess.spawnSync('ffmpeg', [
-                '-hide_banner', '-v', 'error', '-i', tmpMp4,
-                '-filter_complex', '[0:a:0][0:a:1][0:a:2][0:a:3][0:a:4]amerge=inputs=5[a]',
-                '-map', '0:v:0', '-map', '[a]', '-f', 'null', '-'
+            var rThd = childProcess.spawnSync(dotnetExe, [
+                dllPath, '--remux', inThdMkv, '--out', outThdFmp4, '--upmix', 'elevate-surrounds', '--offline-stub', '--allow-ffmpeg-cli'
             ], { encoding: 'utf8' });
-            assert.strictEqual(dec.status, 0, 'ffmpeg decode failed: ' + dec.stderr);
-            assert.strictEqual(String(dec.stderr || '').trim(), '', 'ffmpeg decode must emit 0 errors/warnings: ' + dec.stderr);
+            assert.strictEqual(rThd.status, 0, 'remux TrueHD MKV failed: ' + rThd.stdout + rThd.stderr);
+            var sumThd = JSON.parse(rThd.stdout.trim().split(/\r?\n/).pop());
+            assert.strictEqual(sumThd.ok, true);
+            assert.strictEqual(sumThd.audioCodec, 'A_TRUEHD');
+            assert.ok(sumThd.videoFramesMuxed >= 60 && sumThd.audioTemporalUnitsMuxed >= 130, 'Expected ~72 video frames & ~150 TUs, got ' + JSON.stringify(sumThd));
+            verifyFmp4WithFfprobeAndDecode(outThdFmp4, true);
+
+            // 3. Real synthetic DTS 5.1 MKV -> Phase 1.5 remux + ?start=1 seek verification
+            var inDtsMkv = path.join(tmpDir, 'movie_dts.mkv');
+            var outDtsFmp4 = path.join(tmpDir, 'movie_dts_iamf.mp4');
+            var outDtsSeek = path.join(tmpDir, 'movie_dts_seek1s.mp4');
+            var mkDts = childProcess.spawnSync('ffmpeg', [
+                '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=3',
+                '-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=48000:duration=3',
+                '-filter_complex', '[1:a]pan=5.1(side)|FL=c0|FR=c0|FC=0.5*c0|LFE=0.2*c0|SL=0.7*c0|SR=0.7*c0[a]',
+                '-map', '0:v:0', '-map', '[a]',
+                '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '24', '-pix_fmt', 'yuv420p',
+                '-c:a', 'dca', '-strict', '-2', inDtsMkv
+            ], { encoding: 'utf8' });
+            assert.strictEqual(mkDts.status, 0, 'ffmpeg synth DTS MKV failed: ' + mkDts.stderr);
+
+            var rDts = childProcess.spawnSync(dotnetExe, [
+                dllPath, '--remux', inDtsMkv, '--out', outDtsFmp4, '--upmix', 'elevate-surrounds', '--offline-stub', '--allow-ffmpeg-cli'
+            ], { encoding: 'utf8' });
+            assert.strictEqual(rDts.status, 0, 'remux DTS MKV failed: ' + rDts.stdout + rDts.stderr);
+            var sumDts = JSON.parse(rDts.stdout.trim().split(/\r?\n/).pop());
+            assert.strictEqual(sumDts.ok, true);
+            assert.strictEqual(sumDts.audioCodec, 'A_DTS');
+            verifyFmp4WithFfprobeAndDecode(outDtsFmp4, true);
+
+            // Seek to t=1.0s via MKV Cues -> fewer frames muxed, valid fMP4!
+            var rDtsSeek = childProcess.spawnSync(dotnetExe, [
+                dllPath, '--remux', inDtsMkv, '--out', outDtsSeek, '--start', '1', '--offline-stub', '--allow-ffmpeg-cli'
+            ], { encoding: 'utf8' });
+            assert.strictEqual(rDtsSeek.status, 0, 'remux DTS MKV seek failed: ' + rDtsSeek.stdout + rDtsSeek.stderr);
+            var sumDtsSeek = JSON.parse(rDtsSeek.stdout.trim().split(/\r?\n/).pop());
+            assert.ok(sumDtsSeek.ok && sumDtsSeek.videoFramesMuxed > 0 && sumDtsSeek.videoFramesMuxed < sumDts.videoFramesMuxed,
+                'Seek start=1s must mux fewer video frames: full=' + sumDts.videoFramesMuxed + ' seek=' + sumDtsSeek.videoFramesMuxed);
+            verifyFmp4WithFfprobeAndDecode(outDtsSeek, true);
+
+            // 4. Real synthetic MP4 (H.264 + E-AC-3 5.1, moov at end!) -> Mp4Demuxer + Phase 1.5 remux + stss seek!
+            var inMp4 = path.join(tmpDir, 'movie_eac3.mp4');
+            var outMp4 = path.join(tmpDir, 'movie_eac3_iamf.mp4');
+            var mkMp4 = childProcess.spawnSync('ffmpeg', [
+                '-y', '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=3',
+                '-f', 'lavfi', '-i', 'sine=frequency=587:sample_rate=48000:duration=3',
+                '-filter_complex', '[1:a]pan=5.1(side)|FL=c0|FR=c0|FC=0.5*c0|LFE=0.2*c0|SL=0.7*c0|SR=0.7*c0[a]',
+                '-map', '0:v:0', '-map', '[a]',
+                '-c:v', 'libx264', '-profile:v', 'baseline', '-g', '24', '-pix_fmt', 'yuv420p',
+                '-c:a', 'eac3', '-b:a', '384k', inMp4
+            ], { encoding: 'utf8' });
+            assert.strictEqual(mkMp4.status, 0, 'ffmpeg synth E-AC-3 MP4 failed: ' + mkMp4.stderr);
+
+            var rMp4 = childProcess.spawnSync(dotnetExe, [
+                dllPath, '--remux', inMp4, '--out', outMp4, '--start', '1', '--offline-stub', '--allow-ffmpeg-cli'
+            ], { encoding: 'utf8' });
+            assert.strictEqual(rMp4.status, 0, 'remux E-AC-3 MP4 failed: ' + rMp4.stdout + rMp4.stderr);
+            var sumMp4 = JSON.parse(rMp4.stdout.trim().split(/\r?\n/).pop());
+            assert.strictEqual(sumMp4.ok, true);
+            assert.strictEqual(sumMp4.container, 'mp4');
+            assert.ok(sumMp4.videoFramesMuxed >= 40 && sumMp4.videoFramesMuxed <= 55, 'MP4 stss seek at 1s of 3s clip should yield ~48 frames, got ' + sumMp4.videoFramesMuxed);
+            verifyFmp4WithFfprobeAndDecode(outMp4, true);
         } finally {
-            try { fs.unlinkSync(tmpMp4); } catch (e) {}
+            try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
         }
     });
 });

@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.1.0-beta.1';
+var VERSION = '0.2.0-beta.1';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 
@@ -98,7 +98,7 @@ module.exports = function (ctx) {
     var lastPreflight = null;
     var lastSelfTest = null;
     var lastDiagnosticReport = '';
-    var lastStatus = { unitState: 'inactive', audioBridgeState: 'inactive', helper: null };
+    var lastStatus = { unitState: 'inactive', audioBridgeState: 'inactive', staged: false, helper: null };
     var proxyServer = null;
     var proxyListening = false;
     var proxyPortBound = 0;
@@ -178,7 +178,11 @@ module.exports = function (ctx) {
                 headers: fwdHeaders
             }, function (upRes) {
                 var outHeaders = {};
-                var copyKeys = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control', 'x-spatial-codec', 'x-spatial-layout'];
+                var copyKeys = [
+                    'content-type', 'content-length', 'content-range', 'accept-ranges',
+                    'cache-control', 'x-spatial-codec', 'x-spatial-layout',
+                    'x-spatial-source-audio', 'x-spatial-decoder'
+                ];
                 for (var i = 0; i < copyKeys.length; i++) {
                     var k = copyKeys[i];
                     if (upRes.headers && upRes.headers[k] !== undefined) {
@@ -246,6 +250,7 @@ module.exports = function (ctx) {
                 mode: 'on-demand',
                 listenPort: cfg.listenPort,
                 helperPort: cfg.helperPort,
+                helperStaged: helper.isStaged(),
                 activeStreams: activeStreams,
                 totalStreamsServed: totalStreamsServed
             });
@@ -256,7 +261,7 @@ module.exports = function (ctx) {
             proxyToHelper(req, res, cfg, pathname + q);
             return;
         }
-        if (pathname === '/stream.mp4') {
+        if (pathname === '/probe' || pathname === '/stream.mp4') {
             var check = validateSourceUrl(parsed.query && parsed.query.url);
             if (!check.ok) {
                 sendJson(res, 400, { ok: false, error: check.error });
@@ -269,7 +274,13 @@ module.exports = function (ctx) {
             if (parsed.query && parsed.query.bitrate) {
                 qs += '&bitrate=' + encodeURIComponent(String(parsed.query.bitrate));
             }
-            proxyToHelper(req, res, cfg, '/stream.mp4' + qs);
+            if (parsed.query && parsed.query.start !== undefined) {
+                qs += '&start=' + encodeURIComponent(String(parsed.query.start));
+            }
+            if (parsed.query && parsed.query.audioTrack !== undefined) {
+                qs += '&audioTrack=' + encodeURIComponent(String(parsed.query.audioTrack));
+            }
+            proxyToHelper(req, res, cfg, pathname + qs);
             return;
         }
         sendJson(res, 404, { ok: false, error: 'not-found' });
@@ -338,11 +349,16 @@ module.exports = function (ctx) {
                 }
                 return null;
             }).then(function () {
-                lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', helper: null };
+                lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
                 return status();
             });
         }
         return startLocalProxy(cfg.listenPort).then(function () {
+            // Non-blocking pre-stage of spatial-bridge.dll into RAM tmpfs (0 processes, 0 .NET RAM at idle)
+            // so the very first stream request skips extraction and stays well under 15 s cold start.
+            if (typeof ctx.execute === 'function' && ctx.prestageOnEnable !== false) {
+                helper.stageBinaryInBackground();
+            }
             return status();
         });
     }
@@ -382,7 +398,7 @@ module.exports = function (ctx) {
                 if (typeof ctx.execute !== 'function') return null;
                 return helper.stopHelper().catch(function () { return null; });
             }).then(function () {
-                lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', helper: null };
+                lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
                 log('stopped cleanly (0 processes, 0 MB RAM)');
             });
         });
@@ -399,7 +415,7 @@ module.exports = function (ctx) {
             loopbackTest: 'http://127.0.0.1:' + port + '/test-512.mp4',
             lanTest: lanIp ? ('http://' + lanIp + ':' + port + '/test-512.mp4') : null,
             loopbackLive: 'http://127.0.0.1:' + port + '/live-512.mp4',
-            remuxTemplate: 'http://127.0.0.1:' + port + '/stream.mp4?url=<encoded-http-url>'
+            remuxTemplate: 'http://127.0.0.1:' + port + '/stream.mp4?url=<encoded-http-url>&start=0'
         };
     }
 
@@ -414,7 +430,9 @@ module.exports = function (ctx) {
             listenPort: proxyPortBound || cfg.listenPort,
             helperPort: cfg.helperPort,
             helperUnitState: lastStatus.unitState || 'inactive',
+            helperStaged: Boolean(helper.isStaged() || lastStatus.staged),
             audioBridgeState: lastStatus.audioBridgeState || 'inactive',
+            lanIp: addressLib.primaryLanIpv4(),
             activeStreams: activeStreams,
             totalStreamsServed: totalStreamsServed,
             endpoints: buildEndpoints(cfg),
@@ -485,10 +503,25 @@ module.exports = function (ctx) {
             });
             return true;
         }
+        if (method === 'POST' && cleanSub === 'probe-url') {
+            readJsonBody(req, MAX_BODY).then(function (body) {
+                var check = validateSourceUrl(body && body.url);
+                if (!check.ok) throw new Error(check.error);
+                return serial(function () {
+                    return helper.runProbeUrl(check.url);
+                });
+            }).then(function (r) {
+                sendJson(res, 200, r);
+            }, function (err) {
+                lastError = String(err && err.message || err);
+                sendJson(res, 400, { ok: false, error: lastError });
+            });
+            return true;
+        }
         if (method === 'POST' && cleanSub === 'stop-helper') {
             serial(function () {
                 return helper.stopHelper().then(function (r) {
-                    lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', helper: null };
+                    lastStatus = { unitState: 'inactive', audioBridgeState: lastStatus.audioBridgeState || 'inactive', staged: false, helper: null };
                     return r;
                 });
             }).then(function (r) {
@@ -507,6 +540,7 @@ module.exports = function (ctx) {
                 return ctx.execute(diagnostics.buildDiagnosticsProbeCommand(), 10000).then(function (r) {
                     var st = status();
                     var pf = lastPreflight || {};
+                    var decSummary = pf.decoders ? JSON.stringify(pf.decoders) : 'not checked';
                     var report = diagnostics.formatReport({
                         version: VERSION,
                         timestamp: new Date().toISOString(),
@@ -514,12 +548,16 @@ module.exports = function (ctx) {
                         proxyListening: st.proxyListening,
                         listenPort: st.listenPort,
                         helperUnitState: st.helperUnitState,
+                        helperStaged: st.helperStaged,
                         audioBridgeState: st.audioBridgeState,
                         bitrateKbps: st.config.bitrateKbps,
                         idleTimeoutSec: st.config.idleTimeoutSec,
+                        upmixMode: st.config.upmixMode,
                         opusAvailable: pf.opusAvailable,
                         opusVersion: pf.opusVersion,
                         opusLibraryPath: pf.opusLibraryPath,
+                        decoderBackend: pf.decoderBackend,
+                        decodersSummary: decSummary,
                         probeOutput: String(r && r.stdout || '')
                     });
                     lastDiagnosticReport = report;

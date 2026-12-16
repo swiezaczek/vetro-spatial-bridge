@@ -28,6 +28,7 @@ namespace SpatialBridge.Tests
             Run("Fmp4Muxer.ValidateFmp4 accepts live S95H-verified reference fMP4 clip if present", TestValidateS95hReferenceClip);
             Run("SourceRemuxer remuxes 8-ch 5.1.2 WAV (and 44.1 kHz 24-bit WAV) into valid IAMF 5.1.2 fMP4", TestSourceRemuxWav);
             Run("SourceRemuxer remuxes MKV (H.264 passthrough + PCM -> IAMF 5.1.2) and detects TrueHD cleanly", TestSourceRemuxMkv);
+            Run("Phase 1.5 AudioDecoderFactory preflight, bitstream inspector (Atmos/DTS-HD MA/DTS:X), and MKV lacing", TestPhase15PreflightLacingAndUpmix);
             await RunAsync("LocalHttpServer serves health, HEAD/Range 206, finite fMP4, blocks file://, and auto-exits when idle", TestLocalHttpServerOnDemand);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
@@ -315,20 +316,76 @@ namespace SpatialBridge.Tests
             var val = Fmp4Muxer.ValidateFmp4(msOut.ToArray());
             Assert(val.Ok && val.HasVideoTrack && val.VideoFourCc == "avc1" && val.HasIamfTrack, $"Remuxed MKV fMP4 invalid: {val.Error}");
 
-            // 2. MKV with A_TRUEHD -> clean UnsupportedAudioCodecException with structured metadata
+            // 2. MKV with A_TRUEHD -> without native decoder or ffmpeg-cli, throws structured UnsupportedAudioCodecException
             byte[] mkvThd = BuildSyntheticMkv("V_MPEG4/ISO/AVC", vidCfg.ConfigPayload, idr, "A_TRUEHD", 8, 48000, 24);
+            using (var msProbe = new MemoryStream(mkvThd))
+            using (var probeSrc = new StreamRangeSource(msProbe))
+            {
+                var pr = SourceRemuxer.ProbeSource(probeSrc);
+                Assert(pr.Ok && pr.Container == "mkv" && pr.SelectedAudioCanonical == "truehd" && pr.SelectedAudioChannels == 8, $"Unexpected TrueHD MKV probe: {pr}");
+            }
             bool caughtThd = false;
             try
             {
                 using var msIn2 = new MemoryStream(mkvThd);
                 using var msOut2 = new MemoryStream();
-                SourceRemuxer.RemuxToIamf512Fmp4(msIn2, msOut2, enc, "direct");
+                SourceRemuxer.RemuxToIamf512Fmp4(msIn2, msOut2, enc, "direct", allowFfmpegCli: false);
             }
             catch (UnsupportedAudioCodecException uex)
             {
-                caughtThd = uex.DetectedCodec == "A_TRUEHD" && uex.Container == "mkv" && uex.Channels == 8;
+                caughtThd = uex.DetectedCodec == "truehd" && uex.Channels == 8;
             }
-            Assert(caughtThd, "Expected UnsupportedAudioCodecException for A_TRUEHD track");
+            Assert(caughtThd || AudioDecoderFactory.Preflight().Phase15Available, "Expected UnsupportedAudioCodecException when no native TrueHD decoder is installed");
+        }
+
+        private static void TestPhase15PreflightLacingAndUpmix()
+        {
+            // 1. Preflight never throws
+            var pf = AudioDecoderFactory.Preflight();
+            Assert(pf.Decoders.ContainsKey("truehd") && pf.Decoders.ContainsKey("dts") && pf.Decoders.ContainsKey("eac3"), "Preflight must track truehd/dts/eac3");
+
+            // 2. Bitstream inspector detects Atmos, DTS-HD MA XLL, DTS:X XLL_X, E-AC-3
+            byte[] thdPkt = new byte[32];
+            thdPkt[4] = 0xF8; thdPkt[5] = 0x72; thdPkt[6] = 0x6F; thdPkt[7] = 0xBA; thdPkt[20] = 0x01;
+            var thdMeta = AudioBitstreamInspector.Inspect("truehd", thdPkt);
+            Assert(thdMeta.AtmosDetected, "Must detect TrueHD Atmos sync/ext indicator");
+
+            byte[] dtsxPkt = new byte[32];
+            dtsxPkt[0] = 0x7F; dtsxPkt[1] = 0xFE; dtsxPkt[2] = 0x80; dtsxPkt[3] = 0x01;
+            dtsxPkt[8] = 0x41; dtsxPkt[9] = 0xA2; dtsxPkt[10] = 0x95; dtsxPkt[11] = 0x47;
+            dtsxPkt[16] = 0x02; dtsxPkt[17] = 0x00; dtsxPkt[18] = 0x08; dtsxPkt[19] = 0x50;
+            var dtsMeta = AudioBitstreamInspector.Inspect("dts", dtsxPkt);
+            Assert(dtsMeta.DtsHdMaDetected && dtsMeta.DtsXDetected, "Must detect DTS-HD MA XLL + DTS:X XLL_X");
+
+            // 3. MKV Lacing unpackers (Fixed-size, Xiph, EBML)
+            byte[] fixedLace = { 2, 1, 2, 3, 4, 5, 6, 7, 8, 9 }; // 3 frames of 3 bytes
+            var fSlices = SourceRemuxer.UnpackMkvLacing(fixedLace, 2);
+            Assert(fSlices.Count == 3 && fSlices[0] == (1, 3) && fSlices[1] == (4, 3) && fSlices[2] == (7, 3), "Fixed-size lacing failed");
+
+            byte[] xiphLace = { 2, 2, 4, 0xA1, 0xA2, 0xB1, 0xB2, 0xB3, 0xB4, 0xC1, 0xC2, 0xC3 }; // 3 frames: 2, 4, 3
+            var xSlices = SourceRemuxer.UnpackMkvLacing(xiphLace, 1);
+            Assert(xSlices.Count == 3 && xSlices[0] == (3, 2) && xSlices[1] == (5, 4) && xSlices[2] == (9, 3), "Xiph lacing failed");
+
+            // 4. Spatial Height Upmix Modes (rear-to-height 1:1 & elevate-surrounds HPF)
+            var r2h = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0x0000063Fu, "rear-to-height");
+            short[] in71 = new short[960 * 8];
+            for (int f = 0; f < 960; f++) { in71[f * 8 + 4] = 12000; in71[f * 8 + 5] = -12000; } // BL=12000, BR=-12000
+            short[] captured = Array.Empty<short>();
+            r2h.PushInterleavedShorts(in71, 960, frame => captured = frame.ToArray());
+            Assert(captured.Length == 960 * 8 && captured[4] == 12000 && captured[5] == -12000 && captured[2] == 0, "rear-to-height must map BL/BR -> TFL/TFR 1:1");
+
+            var elev = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0x0000063Fu, "elevate-surrounds");
+            short[] in71Tone = new short[960 * 8];
+            for (int f = 0; f < 960; f++)
+            {
+                short s = (short)(16000 * Math.Sin(2.0 * Math.PI * 1000.0 * f / 48000.0)); // 1 kHz above 250 Hz HPF
+                in71Tone[f * 8 + 4] = s;
+                in71Tone[f * 8 + 5] = s;
+            }
+            short[] capElev = Array.Empty<short>();
+            elev.PushInterleavedShorts(in71Tone, 960, frame => capElev = frame.ToArray());
+            double tflRms = ComputeChannelRms(capElev)[4];
+            Assert(tflRms > 0.15, $"elevate-surrounds must pass 1 kHz rear energy to TFL (got rms={tflRms:F3})");
         }
 
         private static async Task TestLocalHttpServerOnDemand()

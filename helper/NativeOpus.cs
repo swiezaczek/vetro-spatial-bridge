@@ -136,13 +136,10 @@ namespace SpatialBridge
 
         public static void EnsureResolver()
         {
-            lock (ResolveLock)
-            {
-                if (_resolverInstalled) return;
-                NativeLibrary.SetDllImportResolver(typeof(NativeOpus).Assembly, ResolveOpusLibrary);
-                _resolverInstalled = true;
-            }
+            NativeGstAudioDecoder.EnsureSharedResolverRegistered();
         }
+
+        internal static void RecordResolvedPath(string path) => _resolvedPath = path;
 
         private static string[] GetCandidatePaths()
         {
@@ -231,7 +228,7 @@ namespace SpatialBridge
             public int BitrateBps { get; }
             public string BackendName => "native-libopus-multistream";
 
-            public NativeOpus512Encoder(int bitrateBps = 640_000, int complexity = 5)
+            public NativeOpus512Encoder(int bitrateBps = 640_000, int complexity = 3)
             {
                 EnsureResolver();
                 BitrateBps = Math.Clamp(bitrateBps, 192_000, 1_024_000);

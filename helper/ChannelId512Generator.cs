@@ -66,6 +66,12 @@ namespace SpatialBridge
             int introLen = Math.Max(960, Math.Min((int)(0.90 * SampleRate), (int)(introSamples - introStart)));
             int introRamp = Math.Min((int)(0.03 * SampleRate), introLen / 4);
 
+            // Precompute slot window geometry once per 960-sample frame (avoids 864k recomputations on cold start)
+            double startS = slotSec * 0.075;
+            double usableS = slotSec * 0.70;
+            long startOff = (long)(startS * SampleRate);
+            long endOff = (long)((startS + usableS) * SampleRate);
+
             for (int f = 0; f < FrameSamples; f++)
             {
                 long g = globalSampleOffset + f;
@@ -98,17 +104,14 @@ namespace SpatialBridge
                 if (slotIdx < 0 || slotIdx >= Slots.Length) continue;
 
                 long inSlot = afterIntro - (slotIdx * slotSamples);
-                var slot = Slots[slotIdx];
+                if (inSlot < startOff || inSlot >= endOff) continue;
 
-                double startS = slotSec * 0.075;
-                double usableS = slotSec * 0.70;
+                var slot = Slots[slotIdx];
                 double periodS = usableS / slot.Pulses;
                 double onS = periodS * 0.65;
                 int rampN = Math.Min((int)(0.012 * SampleRate), Math.Max(48, (int)(onS * SampleRate) / 4));
 
                 double tSlot = (double)inSlot / SampleRate;
-                if (tSlot < startS || tSlot >= startS + usableS) continue;
-
                 int p = (int)((tSlot - startS) / periodS);
                 if (p < 0 || p >= slot.Pulses) continue;
 

@@ -9,11 +9,11 @@ var DEFAULTS = {
     includeTestVideo: true,
     testDurationSec: 18,
     layoutMode: 'dual-512-stereo',
-    upmixMode: 'direct'
+    upmixMode: 'elevate-surrounds'
 };
 
 var VALID_LAYOUT_MODES = ['dual-512-stereo'];
-var VALID_UPMIX_MODES = ['direct', 'elevate-surrounds'];
+var VALID_UPMIX_MODES = ['elevate-surrounds', 'rear-to-height', 'direct'];
 
 function clampInt(val, min, max, fallback) {
     var n = typeof val === 'number' ? val : parseInt(val, 10);

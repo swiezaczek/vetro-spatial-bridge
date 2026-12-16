@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -19,9 +20,10 @@ namespace SpatialBridge
         public int BitrateKbps { get; set; } = 640;
         public int TestDurationSec { get; set; } = 18;
         public bool IncludeTestVideo { get; set; } = true;
-        public string UpmixMode { get; set; } = "direct";
+        public string UpmixMode { get; set; } = "elevate-surrounds";
         public string? StatusFilePath { get; set; }
         public bool AllowOfflineSilenceStub { get; set; } = false;
+        public bool AllowFfmpegCli { get; set; } = false;
     }
 
     /// <summary>
@@ -31,9 +33,9 @@ namespace SpatialBridge
     /// </summary>
     internal sealed class LocalHttpServer : IDisposable
     {
-        private static readonly HttpClient UpstreamHttp = new HttpClient
+        internal static readonly HttpClient UpstreamHttp = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(30)
+            Timeout = TimeSpan.FromSeconds(45)
         };
 
         private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions
@@ -187,6 +189,10 @@ namespace SpatialBridge
                     {
                         await HandleLiveStreamAsync(stream, req, ct);
                     }
+                    else if (req.Path == "/probe")
+                    {
+                        await HandleProbeAsync(stream, req, ct);
+                    }
                     else if (req.Path == "/stream.mp4")
                     {
                         await HandleSourceStreamAsync(stream, req, ct);
@@ -258,7 +264,6 @@ namespace SpatialBridge
                 }
             }
 
-            // Full HTTP Range support (206 Partial Content) for Samsung AVPlay / PlusPlayer probing & seeking
             long totalLen = clip.Length;
             long start = 0, end = totalLen - 1;
             bool isPartial = false;
@@ -357,45 +362,74 @@ namespace SpatialBridge
                 frameIdx += batch;
 
                 if (loop)
-                    await Task.Delay(500, ct); // Gentle pacing for continuous live stream
+                    await Task.Delay(500, ct);
             }
 
             await WriteFinalChunkAsync(stream, ct);
         }
 
-        private async Task HandleSourceStreamAsync(NetworkStream stream, ParsedHttpRequest req, CancellationToken ct)
+        private async Task HandleProbeAsync(NetworkStream stream, ParsedHttpRequest req, CancellationToken ct)
         {
-            if (!req.Query.TryGetValue("url", out string? srcUrl) || string.IsNullOrWhiteSpace(srcUrl))
+            if (!TryGetValidSourceUri(req.Query, out Uri? uri, out string? err))
             {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { ok = false, error = "missing-url" }, ct);
+                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { ok = false, error = err }, ct);
                 return;
             }
-            if (!Uri.TryCreate(srcUrl, UriKind.Absolute, out Uri? uri)
-                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            using var src = new HttpRangeSource(UpstreamHttp, uri!);
+            var probe = SourceRemuxer.ProbeSource(src);
+            await WriteJsonResponseAsync(stream, probe.Ok ? 200 : 422, probe.Ok ? "OK" : "Unprocessable Entity", probe, ct);
+        }
+
+        private async Task HandleSourceStreamAsync(NetworkStream stream, ParsedHttpRequest req, CancellationToken ct)
+        {
+            if (!TryGetValidSourceUri(req.Query, out Uri? uri, out string? err))
             {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { ok = false, error = "only-http-https-supported" }, ct);
+                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { ok = false, error = err }, ct);
+                return;
+            }
+
+            using var src = new HttpRangeSource(UpstreamHttp, uri!);
+
+            // Fast HEAD probe for Samsung AVPlay / browser pre-flight
+            if (req.Method == "HEAD")
+            {
+                var probe = SourceRemuxer.ProbeSource(src);
+                if (!probe.Ok)
+                {
+                    await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", probe, ct);
+                    return;
+                }
+                string h = "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: video/mp4\r\n" +
+                    "Accept-Ranges: none\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "X-Spatial-Codec: IAMF_OPUS\r\n" +
+                    "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
+                    $"X-Spatial-Source-Audio: {probe.SelectedAudioCanonical ?? "unknown"}({probe.SelectedAudioChannels}ch)\r\n" +
+                    "Connection: close\r\n\r\n";
+                byte[] hb = Encoding.ASCII.GetBytes(h);
+                await stream.WriteAsync(hb, 0, hb.Length, ct);
+                await stream.FlushAsync(ct);
                 return;
             }
 
             int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
             string upmix = req.Query.TryGetValue("upmix", out string? um) && !string.IsNullOrWhiteSpace(um) ? um : _opts.UpmixMode;
-
-            using var upReq = new HttpRequestMessage(HttpMethod.Get, uri);
-            using var upRes = await UpstreamHttp.SendAsync(upReq, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!upRes.IsSuccessStatusCode)
-            {
-                await WriteJsonResponseAsync(stream, 502, "Bad Gateway", new { ok = false, error = $"upstream-http-{(int)upRes.StatusCode}" }, ct);
-                return;
-            }
+            double startSec = ParseQueryDouble(req.Query, "start", 0.0, 0.0, 86400.0);
+            int? audioTrack = req.Query.TryGetValue("audioTrack", out string? at) && int.TryParse(at, out int atn) ? atn : (int?)null;
 
             using var enc = CreateEncoder(bitrateKbps);
-            using var upStream = await upRes.Content.ReadAsStreamAsync();
-
-            // Buffer initial segment / validate container + codec before sending 200 OK headers
-            using var chunkedOut = new ChunkedHttpBridgeStream(stream, ct);
+            using var chunkedOut = new ChunkedHttpBridgeStream(stream, ct, TouchActivity);
             try
             {
-                SourceRemuxer.RemuxToIamf512Fmp4(upStream, chunkedOut, enc, upmix);
+                var remuxOpts = new RemuxOptions
+                {
+                    UpmixMode = upmix,
+                    StartSec = startSec,
+                    AudioTrackNumber = audioTrack,
+                    AllowFfmpegCli = _opts.AllowFfmpegCli
+                };
+                SourceRemuxer.RemuxToIamf512Fmp4(src, chunkedOut, enc, remuxOpts);
                 await chunkedOut.CompleteAsync();
             }
             catch (UnsupportedAudioCodecException uex) when (!chunkedOut.HeadersSent)
@@ -403,7 +437,7 @@ namespace SpatialBridge
                 await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", new
                 {
                     ok = false,
-                    error = "codec-decoder-phase2-pending",
+                    error = "unsupported-audio-codec",
                     container = uex.Container,
                     detectedCodec = uex.DetectedCodec,
                     channels = uex.Channels,
@@ -421,6 +455,22 @@ namespace SpatialBridge
             }
         }
 
+        private static bool TryGetValidSourceUri(Dictionary<string, string> query, out Uri? uri, out string? error)
+        {
+            uri = null; error = null;
+            if (!query.TryGetValue("url", out string? srcUrl) || string.IsNullOrWhiteSpace(srcUrl))
+            {
+                error = "missing-url"; return false;
+            }
+            if (!Uri.TryCreate(srcUrl, UriKind.Absolute, out Uri? parsed)
+                || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
+            {
+                error = "only-http-https-supported"; return false;
+            }
+            uri = parsed;
+            return true;
+        }
+
         public static byte[] GenerateFiniteTest512Fmp4(IOpus512Encoder encoder, int durationSec = 18, bool includeVideo = true)
         {
             durationSec = Math.Clamp(durationSec, 2, 60);
@@ -435,7 +485,7 @@ namespace SpatialBridge
             short[] pcm = new short[ChannelId512Generator.FrameSamples * ChannelId512Generator.Channels];
             var tus = new List<byte[]>(50);
             var vids = includeVideo ? new List<Fmp4VideoSample>(1) : null;
-            int totalFrames = durationSec * 50; // 50 x 20 ms = 1 s
+            int totalFrames = durationSec * 50;
 
             for (int f = 0; f < totalFrames; f += 50)
             {
@@ -474,6 +524,7 @@ namespace SpatialBridge
                     totalServed = Volatile.Read(ref _totalServed),
                     bitrateKbps = _opts.BitrateKbps,
                     idleTimeoutSec = _opts.IdleTimeoutSec,
+                    upmixMode = _opts.UpmixMode,
                     updatedUtc = DateTime.UtcNow.ToString("o")
                 }, JsonOpts);
                 string tmp = _opts.StatusFilePath + ".tmp";
@@ -514,12 +565,14 @@ namespace SpatialBridge
         {
             private readonly NetworkStream _net;
             private readonly CancellationToken _ct;
+            private readonly Action _onProgress;
             public bool HeadersSent { get; private set; }
 
-            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct)
+            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct, Action onProgress)
             {
                 _net = net;
                 _ct = ct;
+                _onProgress = onProgress;
             }
 
             public override bool CanRead => false;
@@ -535,6 +588,7 @@ namespace SpatialBridge
             public override void Write(byte[] buffer, int offset, int count)
             {
                 if (count <= 0) return;
+                _ct.ThrowIfCancellationRequested();
                 EnsureHeaders();
                 byte[] lenHdr = Encoding.ASCII.GetBytes(count.ToString("x") + "\r\n");
                 _net.Write(lenHdr, 0, lenHdr.Length);
@@ -542,6 +596,7 @@ namespace SpatialBridge
                 _net.WriteByte((byte)'\r');
                 _net.WriteByte((byte)'\n');
                 _net.Flush();
+                _onProgress();
             }
 
             private void EnsureHeaders()
@@ -549,7 +604,7 @@ namespace SpatialBridge
                 if (HeadersSent) return;
                 HeadersSent = true;
                 byte[] hdr = Encoding.ASCII.GetBytes(
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nConnection: close\r\n\r\n");
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nConnection: close\r\n\r\n");
                 _net.Write(hdr, 0, hdr.Length);
             }
 
@@ -642,11 +697,7 @@ namespace SpatialBridge
                 return true;
             }
             if (!long.TryParse(sPart, out start) || start < 0 || start >= totalLen) return false;
-            if (ePart.Length == 0)
-            {
-                end = totalLen - 1;
-                return true;
-            }
+            if (ePart.Length == 0) { end = totalLen - 1; return true; }
             if (!long.TryParse(ePart, out end) || end < start) return false;
             if (end >= totalLen) end = totalLen - 1;
             return true;
@@ -655,6 +706,13 @@ namespace SpatialBridge
         private static int ParseQueryInt(Dictionary<string, string> q, string key, int fallback, int min, int max)
         {
             if (q.TryGetValue(key, out string? v) && int.TryParse(v, out int parsed))
+                return Math.Clamp(parsed, min, max);
+            return fallback;
+        }
+
+        private static double ParseQueryDouble(Dictionary<string, string> q, string key, double fallback, double min, double max)
+        {
+            if (q.TryGetValue(key, out string? v) && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) && !double.IsNaN(parsed) && !double.IsInfinity(parsed))
                 return Math.Clamp(parsed, min, max);
             return fallback;
         }

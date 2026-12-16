@@ -1,11 +1,11 @@
 {
   "id": "spatial-bridge",
   "name": "Spatial Audio Bridge (5.1.2 IAMF)",
-  "version": "0.1.0-beta.1",
+  "version": "0.2.0-beta.1",
   "apiVersion": 1,
   "permissions": ["exec"],
   "main": "index.js",
-  "description": "On-demand RAM-only 5.1.2 IAMF_OPUS fMP4 bridge (P/Invoke system libopus.so.0, 0 ALSA writes, 0 idle RAM) for Samsung Tizen 9+ Eclipsa Audio eARC.",
+  "description": "On-demand RAM-only 5.1.2 IAMF_OPUS fMP4 bridge (TrueHD/DTS/E-AC-3 -> system libopus.so.0, 0 ALSA writes, 0 idle RAM) for Samsung Tizen 9+ Eclipsa eARC.",
   "ui": {
     "label": "Spatial Bridge"
   }

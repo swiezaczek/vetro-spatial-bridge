@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -26,6 +27,9 @@ namespace SpatialBridge
                     GetIntArg(args, "--video", 1) != 0,
                     HasFlag(args, "--offline-stub"));
 
+            if (HasFlag(args, "--probe-url"))
+                return RunProbeUrl(args);
+
             if (HasFlag(args, "--serve"))
                 return await RunServeAsync(args);
 
@@ -46,6 +50,7 @@ namespace SpatialBridge
         {
             var cpu = CpuInfo.Read();
             var opus = NativeOpus.Preflight(bitrateKbps);
+            var dec = AudioDecoderFactory.Preflight();
             PrintJson(new
             {
                 ok = opus.OpusAvailable,
@@ -56,6 +61,12 @@ namespace SpatialBridge
                 trialSubstreams = opus.TrialSubstreams,
                 trialEncodedBytes = opus.TrialEncodedBytes,
                 opusError = opus.OpusError,
+                phase15Available = dec.Phase15Available,
+                decoderBackend = dec.DecoderBackend,
+                decoders = dec.Decoders,
+                gstreamerVersion = dec.GStreamerVersion,
+                lavcLibraryPath = dec.LavcLibraryPath,
+                decoderNote = dec.Note,
                 cpuCores = cpu.Cores,
                 architecture = cpu.Architecture,
                 cpuModel = cpu.Model,
@@ -66,6 +77,40 @@ namespace SpatialBridge
                 ramOnly = true
             });
             return 0;
+        }
+
+        private static int RunProbeUrl(string[] args)
+        {
+            string? target = GetStringArg(args, "--probe-url");
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                PrintJson(new { ok = false, error = "missing-url" });
+                return 2;
+            }
+            try
+            {
+                if (Uri.TryCreate(target, UriKind.Absolute, out Uri? uri)
+                    && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                {
+                    using var src = new HttpRangeSource(LocalHttpServer.UpstreamHttp, uri);
+                    PrintJson(SourceRemuxer.ProbeSource(src));
+                    return 0;
+                }
+                if (File.Exists(target))
+                {
+                    using var fs = File.OpenRead(target);
+                    using var src = new StreamRangeSource(fs);
+                    PrintJson(SourceRemuxer.ProbeSource(src));
+                    return 0;
+                }
+                PrintJson(new { ok = false, error = "invalid-url-or-file" });
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                PrintJson(new { ok = false, error = ex.Message });
+                return 1;
+            }
         }
 
         private static int RunSelfTest(int bitrateKbps, bool includeVideo, bool allowOfflineStub)
@@ -130,9 +175,10 @@ namespace SpatialBridge
                 BitrateKbps = GetIntArg(args, "--bitrate", 640),
                 TestDurationSec = GetIntArg(args, "--test-duration", 18),
                 IncludeTestVideo = GetIntArg(args, "--video", 1) != 0,
-                UpmixMode = GetStringArg(args, "--upmix") ?? "direct",
+                UpmixMode = GetStringArg(args, "--upmix") ?? "elevate-surrounds",
                 StatusFilePath = GetStringArg(args, "--status-file"),
-                AllowOfflineSilenceStub = HasFlag(args, "--offline-stub")
+                AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
+                AllowFfmpegCli = HasFlag(args, "--allow-ffmpeg-cli")
             };
 
             using var cts = new CancellationTokenSource();
@@ -184,13 +230,23 @@ namespace SpatialBridge
                 return 2;
             }
             int bitrate = GetIntArg(args, "--bitrate", 640);
-            string upmix = GetStringArg(args, "--upmix") ?? "direct";
+            string upmix = GetStringArg(args, "--upmix") ?? "elevate-surrounds";
+            double startSec = GetDoubleArg(args, "--start", 0.0);
+            int? audioTrack = int.TryParse(GetStringArg(args, "--audio-track"), out int at) ? at : (int?)null;
             bool allowStub = HasFlag(args, "--offline-stub");
+            bool allowCli = HasFlag(args, "--allow-ffmpeg-cli");
 
             using IOpus512Encoder enc = CreateCliEncoder(bitrate, allowStub);
             using var fsIn = File.OpenRead(inPath!);
+            using var src = new StreamRangeSource(fsIn);
             using var fsOut = File.Create(outPath!);
-            var summary = SourceRemuxer.RemuxToIamf512Fmp4(fsIn, fsOut, enc, upmix);
+            var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, fsOut, enc, new RemuxOptions
+            {
+                UpmixMode = upmix,
+                StartSec = startSec,
+                AudioTrackNumber = audioTrack,
+                AllowFfmpegCli = allowCli
+            });
             PrintJson(summary);
             return summary.Ok ? 0 : 1;
         }
@@ -239,6 +295,12 @@ namespace SpatialBridge
         {
             string? raw = GetStringArg(args, flag);
             return raw != null && int.TryParse(raw, out int v) ? v : fallback;
+        }
+
+        private static double GetDoubleArg(string[] args, string flag, double fallback)
+        {
+            string? raw = GetStringArg(args, flag);
+            return raw != null && double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : fallback;
         }
 
         private static void PrintJson(object obj)

@@ -68,6 +68,17 @@ function buildStopUnitCommand() {
         'echo "UNIT_STOPPED=$st"';
 }
 
+// Normalizes stale systemd "failed" state for vetro-audio-bridge when 0 MainPID & 0 mounts exist
+function normalizeCoexistenceState(rawState, mainPid, mountCount) {
+    var st = String(rawState || 'inactive').replace(/^\s+|\s+$/g, '') || 'inactive';
+    var pid = parseInt(mainPid, 10) || 0;
+    var mnt = parseInt(mountCount, 10) || 0;
+    if (st === 'failed' && pid <= 0 && mnt <= 0) {
+        return 'inactive';
+    }
+    return st;
+}
+
 function probeHelperHealth(port, timeoutMs) {
     return new Promise(function (resolve) {
         var done = false;
@@ -93,7 +104,7 @@ function probeHelperHealth(port, timeoutMs) {
             done = true;
             resolve({ ok: false });
         });
-        req.setTimeout(timeoutMs || 800, function () {
+        req.setTimeout(timeoutMs || 300, function () {
             if (done) return;
             done = true;
             try { req.abort(); } catch (e) {}
@@ -114,6 +125,8 @@ function createHelperManager(opts) {
     var healthFn = typeof opts.probeHealth === 'function' ? opts.probeHealth : probeHelperHealth;
     var log = typeof opts.log === 'function' ? opts.log : function () {};
     var startInFlight = null;
+    var stagingInFlight = null;
+    var stagedReady = false;
 
     function ensureExec() {
         if (typeof execFn !== 'function') {
@@ -137,8 +150,14 @@ function createHelperManager(opts) {
         });
     }
 
-    function extractBinary() {
-        return ensureExec().then(function () {
+    function extractBinary(force) {
+        if (!force && stagedReady) {
+            return Promise.resolve(true);
+        }
+        if (stagingInFlight) {
+            return stagingInFlight;
+        }
+        stagingInFlight = ensureExec().then(function () {
             var b64Path = path.join(pluginDir, 'spatial-bridge.dll.gz.b64');
             if (!fs.existsSync(b64Path)) {
                 throw new Error('Missing helper asset: ' + b64Path);
@@ -155,9 +174,25 @@ function createHelperManager(opts) {
                 'mv -f ' + DLL_PATH + '.tmp ' + DLL_PATH + '; ' +
                 'echo "EXTRACTED_BYTES=$(wc -c < ' + DLL_PATH + ')"';
             return execChecked(cmd, 15000, 'extractBinary').then(function (r) {
+                stagedReady = true;
+                stagingInFlight = null;
                 log('helper staged in RAM tmpfs: ' + String((r && r.stdout) || '').replace(/\s+/g, ' ').trim());
                 return true;
             });
+        }).catch(function (err) {
+            stagingInFlight = null;
+            stagedReady = false;
+            throw err;
+        });
+        return stagingInFlight;
+    }
+
+    // Pre-stages the DLL in RAM tmpfs (0 processes, 0% CPU, 0 .NET RAM at idle) so first stream starts fast
+    function stageBinaryInBackground() {
+        if (typeof execFn !== 'function') return Promise.resolve(false);
+        return extractBinary(false).catch(function (err) {
+            log('background pre-stage skipped: ' + String(err && err.message || err));
+            return false;
         });
     }
 
@@ -168,14 +203,15 @@ function createHelperManager(opts) {
                 var a = String(cliArgs[i]);
                 argList.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
             }
-            var runCmd = 'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 ' +
+            var runCmd = 'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 DOTNET_TieredCompilation=0 COMPlus_TieredCompilation=0 ' +
                 DOTNET_BIN + ' ' + DLL_PATH + ' ' + argList.join(' ');
             var checkCmd = 'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ]; then ' +
                 runCmd + '; else echo \'{"ok":false,"error":"helper-not-staged"}\'; fi';
             return execFn(checkCmd, timeoutMs || 15000).then(function (r) {
                 var parsed = parseJsonLine(r && r.stdout);
                 if (parsed && parsed.error === 'helper-not-staged') {
-                    return extractBinary().then(function () {
+                    stagedReady = false;
+                    return extractBinary(true).then(function () {
                         return execFn(runCmd, timeoutMs || 15000);
                     }).then(function (r2) {
                         var parsed2 = parseJsonLine(r2 && r2.stdout);
@@ -188,13 +224,14 @@ function createHelperManager(opts) {
                 if (!parsed) {
                     throw new Error((label || 'oneShot') + ': unparseable reply: ' + String((r && (r.stderr || r.stdout)) || '').slice(0, 160));
                 }
+                stagedReady = true;
                 return parsed;
             });
         });
     }
 
     function runPreflight() {
-        return runOneShot(['--preflight'], 12000, 'preflight');
+        return runOneShot(['--preflight'], 15000, 'preflight');
     }
 
     function runSelfTest(cfg) {
@@ -206,18 +243,37 @@ function createHelperManager(opts) {
         ], 15000, 'selfTest');
     }
 
+    function runProbeUrl(sourceUrl) {
+        return runOneShot(['--probe-url', String(sourceUrl || '')], 15000, 'probeUrl');
+    }
+
     function readStatus() {
         return ensureExec().then(function () {
             var cmd = 'u=$(systemctl is-active ' + UNIT_NAME + '.service 2>/dev/null || echo inactive); echo "UNIT=${u:-inactive}"; ' +
-                'a=$(systemctl is-active vetro-audio-bridge.service 2>/dev/null || echo inactive); echo "AUDIO=${a:-inactive}"; ' +
+                'a=$(systemctl is-active vetro-audio-bridge.service 2>/dev/null || echo inactive); ' +
+                'apid=$(systemctl show -p MainPID --value vetro-audio-bridge.service 2>/dev/null || echo 0); ' +
+                'amnt=$(grep -c -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null || echo 0); ' +
+                'echo "AUDIO=${a:-inactive} AUDIO_PID=${apid:-0} AUDIO_MNT=${amnt:-0}"; ' +
+                'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ]; then echo "STAGED=1"; else echo "STAGED=0"; fi; ' +
                 'if [ -f ' + STATUS_PATH + ' ]; then cat ' + STATUS_PATH + '; fi';
             return execFn(cmd, 4000).then(function (r) {
                 var out = String((r && r.stdout) || '');
                 var mUnit = /UNIT=([^\r\n]+)/.exec(out);
-                var mAudio = /AUDIO=([^\r\n]+)/.exec(out);
+                var mAudio = /AUDIO=([^\s\r\n]+)/.exec(out);
+                var mAudioPid = /AUDIO_PID=(\d+)/.exec(out);
+                var mAudioMnt = /AUDIO_MNT=(\d+)/.exec(out);
+                var mStaged = /STAGED=([01])/.exec(out);
+                var rawAudio = mAudio ? mAudio[1] : 'inactive';
+                var audioPid = mAudioPid ? parseInt(mAudioPid[1], 10) : 0;
+                var audioMnt = mAudioMnt ? parseInt(mAudioMnt[1], 10) : 0;
+                if (mStaged) stagedReady = mStaged[1] === '1';
                 return {
                     unitState: mUnit ? mUnit[1].replace(/^\s+|\s+$/g, '') : 'inactive',
-                    audioBridgeState: mAudio ? mAudio[1].replace(/^\s+|\s+$/g, '') : 'inactive',
+                    audioBridgeState: normalizeCoexistenceState(rawAudio, audioPid, audioMnt),
+                    audioBridgeRawState: rawAudio,
+                    audioBridgeMainPid: audioPid,
+                    audioBridgeMounts: audioMnt,
+                    staged: stagedReady,
                     helper: parseJsonLine(out)
                 };
             });
@@ -227,6 +283,7 @@ function createHelperManager(opts) {
     function stopHelper() {
         return ensureExec().then(function () {
             return execChecked(buildStopUnitCommand(), 8000, 'stopHelper').then(function (r) {
+                stagedReady = false;
                 log('helper stopped & tmpfs cleaned');
                 return { ok: true, output: String((r && r.stdout) || '').trim() };
             });
@@ -236,12 +293,12 @@ function createHelperManager(opts) {
     function waitForHealthy(port, deadlineMs) {
         var start = Date.now();
         function attempt() {
-            return healthFn(port, 600).then(function (h) {
+            return healthFn(port, 300).then(function (h) {
                 if (h && h.ok) return h;
                 if (Date.now() - start >= deadlineMs) {
                     throw new Error('on-demand helper did not become ready on 127.0.0.1:' + port + ' within ' + deadlineMs + 'ms');
                 }
-                return delayMs(150).then(attempt);
+                return delayMs(75).then(attempt);
             });
         }
         return attempt();
@@ -249,16 +306,17 @@ function createHelperManager(opts) {
 
     function ensureServerRunning(cfg) {
         var norm = configLib.normalize(cfg);
-        return healthFn(norm.helperPort, 500).then(function (h) {
+        return healthFn(norm.helperPort, 250).then(function (h) {
             if (h && h.ok) return h;
             if (startInFlight) return startInFlight;
 
-            startInFlight = extractBinary().then(function () {
+            var t0 = Date.now();
+            startInFlight = extractBinary(false).then(function () {
                 var args = [
                     'systemd-run',
                     '--unit=' + UNIT_NAME,
                     '-p', 'TimeoutStopSec=6s',
-                    '-p', 'Environment=DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0',
+                    '-p', 'Environment=DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 DOTNET_ReadyToRun=1 DOTNET_TieredCompilation=0 COMPlus_TieredCompilation=0',
                     '-p', 'StandardOutput=null',
                     '-p', 'StandardError=null',
                     DOTNET_BIN, DLL_PATH,
@@ -277,24 +335,30 @@ function createHelperManager(opts) {
                     var a = String(args[i]);
                     parts.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
                 }
-                var cmd = 'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' + parts.join(' ');
-                return execChecked(cmd, 12000, 'startOnDemandHelper').catch(function (err) {
+                var runCmd = 'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' + parts.join(' ');
+                var guardedCmd = 'if [ ! -f ' + DLL_PATH + ' ] || [ ! -f ' + RUNTIME_CFG_PATH + ' ]; then echo "NEED_RESTAGE"; exit 42; fi; ' + runCmd;
+                return execChecked(guardedCmd, 12000, 'startOnDemandHelper').catch(function (err) {
                     var msg = String(err && err.message || err);
+                    if (/rc=42|NEED_RESTAGE/i.test(msg)) {
+                        stagedReady = false;
+                        return extractBinary(true).then(function () {
+                            return execChecked(runCmd, 12000, 'startOnDemandHelperRestaged');
+                        });
+                    }
                     if (!/already exists|unitexists|file exists/i.test(msg)) throw err;
-                    // Unit may already be starting or lingering; re-check health or stop and retry once
-                    return healthFn(norm.helperPort, 500).then(function (h2) {
+                    return healthFn(norm.helperPort, 300).then(function (h2) {
                         if (h2 && h2.ok) return { alreadyRunning: true };
                         return stopHelper().then(function () {
-                            return extractBinary();
+                            return extractBinary(true);
                         }).then(function () {
-                            return execChecked(cmd, 12000, 'startOnDemandHelperRetry');
+                            return execChecked(runCmd, 12000, 'startOnDemandHelperRetry');
                         });
                     });
                 });
             }).then(function () {
-                log('on-demand helper started on 127.0.0.1:' + norm.helperPort + ' (idle exit ' + norm.idleTimeoutSec + 's)');
-                return waitForHealthy(norm.helperPort, 6000);
+                return waitForHealthy(norm.helperPort, 12000);
             }).then(function (hReady) {
+                log('on-demand helper ready on 127.0.0.1:' + norm.helperPort + ' in ' + (Date.now() - t0) + ' ms (idle exit ' + norm.idleTimeoutSec + 's)');
                 startInFlight = null;
                 return hReady;
             }, function (err) {
@@ -306,14 +370,21 @@ function createHelperManager(opts) {
         });
     }
 
+    function isStaged() {
+        return stagedReady;
+    }
+
     return {
         WORK_DIR: WORK_DIR,
         DLL_PATH: DLL_PATH,
         STATUS_PATH: STATUS_PATH,
         UNIT_NAME: UNIT_NAME,
         extractBinary: extractBinary,
+        stageBinaryInBackground: stageBinaryInBackground,
+        isStaged: isStaged,
         runPreflight: runPreflight,
         runSelfTest: runSelfTest,
+        runProbeUrl: runProbeUrl,
         readStatus: readStatus,
         stopHelper: stopHelper,
         ensureServerRunning: ensureServerRunning
@@ -329,6 +400,7 @@ module.exports = {
     shellQuote: shellQuote,
     parseJsonLine: parseJsonLine,
     buildStopUnitCommand: buildStopUnitCommand,
+    normalizeCoexistenceState: normalizeCoexistenceState,
     probeHelperHealth: probeHelperHealth,
     createHelperManager: createHelperManager
 };
