@@ -33,9 +33,14 @@ namespace SpatialBridge
     /// </summary>
     internal sealed class LocalHttpServer : IDisposable
     {
-        internal static readonly HttpClient UpstreamHttp = new HttpClient
+        internal static readonly HttpClient UpstreamHttp = new HttpClient(new SocketsHttpHandler
         {
-            Timeout = TimeSpan.FromSeconds(45)
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10),
+            AutomaticDecompression = DecompressionMethods.None
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan // Per-request header timeout handled in HttpRangeSource; body streaming survives long pauses!
         };
 
         private static readonly JsonSerializerOptions JsonOpts = new JsonSerializerOptions
@@ -142,8 +147,13 @@ namespace SpatialBridge
             {
                 client.NoDelay = true;
                 client.SendBufferSize = 65536; // Bounded TCP send buffer gives natural socket backpressure when encoding ~3x realtime
+                client.SendTimeout = 0;
+                client.ReceiveTimeout = 0;
+                try { client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true); } catch { }
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 using var stream = client.GetStream();
+                stream.WriteTimeout = Timeout.Infinite;
+                stream.ReadTimeout = Timeout.Infinite;
 
                 if (!LocalAddressGuard.IsLocal(remoteIp))
                 {
@@ -394,19 +404,22 @@ namespace SpatialBridge
             double startSec = ParseQueryDouble(req.Query, "start", 0.0, 0.0, 86400.0);
             int? audioTrack = req.Query.TryGetValue("audioTrack", out string? at) && int.TryParse(at, out int atn) ? atn : (int?)null;
 
-            // Detect bounded prefix Range probes (e.g. Samsung AVPlay / Nuvio "Range: bytes=0-65535")
+            // Detect bounded early-window Range probes (e.g. Samsung AVPlay / Nuvio "Range: bytes=0-65535"
+            // AND mid-file header probes like "Range: bytes=1048576-2097151" within first 4 MiB)
             bool hasRange = req.Headers.TryGetValue("range", out string? rangeHdr) && !string.IsNullOrWhiteSpace(rangeHdr);
-            bool isBoundedPrefixProbe = false;
-            long prefixEnd = 0;
+            bool isBoundedWindowProbe = false;
+            long probeStart = 0;
+            long probeEnd = 0;
             if (hasRange && TryParseUnboundedRangeHeader(rangeHdr!, out long reqStart, out long reqEnd)
-                && reqStart == 0 && reqEnd >= 0 && reqEnd <= 2 * 1024 * 1024)
+                && reqStart >= 0 && reqEnd >= reqStart && reqEnd <= 4 * 1024 * 1024)
             {
-                isBoundedPrefixProbe = true;
-                prefixEnd = reqEnd;
+                isBoundedWindowProbe = true;
+                probeStart = reqStart;
+                probeEnd = reqEnd;
             }
 
             // Skip redundant upstream HEAD when streaming MKV from t=0 (1 single HTTP connection -> fast movie cold start!)
-            bool needHead = req.Method == "HEAD" || startSec > 0.0 || isBoundedPrefixProbe;
+            bool needHead = req.Method == "HEAD" || startSec > 0.0 || isBoundedWindowProbe;
             using var src = new HttpRangeSource(UpstreamHttp, uri!, probeHead: needHead);
 
             // Fast HEAD probe for Samsung AVPlay / browser pre-flight
@@ -434,12 +447,12 @@ namespace SpatialBridge
 
             using var enc = CreateEncoder(bitrateKbps);
 
-            // Answer bounded prefix Range: bytes=0-65535 probes with genuine HTTP 206 Partial Content
-            // delivering valid ftyp + moov (real duration + mehd) + initial moof/mdat in < 0.3 s!
-            if (isBoundedPrefixProbe)
+            // Answer bounded early-window Range probes (bytes=0-65535, bytes=1048576-2097151, etc. <= 4 MiB)
+            // with genuine HTTP 206 Partial Content without streaming the whole movie!
+            if (isBoundedWindowProbe)
             {
-                long wantBytes = prefixEnd + 1;
-                using var ms = new MemoryStream((int)Math.Min(wantBytes + 65536, 4 * 1024 * 1024));
+                long wantTotalBytes = probeEnd + 1;
+                using var ms = new MemoryStream((int)Math.Min(wantTotalBytes + 65536, 5 * 1024 * 1024));
                 try
                 {
                     SourceRemuxer.RemuxToIamf512Fmp4(src, ms, enc, new RemuxOptions
@@ -448,7 +461,7 @@ namespace SpatialBridge
                         StartSec = startSec,
                         AudioTrackNumber = audioTrack,
                         AllowFfmpegCli = _opts.AllowFfmpegCli,
-                        MaxOutputBytes = wantBytes
+                        MaxOutputBytes = wantTotalBytes
                     });
                 }
                 catch (UnsupportedAudioCodecException uex)
@@ -471,13 +484,17 @@ namespace SpatialBridge
                 }
 
                 byte[] buf = ms.ToArray();
-                int sendLen = (int)Math.Min(buf.Length, wantBytes);
-                if (sendLen <= 0)
+                if (probeStart >= buf.Length)
                 {
-                    await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", new { ok = false, error = "empty-prefix" }, ct);
+                    string r416 = $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{buf.Length}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    byte[] r416b = Encoding.ASCII.GetBytes(r416);
+                    await stream.WriteAsync(r416b, 0, r416b.Length, ct);
+                    await stream.FlushAsync(ct);
                     return;
                 }
-                long estTotal = src.Length > sendLen ? src.Length : (sendLen < wantBytes ? sendLen : 0);
+                long actualEnd = Math.Min(probeEnd, buf.Length - 1);
+                int sendLen = (int)(actualEnd - probeStart + 1);
+                long estTotal = src.Length > actualEnd + 1 ? src.Length : (buf.Length < wantTotalBytes ? buf.Length : 0);
                 string totalStr = estTotal > 0 ? estTotal.ToString(CultureInfo.InvariantCulture) : "*";
                 string pHdr = "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Type: video/mp4\r\n" +
@@ -485,12 +502,12 @@ namespace SpatialBridge
                     "Cache-Control: no-store\r\n" +
                     "X-Spatial-Codec: IAMF_OPUS\r\n" +
                     "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
-                    $"Content-Range: bytes 0-{sendLen - 1}/{totalStr}\r\n" +
+                    $"Content-Range: bytes {probeStart}-{actualEnd}/{totalStr}\r\n" +
                     $"Content-Length: {sendLen}\r\n" +
                     "Connection: close\r\n\r\n";
                 byte[] pHdrBytes = Encoding.ASCII.GetBytes(pHdr);
                 await stream.WriteAsync(pHdrBytes, 0, pHdrBytes.Length, ct);
-                await stream.WriteAsync(buf, 0, sendLen, ct);
+                await stream.WriteAsync(buf, (int)probeStart, sendLen, ct);
                 await stream.FlushAsync(ct);
                 return;
             }

@@ -146,8 +146,8 @@ namespace SpatialBridge
         private readonly HttpClient _http;
         private readonly Uri _uri;
 
-        public long Length { get; }
-        public bool SupportsRange { get; }
+        public long Length { get; private set; }
+        public bool SupportsRange { get; private set; }
 
         public HttpRangeSource(HttpClient http, Uri uri, bool probeHead = true)
         {
@@ -159,8 +159,9 @@ namespace SpatialBridge
             {
                 try
                 {
+                    using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(20));
                     using var req = new HttpRequestMessage(HttpMethod.Head, uri);
-                    using var res = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+                    using var res = http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult();
                     if (res.IsSuccessStatusCode)
                     {
                         len = res.Content.Headers.ContentLength ?? -1;
@@ -179,9 +180,10 @@ namespace SpatialBridge
         public int ReadAt(long offset, byte[] buffer, int count)
         {
             if (count <= 0) return 0;
+            using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(25));
             using var req = new HttpRequestMessage(HttpMethod.Get, _uri);
             req.Headers.Range = new RangeHeaderValue(offset, offset + count - 1);
-            using var res = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+            using var res = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult();
             if (!res.IsSuccessStatusCode) return 0;
             using var s = res.Content.ReadAsStreamAsync().GetAwaiter().GetResult();
             int total = 0;
@@ -196,43 +198,177 @@ namespace SpatialBridge
 
         public Stream OpenStreamAt(long offset)
         {
+            var s = new ResumableHttpStream(this, offset);
+            s.OpenInitial();
+            return s;
+        }
+
+        internal (HttpRequestMessage Req, HttpResponseMessage Res, Stream Body, long TotalLength) OpenRawStreamAt(long offset)
+        {
+            using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(30));
             var req = new HttpRequestMessage(HttpMethod.Get, _uri);
             if (offset > 0) req.Headers.Range = new RangeHeaderValue(offset, null);
-            var res = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+            var res = _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult();
             if (!res.IsSuccessStatusCode)
             {
                 res.Dispose();
                 req.Dispose();
                 throw new IOException($"Upstream HTTP {(int)res.StatusCode}");
             }
+
+            long totalLen = -1;
+            if (res.Content.Headers.ContentRange != null && res.Content.Headers.ContentRange.Length.HasValue)
+            {
+                totalLen = res.Content.Headers.ContentRange.Length.Value;
+                SupportsRange = true;
+            }
+            else if (offset == 0 && res.Content.Headers.ContentLength.HasValue)
+            {
+                totalLen = res.Content.Headers.ContentLength.Value;
+            }
+            if (res.Headers.AcceptRanges.Contains("bytes") || res.StatusCode == System.Net.HttpStatusCode.PartialContent)
+            {
+                SupportsRange = true;
+            }
+            if (totalLen > 0 && Length <= 0) Length = totalLen;
+
             var inner = res.Content.ReadAsStreamAsync().GetAwaiter().GetResult();
-            return new HttpResponseOwnedStream(req, res, inner);
+            // If we asked for offset > 0 and server ignored Range (200 OK), advance or fail safely
+            if (offset > 0 && res.StatusCode != System.Net.HttpStatusCode.PartialContent)
+            {
+                if (offset > 32 * 1024 * 1024)
+                {
+                    inner.Dispose(); res.Dispose(); req.Dispose();
+                    throw new IOException("Upstream ignored Range header on reconnect.");
+                }
+                byte[] skip = ArrayPool<byte>.Shared.Rent(16384);
+                try
+                {
+                    long rem = offset;
+                    while (rem > 0)
+                    {
+                        int n = inner.Read(skip, 0, (int)Math.Min(skip.Length, rem));
+                        if (n <= 0) break;
+                        rem -= n;
+                    }
+                }
+                finally { ArrayPool<byte>.Shared.Return(skip); }
+            }
+            return (req, res, inner, totalLen > 0 ? totalLen : Length);
         }
 
         public void Dispose() { }
 
-        private sealed class HttpResponseOwnedStream : Stream
+        /// <summary>
+        /// Resilient upstream HTTP stream that tracks exact byte position and transparently reconnects
+        /// via HTTP Range: bytes=&lt;pos&gt;- if the origin/CDN drops an idle connection while the TV player is paused.
+        /// </summary>
+        private sealed class ResumableHttpStream : Stream
         {
-            private readonly HttpRequestMessage _req;
-            private readonly HttpResponseMessage _res;
-            private readonly Stream _inner;
-            public HttpResponseOwnedStream(HttpRequestMessage req, HttpResponseMessage res, Stream inner)
+            private readonly HttpRangeSource _owner;
+            private HttpRequestMessage? _req;
+            private HttpResponseMessage? _res;
+            private Stream? _inner;
+            private long _pos;
+            private long _totalLen = -1;
+            private bool _disposed;
+
+            public ResumableHttpStream(HttpRangeSource owner, long startOffset)
             {
-                _req = req; _res = res; _inner = inner;
+                _owner = owner;
+                _pos = Math.Max(0, startOffset);
+                _totalLen = owner.Length;
             }
+
+            public void OpenInitial()
+            {
+                var opened = _owner.OpenRawStreamAt(_pos);
+                _req = opened.Req;
+                _res = opened.Res;
+                _inner = opened.Body;
+                if (opened.TotalLength > 0) _totalLen = opened.TotalLength;
+            }
+
+            private void CloseInner()
+            {
+                try { _inner?.Dispose(); } catch { }
+                try { _res?.Dispose(); } catch { }
+                try { _req?.Dispose(); } catch { }
+                _inner = null; _res = null; _req = null;
+            }
+
+            private bool TryReconnect()
+            {
+                if (_disposed) return false;
+                if (_totalLen > 0 && _pos >= _totalLen) return false;
+                for (int attempt = 0; attempt < 5 && !_disposed; attempt++)
+                {
+                    CloseInner();
+                    if (attempt > 0) System.Threading.Thread.Sleep(Math.Min(1500, 150 * attempt));
+                    try
+                    {
+                        var opened = _owner.OpenRawStreamAt(_pos);
+                        _req = opened.Req;
+                        _res = opened.Res;
+                        _inner = opened.Body;
+                        if (opened.TotalLength > 0) _totalLen = opened.TotalLength;
+                        return true;
+                    }
+                    catch { }
+                }
+                return false;
+            }
+
             public override bool CanRead => true;
             public override bool CanSeek => false;
             public override bool CanWrite => false;
-            public override long Length => throw new NotSupportedException();
-            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override long Length => _totalLen >= 0 ? _totalLen : throw new NotSupportedException();
+            public override long Position { get => _pos; set => throw new NotSupportedException(); }
             public override void Flush() { }
-            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (_disposed) throw new ObjectDisposedException(nameof(ResumableHttpStream));
+                if (count <= 0) return 0;
+
+                for (int retry = 0; retry < 2; retry++)
+                {
+                    try
+                    {
+                        if (_inner == null && !TryReconnect()) return 0;
+                        int n = _inner!.Read(buffer, offset, count);
+                        if (n > 0)
+                        {
+                            _pos += n;
+                            return n;
+                        }
+                        // Premature EOF from origin/CDN closing an idle TCP connection during player pause?
+                        if (_totalLen > 0 && _pos < _totalLen && retry == 0 && TryReconnect())
+                        {
+                            continue;
+                        }
+                        return 0;
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is HttpRequestException)
+                    {
+                        if (retry == 0 && TryReconnect()) continue;
+                        throw;
+                    }
+                }
+                return 0;
+            }
+
             public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
             public override void SetLength(long value) => throw new NotSupportedException();
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
             protected override void Dispose(bool disposing)
             {
-                if (disposing) { _inner.Dispose(); _res.Dispose(); _req.Dispose(); }
+                if (disposing && !_disposed)
+                {
+                    _disposed = true;
+                    CloseInner();
+                }
                 base.Dispose(disposing);
             }
         }

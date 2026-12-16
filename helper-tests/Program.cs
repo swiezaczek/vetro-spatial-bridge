@@ -31,7 +31,8 @@ namespace SpatialBridge.Tests
             Run("Phase 1.5 AudioDecoderFactory preflight, bitstream inspector (Atmos/DTS-HD MA/DTS:X), and MKV lacing", TestPhase15PreflightLacingAndUpmix);
             Run("v0.2.1 Real movie duration (mvhd/mehd) & 2-hour 23.976/29.97/59.94 fps A/V drift < 1 Opus frame", TestRealDurationAndAvDrift);
             await RunAsync("LocalHttpServer serves health, HEAD/Range 206, finite fMP4, blocks file://, and auto-exits when idle", TestLocalHttpServerOnDemand);
-            await RunAsync("LocalHttpServer answers Range: bytes=0-65535 on /stream.mp4 with HTTP 206 + valid ftyp/moov/mehd", TestStreamPrefixRange206);
+            await RunAsync("LocalHttpServer answers Range: bytes=0-65535 & mid-file early-window Range on /stream.mp4 with HTTP 206", TestStreamPrefixRange206);
+            await RunAsync("v0.2.2 Pause/Resume survives pause > idleTimeoutSec + mid-stream upstream origin drop via Range reconnect", TestPauseResumeOverIdleTimeoutAndUpstreamDrop);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
@@ -514,6 +515,135 @@ namespace SpatialBridge.Tests
                 byte[] prefix = await res.Content.ReadAsByteArrayAsync();
                 Assert(prefix.Length > 200 && prefix.Length <= 65536, $"Expected valid prefix <= 65536 B, got {prefix.Length}");
                 Assert(Encoding.ASCII.GetString(prefix, 4, 4) == "ftyp", "206 prefix must begin with ftyp box");
+
+                // Also test bounded mid-file early-window probe (like Nuvio's Range: bytes=1048576-2097151, scaled to clip size)
+                using var reqMid = new HttpRequestMessage(HttpMethod.Get, $"/stream.mp4?url={encodedOrigin}");
+                reqMid.Headers.Range = new RangeHeaderValue(512, 2047);
+                var resMid = await client.SendAsync(reqMid);
+                Assert(resMid.StatusCode == HttpStatusCode.PartialContent, $"Mid-file early-window Range must return 206, got {resMid.StatusCode}");
+                byte[] midSlice = await resMid.Content.ReadAsByteArrayAsync();
+                Assert(midSlice.Length > 0 && midSlice.Length <= 1536, $"Unexpected mid-file slice len {midSlice.Length}");
+                for (int i = 0; i < Math.Min(midSlice.Length, prefix.Length - 512); i++)
+                    Assert(midSlice[i] == prefix[512 + i], $"Mid-file Range slice mismatch at byte {i}");
+            }
+            finally
+            {
+                srv.RequestStop();
+                originCts.Cancel();
+                originListener.Stop();
+                await Task.WhenAny(runTask, Task.Delay(2000));
+                await Task.WhenAny(originTask, Task.Delay(1000));
+            }
+        }
+
+        private static async Task TestPauseResumeOverIdleTimeoutAndUpstreamDrop()
+        {
+            // Build a multi-fragment synthetic MKV (~250 KB) so TCP send buffers & upstream Range reconnect are exercised
+            var vidCfg = Fmp4Muxer.CreateMinimalTestVideoConfig();
+            byte[] idr = Fmp4Muxer.GetMinimalTestVideoIdrSample();
+            byte[] mkv = BuildSyntheticMkv("V_MPEG4/ISO/AVC", vidCfg.ConfigPayload, idr, "A_PCM/INT/LIT", 8, 48000, 16, clusterCount: 25);
+            int originHits = 0;
+
+            var originListener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            originListener.Start();
+            int originPort = ((IPEndPoint)originListener.LocalEndpoint).Port;
+            using var originCts = new System.Threading.CancellationTokenSource();
+            Task originTask = Task.Run(async () =>
+            {
+                while (!originCts.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var accept = originListener.AcceptTcpClientAsync();
+                        if (await Task.WhenAny(accept, Task.Delay(-1, originCts.Token)) != accept) break;
+                        using var c = await accept;
+                        using var ns = c.GetStream();
+                        byte[] rbuf = new byte[2048];
+                        int rn = await ns.ReadAsync(rbuf, 0, rbuf.Length, originCts.Token);
+                        string reqTxt = Encoding.ASCII.GetString(rbuf, 0, Math.Max(0, rn));
+                        int hit = System.Threading.Interlocked.Increment(ref originHits);
+                        long rStart = 0;
+                        bool hasRange = false;
+                        foreach (string line in reqTxt.Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            if (line.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                int eq = line.IndexOf("bytes=", StringComparison.OrdinalIgnoreCase);
+                                if (eq >= 0)
+                                {
+                                    string spec = line.Substring(eq + 6).Trim();
+                                    int dash = spec.IndexOf('-');
+                                    if (dash > 0 && long.TryParse(spec.Substring(0, dash), out long rs))
+                                    {
+                                        rStart = rs;
+                                        hasRange = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Simulate an origin/CDN dropping the very first GET connection at 35% of the MKV!
+                        int avail = (int)Math.Max(0, mkv.Length - rStart);
+                        int toSend = (hit == 1 && !hasRange) ? Math.Min(avail, mkv.Length / 3) : avail;
+                        string resp = hasRange
+                            ? $"HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {rStart}-{mkv.Length - 1}/{mkv.Length}\r\nContent-Length: {avail}\r\nConnection: close\r\n\r\n"
+                            : $"HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Length: {mkv.Length}\r\nConnection: close\r\n\r\n";
+                        byte[] rh = Encoding.ASCII.GetBytes(resp);
+                        await ns.WriteAsync(rh, 0, rh.Length, originCts.Token);
+                        if (toSend > 0) await ns.WriteAsync(mkv, (int)rStart, toSend, originCts.Token);
+                        await ns.FlushAsync(originCts.Token);
+                    }
+                    catch { break; }
+                }
+            });
+
+            // Short IdleTimeoutSec=2 so a 3.2s pause proves the helper stays alive while the paused client socket is open!
+            var opts = new OnDemandServerOptions
+            {
+                Host = "127.0.0.1",
+                Port = 0,
+                IdleTimeoutSec = 2,
+                AllowOfflineSilenceStub = true
+            };
+            using var srv = new LocalHttpServer(opts);
+            Task runTask = srv.RunAsync();
+            for (int i = 0; i < 40 && srv.BoundPort == 0; i++) await Task.Delay(25);
+
+            try
+            {
+                using var client = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{srv.BoundPort}"), Timeout = TimeSpan.FromSeconds(30) };
+                string encodedOrigin = Uri.EscapeDataString($"http://127.0.0.1:{originPort}/paused_movie.mkv");
+                using var res = await client.GetAsync($"/stream.mp4?url={encodedOrigin}", HttpCompletionOption.ResponseHeadersRead);
+                Assert(res.StatusCode == HttpStatusCode.OK, $"Expected 200 OK, got {res.StatusCode}");
+                using var bodyStream = await res.Content.ReadAsStreamAsync();
+
+                using var fullOut = new MemoryStream();
+                byte[] chunk = new byte[4096];
+                // Read just the initial 8 KB (init segment + start of fragment 1), then PAUSE for 3.2 s (> IdleTimeoutSec=2!)
+                while (fullOut.Length < 8192)
+                {
+                    int n = await bodyStream.ReadAsync(chunk, 0, chunk.Length);
+                    if (n <= 0) break;
+                    fullOut.Write(chunk, 0, n);
+                }
+                Assert(fullOut.Length >= 1024, "Expected initial bytes before pause");
+
+                // Simulate paused TV player: open socket, 0 reads for 3.2 s (> IdleTimeoutSec = 2 s)!
+                await Task.Delay(3200);
+                Assert(!runTask.IsCompleted, "Helper must NOT idle-exit while paused client socket is open");
+
+                // Resume reading all the way to EOF!
+                while (true)
+                {
+                    int n = await bodyStream.ReadAsync(chunk, 0, chunk.Length);
+                    if (n <= 0) break;
+                    fullOut.Write(chunk, 0, n);
+                }
+
+                Assert(originHits >= 2, $"Expected ResumableHttpStream Range reconnect after origin drop, got {originHits} hit(s)");
+                var val = Fmp4Muxer.ValidateFmp4(fullOut.ToArray());
+                Assert(val.Ok && val.MoofCount >= 2 && val.AudioTemporalUnits >= 40,
+                    $"Resumed fMP4 after pause+origin-drop must be valid, err={val.Error} moofs={val.MoofCount} tus={val.AudioTemporalUnits}");
             }
             finally
             {
@@ -611,7 +741,8 @@ namespace SpatialBridge.Tests
 
         private static byte[] BuildSyntheticMkv(
             string videoCodec, byte[] videoCodecPrivate, byte[] videoFrame,
-            string audioCodec, int audioCh, int audioRate, int audioBitDepth)
+            string audioCodec, int audioCh, int audioRate, int audioBitDepth,
+            int clusterCount = 1)
         {
             byte[] EbmlElem(byte[] id, byte[] payload)
             {
@@ -627,9 +758,16 @@ namespace SpatialBridge.Tests
                     m.WriteByte((byte)(0x40 | (len >> 8)));
                     m.WriteByte((byte)(len & 0xFF));
                 }
-                else
+                else if (len < 2097151)
                 {
                     m.WriteByte((byte)(0x20 | (len >> 16)));
+                    m.WriteByte((byte)((len >> 8) & 0xFF));
+                    m.WriteByte((byte)(len & 0xFF));
+                }
+                else
+                {
+                    m.WriteByte((byte)(0x10 | (len >> 24)));
+                    m.WriteByte((byte)((len >> 16) & 0xFF));
                     m.WriteByte((byte)((len >> 8) & 0xFF));
                     m.WriteByte((byte)(len & 0xFF));
                 }
@@ -691,15 +829,20 @@ namespace SpatialBridge.Tests
 
             // 960 samples * 8 ch * 2 B = 15360 B per audio block
             byte[] pcmFrame = new byte[960 * audioCh * (audioBitDepth / 8)];
-            byte[] cluster = EbmlElem(new byte[] { 0x1F, 0x43, 0xB6, 0x75 }, Concat(
-                EbmlElem(new byte[] { 0xE7 }, new byte[] { 0 }),
-                MakeSimpleBlock(1, 0, true, videoFrame),
-                MakeSimpleBlock(2, 0, true, pcmFrame),
-                MakeSimpleBlock(1, 40, true, videoFrame),
-                MakeSimpleBlock(2, 20, true, pcmFrame)
-            ));
+            var segParts = new List<byte[]> { info, tracks };
+            for (int c = 0; c < Math.Max(1, clusterCount); c++)
+            {
+                ushort cTs = (ushort)(c * 80);
+                segParts.Add(EbmlElem(new byte[] { 0x1F, 0x43, 0xB6, 0x75 }, Concat(
+                    EbmlElem(new byte[] { 0xE7 }, new byte[] { (byte)(cTs >> 8), (byte)(cTs & 0xFF) }),
+                    MakeSimpleBlock(1, 0, true, videoFrame),
+                    MakeSimpleBlock(2, 0, true, pcmFrame),
+                    MakeSimpleBlock(1, 40, true, videoFrame),
+                    MakeSimpleBlock(2, 20, true, pcmFrame)
+                )));
+            }
 
-            byte[] seg = EbmlElem(new byte[] { 0x18, 0x53, 0x80, 0x67 }, Concat(info, tracks, cluster));
+            byte[] seg = EbmlElem(new byte[] { 0x18, 0x53, 0x80, 0x67 }, Concat(segParts.ToArray()));
             return Concat(ebmlHdr, seg);
         }
     }

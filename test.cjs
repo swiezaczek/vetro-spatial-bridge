@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.2.1-beta.1');
+        assert.strictEqual(m.version, '0.2.2-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -356,7 +356,94 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.2.1-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('v0.2.2 Pause/Resume through Node.js proxy: paused client (>2.5s) resumes cleanly with 0 socket hang up & 0 errors', function () {
+        // Mock helper server streaming 128 KB in two halves with backpressure support
+        var helperSrv = http.createServer(function (req, res) {
+            if (req.url === '/internal/health') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end('{"ok":true}');
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' });
+            var sent = 0;
+            var chunk = Buffer.alloc(4096, 0x5A);
+            var iv = setInterval(function () {
+                if (res.writableEnded || res.finished) { clearInterval(iv); return; }
+                sent++;
+                res.write(chunk);
+                if (sent >= 18) {
+                    clearInterval(iv);
+                    res.end();
+                }
+            }, 200);
+            res.on('close', function () { clearInterval(iv); });
+        });
+
+        var plugin = null;
+        return new Promise(function (resolve, reject) {
+            helperSrv.listen(0, '127.0.0.1', function () {
+                var hPort = helperSrv.address().port;
+                var cfgStore = { enabled: true, listenPort: 0, helperPort: hPort, idleTimeoutSec: 2 };
+                plugin = createPlugin({
+                    dir: __dirname,
+                    prestageOnEnable: false,
+                    config: {
+                        get: function () { return cfgStore; },
+                        set: function (v) { cfgStore = v; }
+                    },
+                    probeHealth: function () { return Promise.resolve({ ok: true, statusCode: 200, body: { ok: true } }); },
+                    execute: function () { return Promise.resolve({ exit_code: 0, stdout: 'UNIT=active\nAUDIO=inactive AUDIO_PID=0 AUDIO_MNT=0\nSTAGED=1\n', stderr: '' }); }
+                });
+                plugin.start().then(function () {
+                    var lPort = plugin.status().listenPort;
+                    assert.ok(lPort > 0, 'proxy bound ephemeral port');
+                    var clientReq = http.get('http://127.0.0.1:' + lPort + '/test-512.mp4', function (clientRes) {
+                        assert.strictEqual(clientRes.statusCode, 200);
+                        var totalBytes = 0;
+                        var pausedOnce = false;
+                        clientRes.on('data', function (buf) {
+                            totalBytes += buf.length;
+                            if (!pausedOnce && totalBytes >= 4096) {
+                                pausedOnce = true;
+                                clientRes.pause();
+                                // Hold paused open socket for 2.5 s (> idleTimeoutSec=2s), verify activeStreams stays 1 & 0 errors!
+                                setTimeout(function () {
+                                    try {
+                                        var stPaused = plugin.status();
+                                        assert.strictEqual(stPaused.activeStreams, 1, 'activeStreams must remain 1 during pause');
+                                        assert.strictEqual(stPaused.lastError, null, 'Must have 0 errors during pause, got ' + stPaused.lastError);
+                                        clientRes.resume();
+                                    } catch (e) { reject(e); }
+                                }, 2500);
+                            }
+                        });
+                        clientRes.on('end', function () {
+                            try {
+                                assert.strictEqual(totalBytes, 18 * 4096, 'Must receive full 72 KB after resume, got ' + totalBytes);
+                                setTimeout(function () {
+                                    try {
+                                        var stDone = plugin.status();
+                                        assert.strictEqual(stDone.activeStreams, 0, 'activeStreams must return to 0 after stream end');
+                                        assert.strictEqual(stDone.lastError, null, 'Must have 0 errors after resume, got ' + stDone.lastError);
+                                        resolve();
+                                    } catch (e) { reject(e); }
+                                }, 50);
+                            } catch (e) { reject(e); }
+                        });
+                        clientRes.on('error', reject);
+                    });
+                    clientReq.on('error', reject);
+                }).catch(reject);
+            });
+        }).finally(function () {
+            try { helperSrv.close(); } catch (e) {}
+            return plugin ? plugin.stop() : Promise.resolve();
+        });
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('pack.cjs builds valid v0.2.2-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');

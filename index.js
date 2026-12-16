@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.2.1-beta.1';
+var VERSION = '0.2.2-beta.1';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 
@@ -158,13 +158,48 @@ module.exports = function (ctx) {
         activeStreams++;
         totalStreamsServed++;
         var settled = false;
+        var clientClosed = false;
+        var upReqRef = null;
+        var upResRef = null;
+
+        // Keep paused client sockets alive indefinitely (paused player = open socket, no reads / backpressure)
+        try {
+            if (req.socket) {
+                req.socket.setTimeout(0);
+                if (typeof req.socket.setKeepAlive === 'function') req.socket.setKeepAlive(true, 15000);
+            }
+            if (res.socket && res.socket !== req.socket) {
+                res.socket.setTimeout(0);
+                if (typeof res.socket.setKeepAlive === 'function') res.socket.setKeepAlive(true, 15000);
+            }
+        } catch (e) {}
+
         function finish() {
             if (settled) return;
             settled = true;
             if (activeStreams > 0) activeStreams--;
         }
 
+        function abortUpstreamOnClientDrop() {
+            if (clientClosed) return;
+            if (res.writableEnded || res.finished) {
+                finish();
+                return;
+            }
+            clientClosed = true;
+            if (upResRef) { try { upResRef.destroy(); } catch (e) {} }
+            if (upReqRef) { try { upReqRef.abort(); } catch (e) {} }
+            finish();
+        }
+
+        // Guard client req/res errors so an abrupt player disconnect never crashes the Vetro shard host
+        req.on('error', abortUpstreamOnClientDrop);
+        res.on('error', abortUpstreamOnClientDrop);
+        req.on('aborted', abortUpstreamOnClientDrop);
+        res.on('close', abortUpstreamOnClientDrop);
+
         helper.ensureServerRunning(cfg).then(function () {
+            if (clientClosed) return;
             var fwdHeaders = {};
             if (req.headers && req.headers.range) fwdHeaders.range = req.headers.range;
             if (req.headers && req.headers['user-agent']) fwdHeaders['user-agent'] = req.headers['user-agent'];
@@ -177,6 +212,20 @@ module.exports = function (ctx) {
                 method: req.method || 'GET',
                 headers: fwdHeaders
             }, function (upRes) {
+                upResRef = upRes;
+                if (clientClosed) {
+                    try { upRes.destroy(); } catch (e) {}
+                    try { upReq.abort(); } catch (e) {}
+                    finish();
+                    return;
+                }
+                try {
+                    if (upRes.socket) {
+                        upRes.socket.setTimeout(0);
+                        if (typeof upRes.socket.setKeepAlive === 'function') upRes.socket.setKeepAlive(true, 15000);
+                    }
+                } catch (e) {}
+
                 var outHeaders = {};
                 var copyKeys = [
                     'content-type', 'content-length', 'content-range', 'accept-ranges',
@@ -200,17 +249,21 @@ module.exports = function (ctx) {
                         try { res.end(); } catch (e) {}
                     }
                 });
-                // Native stream pipe with automatic pause/drain backpressure + immediate upstream teardown on client abort
-                res.on('close', function () {
-                    try { upRes.destroy(); } catch (e) {}
-                    try { upReq.abort(); } catch (e) {}
-                    finish();
-                });
+                // Native stream pipe with automatic pause/drain backpressure while paused socket stays open
                 upRes.pipe(res);
+            });
+            upReqRef = upReq;
+            try { upReq.setTimeout(0); } catch (e) {}
+            upReq.on('socket', function (sock) {
+                try {
+                    sock.setTimeout(0);
+                    if (typeof sock.setKeepAlive === 'function') sock.setKeepAlive(true, 15000);
+                } catch (e) {}
             });
 
             upReq.on('error', function (err) {
                 finish();
+                if (clientClosed) return;
                 lastError = 'helper proxy error: ' + String(err && err.message || err);
                 log(lastError);
                 if (!res.headersSent) {
@@ -220,17 +273,15 @@ module.exports = function (ctx) {
                 }
             });
 
-            req.on('close', function () {
-                try { upReq.abort(); } catch (e) {}
-                finish();
-            });
-            res.on('close', finish);
             upReq.end();
         }, function (err) {
             finish();
+            if (clientClosed) return;
             lastError = String(err && err.message || err);
             log('on-demand wake failed: ' + lastError);
-            sendJson(res, 503, { ok: false, error: 'helper-start-failed', detail: lastError });
+            if (!res.headersSent) {
+                sendJson(res, 503, { ok: false, error: 'helper-start-failed', detail: lastError });
+            }
         });
     }
 
@@ -319,6 +370,10 @@ module.exports = function (ctx) {
         return stopLocalProxy().then(function () {
             return new Promise(function (resolve, reject) {
                 var srv = http.createServer(handleLocalProxyRequest);
+                // Disable Node HTTP inactivity timeouts so long player pauses (20s..30m+) never drop the stream
+                try { srv.timeout = 0; } catch (e) {}
+                try { if ('requestTimeout' in srv) srv.requestTimeout = 0; } catch (e) {}
+                try { if ('keepAliveTimeout' in srv) srv.keepAliveTimeout = 0; } catch (e) {}
                 var settled = false;
                 srv.on('error', function (err) {
                     if (!settled) {
