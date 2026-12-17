@@ -67,11 +67,17 @@ namespace VetroDcaXll
                     if (csz < 96 || p + csz > data.Length) continue;
                     int exOff = p + csz;
                     int exSz = 0;
-                    if (exOff + 12 <= data.Length && DcaMath.ReadU32BE(data, exOff) == SyncExss)
+                    if (exOff + 4 <= data.Length && DcaMath.ReadU32BE(data, exOff) == SyncExss)
                     {
+                        if (exOff + 12 > data.Length)
+                            return false; // Incomplete EXSS header: wait for more bytes instead of splitting Core from EXSS
                         int parsedEx = TryParseExssFrameSize(data, exOff);
-                        if (parsedEx > 0 && exOff + parsedEx <= data.Length)
+                        if (parsedEx > 0)
+                        {
+                            if (exOff + parsedEx > data.Length)
+                                return false; // Incomplete EXSS payload: wait for full Core+EXSS access unit
                             exSz = parsedEx;
+                        }
                     }
                     frame = new DtsFrameSpan
                     {

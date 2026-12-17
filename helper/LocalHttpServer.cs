@@ -931,6 +931,7 @@ namespace SpatialBridge
             private readonly CancellationToken _ct;
             private readonly Action _onProgress;
             private readonly Func<string>? _getSpatialMode;
+            private byte[]? _pendingInitChunk;
             public bool HeadersSent { get; private set; }
 
             public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct, Action onProgress, Func<string>? getSpatialMode = null)
@@ -955,28 +956,55 @@ namespace SpatialBridge
             {
                 if (count <= 0) return;
                 _ct.ThrowIfCancellationRequested();
-                EnsureHeaders();
+
+                // Defer sending HTTP 200 headers across the small initial ftyp+moov write so the first media
+                // fragment populates X-Spatial-Mode with the real decoded mode (dtsx-xllx-714 / truehd-oamd / etc.).
+                if (!HeadersSent && _pendingInitChunk == null && count <= 65536)
+                {
+                    _pendingInitChunk = new byte[count];
+                    Buffer.BlockCopy(buffer, offset, _pendingInitChunk, 0, count);
+                    return;
+                }
+
+                FlushHeadersAndPendingInit();
+                WriteRawChunk(buffer, offset, count);
+                _net.Flush();
+                _onProgress();
+            }
+
+            private void WriteRawChunk(byte[] buffer, int offset, int count)
+            {
                 byte[] lenHdr = Encoding.ASCII.GetBytes(count.ToString("x") + "\r\n");
                 _net.Write(lenHdr, 0, lenHdr.Length);
                 _net.Write(buffer, offset, count);
                 _net.WriteByte((byte)'\r');
                 _net.WriteByte((byte)'\n');
-                _net.Flush();
-                _onProgress();
             }
 
-            private void EnsureHeaders()
+            private void FlushHeadersAndPendingInit()
             {
-                if (HeadersSent) return;
-                HeadersSent = true;
-                string mode = _getSpatialMode?.Invoke() ?? SpatialModes.BedUpmix;
-                byte[] hdr = Encoding.ASCII.GetBytes(
-                    $"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nX-Spatial-Mode: {mode}\r\nConnection: close\r\n\r\n");
-                _net.Write(hdr, 0, hdr.Length);
+                if (!HeadersSent)
+                {
+                    HeadersSent = true;
+                    string mode = _getSpatialMode?.Invoke() ?? SpatialModes.BedUpmix;
+                    byte[] hdr = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nX-Spatial-Mode: {mode}\r\nConnection: close\r\n\r\n");
+                    _net.Write(hdr, 0, hdr.Length);
+                }
+                if (_pendingInitChunk != null)
+                {
+                    WriteRawChunk(_pendingInitChunk, 0, _pendingInitChunk.Length);
+                    _pendingInitChunk = null;
+                }
             }
 
             public async Task CompleteAsync()
             {
+                if (_pendingInitChunk != null)
+                {
+                    FlushHeadersAndPendingInit();
+                    _net.Flush();
+                }
                 if (!HeadersSent) return;
                 await WriteFinalChunkAsync(_net, _ct);
             }

@@ -22,7 +22,14 @@ namespace VetroDcaXll
         public FastBitReader(byte* data, int byteLen, int startBit = 0)
         {
             Data = data;
-            BitLen = byteLen > 0 ? byteLen * 8 : 0;
+            if (data == null || byteLen <= 0 || byteLen > (int.MaxValue >> 3))
+            {
+                BitLen = 0;
+                BitPos = 0;
+                Overflowed = data == null || byteLen < 0 || byteLen > (int.MaxValue >> 3) || startBit != 0;
+                return;
+            }
+            BitLen = byteLen * 8;
             if (startBit < 0 || startBit > BitLen)
             {
                 BitPos = BitLen;

@@ -19,6 +19,7 @@ namespace SpatialBridge
         string CodecName { get; }
         int Channels { get; }
         int SampleRate { get; }
+        bool IsSynchronous { get; }
         void DecodePacket(ReadOnlySpan<byte> compressedPacket, List<short> interleavedS16Out, out int outChannels, out int outSampleRate);
         void Flush(List<short> interleavedS16Out, out int outChannels, out int outSampleRate);
     }
@@ -186,10 +187,10 @@ namespace SpatialBridge
                 return new NativeLavcAudioDecoder("dts", hintedChannels, hintedSampleRate, codecPrivate);
             }
 
-            // Arch A2 (Safe S95H fallback): proven GStreamer ffdec_dca
+            // Arch A2 (Safe S95H fallback): proven GStreamer ffdec_dca (requests 24-bit S32LE with auto fallback to S16LE)
             if (NativeGstAudioDecoder.CanDecode("dts"))
             {
-                return new NativeGstAudioDecoder("dts", hintedChannels, hintedSampleRate, codecPrivate);
+                return new NativeGstAudioDecoder("dts", hintedChannels, hintedSampleRate, codecPrivate, output24Bit: true);
             }
 
             // Offline dev/test harness: 24-bit S32LE FFmpeg CLI pipe for exact Q15 unfold verification
@@ -253,6 +254,7 @@ namespace SpatialBridge
         public string CodecName => "opus";
         public int Channels => _dec.Channels;
         public int SampleRate => 48000;
+        public bool IsSynchronous => true;
 
         public OpusFrameDecoderAdapter(int channels, byte[]? codecPrivate)
         {
@@ -297,7 +299,7 @@ namespace SpatialBridge
     /// Uses gst_buffer_fill / gst_buffer_extract + opaque pointers so 32-bit armv7l and 64-bit aarch64/x64
     /// require zero native struct field offsets.
     /// </summary>
-    internal sealed unsafe class NativeGstAudioDecoder : IAudioFrameDecoder
+    internal sealed unsafe class NativeGstAudioDecoder : IAudioFrameDecoder24
     {
         private const string GstLib = "gstreamer";
         private const string GstAppLib = "gstapp";
@@ -314,13 +316,16 @@ namespace SpatialBridge
         private readonly IntPtr _pipeline;
         private readonly IntPtr _appsrc;
         private readonly IntPtr _appsink;
+        private readonly bool _s32Mode;
+        private bool _firstDrain = true;
         private byte[] _extractScratch = new byte[65536];
         private bool _disposed;
 
-        public string BackendName => "gstreamer-ffdec";
+        public string BackendName => _s32Mode ? "gstreamer-ffdec-s32" : "gstreamer-ffdec";
         public string CodecName { get; }
         public int Channels { get; private set; }
         public int SampleRate { get; private set; }
+        public bool IsSynchronous => false;
 
         [DllImport(GstLib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern int gst_init_check(IntPtr argc, IntPtr argv, IntPtr err);
@@ -453,6 +458,11 @@ namespace SpatialBridge
             return true;
         }
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate uint AvCodecVersionFn();
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr AvCodecFindByNameFn([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+
         internal static IntPtr ResolveMultiNative(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
         {
             // Also handles "opus" & "lavc" & "lavu" because only ONE DllImportResolver can be registered per assembly!
@@ -477,18 +487,90 @@ namespace SpatialBridge
                 string? env = Environment.GetEnvironmentVariable("VETRO_LAVC_LIB");
                 candidates = Compat.IsLinux()
                     ? (string.IsNullOrWhiteSpace(env)
-                        ? new[] { "/usr/lib/libavcodec.so.60", "libavcodec.so.60", "/usr/local/lib/libavcodec.so", "/usr/lib/libavcodec.so.55", "libavcodec.so.55" }
-                        : new[] { env!, "/usr/lib/libavcodec.so.60", "/usr/local/lib/libavcodec.so" })
+                        ? new[] { "/usr/local/lib/libavcodec.so", "/usr/lib/libavcodec.so.60", "libavcodec.so.60", "/usr/lib/libavcodec.so.58", "libavcodec.so.58", "/usr/lib/libavcodec.so.55", "libavcodec.so.55" }
+                        : new[] { env!, "/usr/local/lib/libavcodec.so", "/usr/lib/libavcodec.so.60" })
                     : (string.IsNullOrWhiteSpace(env) ? new[] { "avcodec-62.dll", "avcodec-61.dll", "avcodec-60.dll" } : new[] { env! });
+
+                // Prefer a candidate that exports modern send_packet/receive_frame ABI (maj 57..62) AND dca decoder
+                IntPtr fallbackValid = IntPtr.Zero;
+                string? fallbackPath = null;
+                uint fallbackMaj = 0;
+                foreach (string c in candidates)
+                {
+                    if (!NativeLibrary.TryLoad(c, assembly, searchPath, out IntPtr h))
+                        continue;
+                    if (!NativeLibrary.TryGetExport(h, "avcodec_send_packet", out _) ||
+                        !NativeLibrary.TryGetExport(h, "avcodec_receive_frame", out _) ||
+                        !NativeLibrary.TryGetExport(h, "avcodec_version", out IntPtr pVer))
+                    {
+                        continue;
+                    }
+                    uint ver = Marshal.GetDelegateForFunctionPointer<AvCodecVersionFn>(pVer)();
+                    uint maj = (ver >> 16) & 0xFF;
+                    if (maj < 57 || maj > 62)
+                        continue;
+
+                    bool hasDca = false;
+                    if (NativeLibrary.TryGetExport(h, "avcodec_find_decoder_by_name", out IntPtr pFind))
+                    {
+                        hasDca = Marshal.GetDelegateForFunctionPointer<AvCodecFindByNameFn>(pFind)("dca") != IntPtr.Zero;
+                    }
+                    if (hasDca)
+                    {
+                        NativeLavcAudioDecoder.RecordResolvedPath(c, maj);
+                        return h;
+                    }
+                    if (fallbackValid == IntPtr.Zero)
+                    {
+                        fallbackValid = h;
+                        fallbackPath = c;
+                        fallbackMaj = maj;
+                    }
+                }
+                if (fallbackValid != IntPtr.Zero && fallbackPath != null)
+                {
+                    NativeLavcAudioDecoder.RecordResolvedPath(fallbackPath, fallbackMaj);
+                    return fallbackValid;
+                }
+                return IntPtr.Zero;
             }
             else if (libraryName == NativeLavcAudioDecoder.LavuLib)
             {
                 string? env = Environment.GetEnvironmentVariable("VETRO_LAVU_LIB");
-                candidates = Compat.IsLinux()
-                    ? (string.IsNullOrWhiteSpace(env)
-                        ? new[] { "/usr/lib/libavutil.so.58", "libavutil.so.58", "/usr/local/lib/libavutil.so", "/usr/lib/libavutil.so.52", "libavutil.so.52" }
-                        : new[] { env!, "/usr/lib/libavutil.so.58", "/usr/local/lib/libavutil.so" })
-                    : (string.IsNullOrWhiteSpace(env) ? new[] { "avutil-60.dll", "avutil-59.dll", "avutil-58.dll" } : new[] { env! });
+                string? lavcPath = NativeLavcAudioDecoder.ResolvedPath;
+                var lavuList = new List<string>(8);
+                if (!string.IsNullOrWhiteSpace(env)) lavuList.Add(env!);
+                if (Compat.IsLinux())
+                {
+                    // Match libavutil to the SAME directory / FFmpeg major ABI as libavcodec to prevent AVFrame struct mismatch!
+                    if (!string.IsNullOrEmpty(lavcPath) && lavcPath!.StartsWith("/usr/local/lib/", StringComparison.Ordinal))
+                    {
+                        lavuList.Add("/usr/local/lib/libavutil.so");
+                        lavuList.Add("/usr/local/lib/libavutil.so.56");
+                    }
+                    else if (!string.IsNullOrEmpty(lavcPath) && lavcPath!.Contains(".so.60", StringComparison.Ordinal))
+                    {
+                        lavuList.Add("/usr/lib/libavutil.so.58");
+                        lavuList.Add("libavutil.so.58");
+                    }
+                    else if (!string.IsNullOrEmpty(lavcPath) && lavcPath!.Contains(".so.58", StringComparison.Ordinal))
+                    {
+                        lavuList.Add("/usr/lib/libavutil.so.56");
+                        lavuList.Add("libavutil.so.56");
+                    }
+                    lavuList.Add("/usr/lib/libavutil.so.58");
+                    lavuList.Add("libavutil.so.58");
+                    lavuList.Add("/usr/local/lib/libavutil.so");
+                    lavuList.Add("/usr/lib/libavutil.so.56");
+                    lavuList.Add("/usr/lib/libavutil.so.52");
+                }
+                else
+                {
+                    lavuList.Add("avutil-60.dll");
+                    lavuList.Add("avutil-59.dll");
+                    lavuList.Add("avutil-58.dll");
+                }
+                candidates = lavuList.ToArray();
             }
 
             if (candidates == null) return IntPtr.Zero;
@@ -497,7 +579,6 @@ namespace SpatialBridge
                 if (NativeLibrary.TryLoad(c, assembly, searchPath, out IntPtr h))
                 {
                     if (libraryName == "opus") NativeOpus.RecordResolvedPath(c);
-                    else if (libraryName == NativeLavcAudioDecoder.LavcLib) NativeLavcAudioDecoder.RecordResolvedPath(c);
                     return h;
                 }
             }
@@ -526,7 +607,7 @@ namespace SpatialBridge
             return _gstAvailable && CachedFactories.TryGetValue(canonicalCodec, out bool ok) && ok;
         }
 
-        public NativeGstAudioDecoder(string canonicalCodec, int hintedChannels, int hintedSampleRate, byte[]? codecPrivate)
+        public NativeGstAudioDecoder(string canonicalCodec, int hintedChannels, int hintedSampleRate, byte[]? codecPrivate, bool output24Bit = false)
         {
             EnsureInitialized();
             if (!CodecMap.TryGetValue(canonicalCodec, out var entry) || !CanDecode(canonicalCodec))
@@ -542,12 +623,28 @@ namespace SpatialBridge
                 caps += $",codec_data=(buffer){Compat.ToHexLower(codecPrivate)}";
             }
 
-            string desc = $"appsrc name=src format=bytes is-live=false caps=\"{caps}\" ! {entry.Factory} ! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved ! appsink name=sink sync=false emit-signals=false max-buffers=32 drop=false";
-            _pipeline = gst_parse_launch(desc, out IntPtr gErr);
-            if (_pipeline == IntPtr.Zero || gErr != IntPtr.Zero)
+            if (output24Bit)
             {
-                if (_pipeline != IntPtr.Zero) gst_object_unref(_pipeline);
-                throw new InvalidOperationException($"gst_parse_launch failed for '{canonicalCodec}'.");
+                string desc32 = $"appsrc name=src format=bytes is-live=false caps=\"{caps}\" ! {entry.Factory} ! audioconvert ! audio/x-raw,format=S32LE,layout=interleaved ! appsink name=sink sync=false emit-signals=false max-buffers=32 drop=false";
+                _pipeline = gst_parse_launch(desc32, out IntPtr gErr32);
+                if (_pipeline != IntPtr.Zero && gErr32 == IntPtr.Zero)
+                {
+                    _s32Mode = true;
+                }
+                else
+                {
+                    if (_pipeline != IntPtr.Zero) { gst_object_unref(_pipeline); _pipeline = IntPtr.Zero; }
+                }
+            }
+            if (_pipeline == IntPtr.Zero)
+            {
+                string desc = $"appsrc name=src format=bytes is-live=false caps=\"{caps}\" ! {entry.Factory} ! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved ! appsink name=sink sync=false emit-signals=false max-buffers=32 drop=false";
+                _pipeline = gst_parse_launch(desc, out IntPtr gErr);
+                if (_pipeline == IntPtr.Zero || gErr != IntPtr.Zero)
+                {
+                    if (_pipeline != IntPtr.Zero) gst_object_unref(_pipeline);
+                    throw new InvalidOperationException($"gst_parse_launch failed for '{canonicalCodec}'.");
+                }
             }
 
             _appsrc = gst_bin_get_by_name(_pipeline, "src");
@@ -561,23 +658,27 @@ namespace SpatialBridge
             gst_element_set_state(_pipeline, GST_STATE_PLAYING);
         }
 
+        private void PushCompressedToAppsrc(ReadOnlySpan<byte> compressedPacket)
+        {
+            if (compressedPacket.Length <= 0) return;
+            IntPtr buf = gst_buffer_new_allocate(IntPtr.Zero, (UIntPtr)compressedPacket.Length, IntPtr.Zero);
+            if (buf == IntPtr.Zero) throw new OutOfMemoryException("gst_buffer_new_allocate returned null.");
+            fixed (byte* pSrc = compressedPacket)
+            {
+                gst_buffer_fill(buf, UIntPtr.Zero, pSrc, (UIntPtr)compressedPacket.Length);
+            }
+            int flow = gst_app_src_push_buffer(_appsrc, buf); // takes ownership of buf
+            if (flow < 0)
+                throw new InvalidOperationException($"gst_app_src_push_buffer failed with GstFlowReturn={flow}");
+        }
+
         public void DecodePacket(ReadOnlySpan<byte> compressedPacket, List<short> interleavedS16Out, out int outChannels, out int outSampleRate)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(NativeGstAudioDecoder));
-            if (compressedPacket.Length > 0)
-            {
-                IntPtr buf = gst_buffer_new_allocate(IntPtr.Zero, (UIntPtr)compressedPacket.Length, IntPtr.Zero);
-                if (buf == IntPtr.Zero) throw new OutOfMemoryException("gst_buffer_new_allocate returned null.");
-                fixed (byte* pSrc = compressedPacket)
-                {
-                    gst_buffer_fill(buf, UIntPtr.Zero, pSrc, (UIntPtr)compressedPacket.Length);
-                }
-                int flow = gst_app_src_push_buffer(_appsrc, buf); // takes ownership of buf
-                if (flow < 0)
-                    throw new InvalidOperationException($"gst_app_src_push_buffer failed with GstFlowReturn={flow}");
-            }
-
-            DrainSamples(interleavedS16Out, firstTimeoutNs: 5_000_000UL);
+            PushCompressedToAppsrc(compressedPacket);
+            ulong waitNs = _firstDrain ? 40_000_000UL : 10_000_000UL;
+            DrainSamples(interleavedS16Out, null, firstTimeoutNs: waitNs);
+            _firstDrain = false;
             outChannels = Channels;
             outSampleRate = SampleRate;
         }
@@ -587,13 +688,35 @@ namespace SpatialBridge
             if (!_disposed)
             {
                 gst_app_src_end_of_stream(_appsrc);
-                DrainSamples(interleavedS16Out, firstTimeoutNs: 100_000_000UL);
+                DrainSamples(interleavedS16Out, null, firstTimeoutNs: 100_000_000UL);
             }
             outChannels = Channels;
             outSampleRate = SampleRate;
         }
 
-        private void DrainSamples(List<short> dst, ulong firstTimeoutNs)
+        public void DecodePacket24(ReadOnlySpan<byte> compressedPacket, List<int> interleavedS24Out, out int outChannels, out int outSampleRate)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(NativeGstAudioDecoder));
+            PushCompressedToAppsrc(compressedPacket);
+            ulong waitNs = _firstDrain ? 40_000_000UL : 10_000_000UL;
+            DrainSamples(null, interleavedS24Out, firstTimeoutNs: waitNs);
+            _firstDrain = false;
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        public void Flush24(List<int> interleavedS24Out, out int outChannels, out int outSampleRate)
+        {
+            if (!_disposed)
+            {
+                gst_app_src_end_of_stream(_appsrc);
+                DrainSamples(null, interleavedS24Out, firstTimeoutNs: 100_000_000UL);
+            }
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        private void DrainSamples(List<short>? dst16, List<int>? dst24, ulong firstTimeoutNs)
         {
             ulong timeout = firstTimeoutNs;
             while (true)
@@ -618,16 +741,48 @@ namespace SpatialBridge
                     if (buf != IntPtr.Zero)
                     {
                         int sz = checked((int)gst_buffer_get_size(buf));
-                        if (sz >= 2)
+                        int minBytes = _s32Mode ? 4 : 2;
+                        if (sz >= minBytes)
                         {
                             if (_extractScratch.Length < sz) _extractScratch = new byte[Math.Max(sz, _extractScratch.Length * 2)];
                             fixed (byte* pDst = _extractScratch)
                             {
                                 gst_buffer_extract(buf, UIntPtr.Zero, pDst, (UIntPtr)sz);
                             }
-                            int shorts = sz / 2;
-                            for (int i = 0; i < shorts; i++)
-                                dst.Add((short)(_extractScratch[i * 2] | (_extractScratch[i * 2 + 1] << 8)));
+                            if (_s32Mode)
+                            {
+                                int ints = sz / 4;
+                                if (dst24 != null)
+                                {
+                                    for (int i = 0; i < ints; i++)
+                                    {
+                                        int v32 = _extractScratch[i * 4] | (_extractScratch[i * 4 + 1] << 8) | (_extractScratch[i * 4 + 2] << 16) | (_extractScratch[i * 4 + 3] << 24);
+                                        dst24.Add(v32 >> 8);
+                                    }
+                                }
+                                else if (dst16 != null)
+                                {
+                                    for (int i = 0; i < ints; i++)
+                                    {
+                                        int v32 = _extractScratch[i * 4] | (_extractScratch[i * 4 + 1] << 8) | (_extractScratch[i * 4 + 2] << 16) | (_extractScratch[i * 4 + 3] << 24);
+                                        dst16.Add((short)(v32 >> 16));
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                int shorts = sz / 2;
+                                if (dst24 != null)
+                                {
+                                    for (int i = 0; i < shorts; i++)
+                                        dst24.Add(((short)(_extractScratch[i * 2] | (_extractScratch[i * 2 + 1] << 8))) << 8);
+                                }
+                                else if (dst16 != null)
+                                {
+                                    for (int i = 0; i < shorts; i++)
+                                        dst16.Add((short)(_extractScratch[i * 2] | (_extractScratch[i * 2 + 1] << 8)));
+                                }
+                            }
                         }
                     }
                 }
@@ -672,6 +827,7 @@ namespace SpatialBridge
         private static bool _probed;
         private static bool _available;
         private static string? _resolvedPath;
+        private static uint _resolvedMajor;
         private static string _backendLabel = "libavcodec";
         private static readonly Dictionary<string, bool> CachedCodecs = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
@@ -684,6 +840,8 @@ namespace SpatialBridge
         public string CodecName { get; }
         public int Channels { get; private set; }
         public int SampleRate { get; private set; }
+        public bool IsSynchronous => true;
+        internal static string? ResolvedPath => _resolvedPath;
 
         [DllImport(LavcLib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern uint avcodec_version();
@@ -727,7 +885,11 @@ namespace SpatialBridge
         [DllImport(LavuLib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern void av_frame_unref(IntPtr frame);
 
-        internal static void RecordResolvedPath(string path) => _resolvedPath = path;
+        internal static void RecordResolvedPath(string path, uint major = 0)
+        {
+            _resolvedPath = path;
+            if (major > 0) _resolvedMajor = major;
+        }
 
         private static string MapLavcName(string canonical) => canonical == "dts" ? "dca" : canonical;
 
@@ -743,18 +905,20 @@ namespace SpatialBridge
                 {
                     uint ver = avcodec_version();
                     uint maj = (ver >> 16) & 0xFF;
-                    // Verify modern send_packet/receive_frame ABI is exported (guards against older FFmpeg ABI on S95H)
-                    bool hasSendRecv = true;
-                    if (!string.IsNullOrWhiteSpace(_resolvedPath) && NativeLibrary.TryLoad(_resolvedPath!, out IntPtr hCheck))
-                    {
-                        hasSendRecv = NativeLibrary.TryGetExport(hCheck, "avcodec_send_packet", out _) &&
-                                      NativeLibrary.TryGetExport(hCheck, "avcodec_receive_frame", out _);
-                    }
-                    if (!hasSendRecv)
+                    if (maj < 57 || maj > 62)
                     {
                         _available = false;
                         return (_available, _backendLabel, _resolvedPath, new Dictionary<string, bool>(CachedCodecs, StringComparer.OrdinalIgnoreCase));
                     }
+                    // Verify modern send_packet/receive_frame ABI and matching libavutil av_frame_alloc
+                    IntPtr testFrame = av_frame_alloc();
+                    if (testFrame == IntPtr.Zero)
+                    {
+                        _available = false;
+                        return (_available, _backendLabel, _resolvedPath, new Dictionary<string, bool>(CachedCodecs, StringComparer.OrdinalIgnoreCase));
+                    }
+                    av_frame_free(ref testFrame);
+
                     _backendLabel = $"libavcodec-{maj}";
                     foreach (string c in AudioDecoderFactory.TrackedCodecs)
                     {
@@ -874,6 +1038,34 @@ namespace SpatialBridge
             outSampleRate = SampleRate;
         }
 
+        private int ReadNonNullPlanarPointers(int dataBase, int ptrSize, IntPtr* planesOut)
+        {
+            int n = 0;
+            for (int c = 0; c < 8; c++)
+            {
+                IntPtr p = Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize);
+                if (p == IntPtr.Zero) break;
+                planesOut[n++] = p;
+            }
+            if (n > 0) Channels = n;
+            return n;
+        }
+
+        private int ClampPackedChannels(int linesize0, int nbSamples, int elemBytes)
+        {
+            int ch = Channels;
+            if (linesize0 > 0 && nbSamples > 0 && elemBytes > 0)
+            {
+                int maxCh = linesize0 / (nbSamples * elemBytes);
+                if (maxCh > 0 && maxCh < ch)
+                {
+                    ch = maxCh;
+                    Channels = ch;
+                }
+            }
+            return ch;
+        }
+
         private void ReceiveAllFrames24(List<int> dst)
         {
             int ptrSize = IntPtr.Size;
@@ -882,6 +1074,7 @@ namespace SpatialBridge
             int extendedDataOff = linesizeBase + 32;
             int nbSamplesOff = extendedDataOff + ptrSize + 8;
             int formatOff = nbSamplesOff + 4;
+            IntPtr* planes = stackalloc IntPtr[8];
 
             while (true)
             {
@@ -893,7 +1086,7 @@ namespace SpatialBridge
                     int fmt = Marshal.ReadInt32(_frame, formatOff);
                     if (nbSamples <= 0) continue;
 
-                    int ch = Channels;
+                    int linesize0 = Marshal.ReadInt32(_frame, linesizeBase);
                     IntPtr data0 = Marshal.ReadIntPtr(_frame, dataBase);
                     if (data0 == IntPtr.Zero) continue;
 
@@ -901,6 +1094,7 @@ namespace SpatialBridge
                     {
                         case AV_SAMPLE_FMT_S16:
                         {
+                            int ch = ClampPackedChannels(linesize0, nbSamples, 2);
                             short* p = (short*)data0;
                             int total = nbSamples * ch;
                             for (int i = 0; i < total; i++) dst.Add(p[i] << 8);
@@ -908,6 +1102,7 @@ namespace SpatialBridge
                         }
                         case AV_SAMPLE_FMT_S32:
                         {
+                            int ch = ClampPackedChannels(linesize0, nbSamples, 4);
                             int* p = (int*)data0;
                             int total = nbSamples * ch;
                             for (int i = 0; i < total; i++) dst.Add(p[i] >> 8);
@@ -915,6 +1110,7 @@ namespace SpatialBridge
                         }
                         case AV_SAMPLE_FMT_FLT:
                         {
+                            int ch = ClampPackedChannels(linesize0, nbSamples, 4);
                             float* p = (float*)data0;
                             int total = nbSamples * ch;
                             for (int i = 0; i < total; i++) dst.Add(FloatToS24(p[i]));
@@ -922,23 +1118,26 @@ namespace SpatialBridge
                         }
                         case AV_SAMPLE_FMT_S16P:
                         {
+                            int ch = ReadNonNullPlanarPointers(dataBase, ptrSize, planes);
                             for (int s = 0; s < nbSamples; s++)
                                 for (int c = 0; c < ch; c++)
-                                    dst.Add(((short*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s] << 8);
+                                    dst.Add(((short*)planes[c])[s] << 8);
                             break;
                         }
                         case AV_SAMPLE_FMT_S32P:
                         {
+                            int ch = ReadNonNullPlanarPointers(dataBase, ptrSize, planes);
                             for (int s = 0; s < nbSamples; s++)
                                 for (int c = 0; c < ch; c++)
-                                    dst.Add(((int*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s] >> 8);
+                                    dst.Add(((int*)planes[c])[s] >> 8);
                             break;
                         }
                         case AV_SAMPLE_FMT_FLTP:
                         {
+                            int ch = ReadNonNullPlanarPointers(dataBase, ptrSize, planes);
                             for (int s = 0; s < nbSamples; s++)
                                 for (int c = 0; c < ch; c++)
-                                    dst.Add(FloatToS24(((float*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s]));
+                                    dst.Add(FloatToS24(((float*)planes[c])[s]));
                             break;
                         }
                     }
@@ -964,6 +1163,7 @@ namespace SpatialBridge
             int extendedDataOff = linesizeBase + 32;
             int nbSamplesOff = extendedDataOff + ptrSize + 8; // width(4) + height(4) + nb_samples(4) + format(4)
             int formatOff = nbSamplesOff + 4;
+            IntPtr* planes = stackalloc IntPtr[8];
 
             while (true)
             {
@@ -975,7 +1175,7 @@ namespace SpatialBridge
                     int fmt = Marshal.ReadInt32(_frame, formatOff);
                     if (nbSamples <= 0) continue;
 
-                    int ch = Channels;
+                    int linesize0 = Marshal.ReadInt32(_frame, linesizeBase);
                     IntPtr data0 = Marshal.ReadIntPtr(_frame, dataBase);
                     if (data0 == IntPtr.Zero) continue;
 
@@ -983,6 +1183,7 @@ namespace SpatialBridge
                     {
                         case AV_SAMPLE_FMT_S16:
                         {
+                            int ch = ClampPackedChannels(linesize0, nbSamples, 2);
                             short* p = (short*)data0;
                             int total = nbSamples * ch;
                             for (int i = 0; i < total; i++) dst.Add(p[i]);
@@ -990,6 +1191,7 @@ namespace SpatialBridge
                         }
                         case AV_SAMPLE_FMT_S32:
                         {
+                            int ch = ClampPackedChannels(linesize0, nbSamples, 4);
                             int* p = (int*)data0;
                             int total = nbSamples * ch;
                             for (int i = 0; i < total; i++) dst.Add((short)(p[i] >> 16));
@@ -997,6 +1199,7 @@ namespace SpatialBridge
                         }
                         case AV_SAMPLE_FMT_FLT:
                         {
+                            int ch = ClampPackedChannels(linesize0, nbSamples, 4);
                             float* p = (float*)data0;
                             int total = nbSamples * ch;
                             for (int i = 0; i < total; i++) dst.Add(FloatToShort(p[i]));
@@ -1004,23 +1207,26 @@ namespace SpatialBridge
                         }
                         case AV_SAMPLE_FMT_S16P:
                         {
+                            int ch = ReadNonNullPlanarPointers(dataBase, ptrSize, planes);
                             for (int s = 0; s < nbSamples; s++)
                                 for (int c = 0; c < ch; c++)
-                                    dst.Add(((short*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s]);
+                                    dst.Add(((short*)planes[c])[s]);
                             break;
                         }
                         case AV_SAMPLE_FMT_S32P:
                         {
+                            int ch = ReadNonNullPlanarPointers(dataBase, ptrSize, planes);
                             for (int s = 0; s < nbSamples; s++)
                                 for (int c = 0; c < ch; c++)
-                                    dst.Add((short)(((int*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s] >> 16));
+                                    dst.Add((short)(((int*)planes[c])[s] >> 16));
                             break;
                         }
                         case AV_SAMPLE_FMT_FLTP:
                         {
+                            int ch = ReadNonNullPlanarPointers(dataBase, ptrSize, planes);
                             for (int s = 0; s < nbSamples; s++)
                                 for (int c = 0; c < ch; c++)
-                                    dst.Add(FloatToShort(((float*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s]));
+                                    dst.Add(FloatToShort(((float*)planes[c])[s]));
                             break;
                         }
                     }
@@ -1066,6 +1272,7 @@ namespace SpatialBridge
         public string CodecName { get; }
         public int Channels { get; }
         public int SampleRate { get; }
+        public bool IsSynchronous => false;
 
         public FfmpegCliAudioDecoder(string canonicalCodec, int hintedChannels, int hintedSampleRate, byte[]? codecPrivate, bool output24Bit = false)
         {

@@ -73,6 +73,7 @@ namespace VetroDcaXll
         private int _pbrDelay;
         private int _lastObservedPbrDelay;
         private int _hdStreamId = -1;
+        private int _pbrResetCount;
 
         public bool EnableAlternateProfiles { get; set; } = false;
         public DtsXProfile ActiveProfile { get; private set; }
@@ -82,6 +83,7 @@ namespace VetroDcaXll
         public int PcmBitRes { get; private set; }
         public int PbrDelayFrames => _lastObservedPbrDelay;
         public int PbrBufferedBytes => _pbrLen;
+        public int PbrResetCount => _pbrResetCount;
         public string LastError { get; private set; }
 
         public int[] Channel0 => _msb[0];
@@ -913,6 +915,7 @@ namespace VetroDcaXll
             {
                 _pbrLen = 0;
                 _pbrDelay = 0;
+                _pbrResetCount++;
             }
             _hdStreamId = ex.HdStreamId;
             if (ex.XllSyncPresent && ex.XllDelayFrames > _lastObservedPbrDelay)
@@ -926,6 +929,21 @@ namespace VetroDcaXll
 
             if (_pbrLen == 0)
             {
+                // Honor nonzero xll_delay_nframes even when xll_sync_offset == 0 so smoothed frames are never presented early
+                if (ex.XllSyncPresent && ex.XllDelayFrames > 0 && ex.XllSyncOffset >= 0 && ex.XllSyncOffset < xllSz)
+                {
+                    byte* d = pktXll + ex.XllSyncOffset;
+                    int dlen = xllSz - ex.XllSyncOffset;
+                    if (dlen > _pbrBuf.Length)
+                    {
+                        _pbrLen = 0; _pbrDelay = 0; _pbrResetCount++; LastError = "pbr-overflow"; return false;
+                    }
+                    fixed (byte* pb = _pbrBuf) Buffer.MemoryCopy(d, pb, _pbrBuf.Length, dlen);
+                    _pbrLen = dlen;
+                    _pbrDelay = ex.XllDelayFrames;
+                    LastError = "pbr-buffering";
+                    return false;
+                }
                 if (TryParseCommonHeader(pktXll, xllSz, out XllCommonGeom g0) && g0.FrameSize <= xllSz)
                 {
                     framePtr = pktXll;
@@ -935,7 +953,7 @@ namespace VetroDcaXll
                         int rem = xllSz - g0.FrameSize;
                         if (rem > _pbrBuf.Length)
                         {
-                            _pbrLen = 0; _pbrDelay = 0; LastError = "pbr-overflow"; return false;
+                            _pbrLen = 0; _pbrDelay = 0; _pbrResetCount++; LastError = "pbr-overflow"; return false;
                         }
                         fixed (byte* pb = _pbrBuf) Buffer.MemoryCopy(pktXll + g0.FrameSize, pb, _pbrBuf.Length, rem);
                         _pbrLen = rem;
@@ -947,15 +965,7 @@ namespace VetroDcaXll
                     int dlen = xllSz - ex.XllSyncOffset;
                     if (dlen > _pbrBuf.Length)
                     {
-                        _pbrLen = 0; _pbrDelay = 0; LastError = "pbr-overflow"; return false;
-                    }
-                    if (ex.XllDelayFrames > 0)
-                    {
-                        fixed (byte* pb = _pbrBuf) Buffer.MemoryCopy(d, pb, _pbrBuf.Length, dlen);
-                        _pbrLen = dlen;
-                        _pbrDelay = ex.XllDelayFrames;
-                        LastError = "pbr-buffering";
-                        return false;
+                        _pbrLen = 0; _pbrDelay = 0; _pbrResetCount++; LastError = "pbr-overflow"; return false;
                     }
                     if (TryParseCommonHeader(d, dlen, out XllCommonGeom g1) && g1.FrameSize <= dlen)
                     {
@@ -966,11 +976,20 @@ namespace VetroDcaXll
                             int rem = dlen - g1.FrameSize;
                             if (rem > _pbrBuf.Length)
                             {
-                                _pbrLen = 0; _pbrDelay = 0; LastError = "pbr-overflow"; return false;
+                                _pbrLen = 0; _pbrDelay = 0; _pbrResetCount++; LastError = "pbr-overflow"; return false;
                             }
                             fixed (byte* pb = _pbrBuf) Buffer.MemoryCopy(d + g1.FrameSize, pb, _pbrBuf.Length, rem);
                             _pbrLen = rem;
                         }
+                    }
+                    else if (TryParseCommonHeader(d, dlen, out XllCommonGeom gPart) && gPart.FrameSize <= _pbrBuf.Length)
+                    {
+                        // Partial frame starting at xll_sync_offset with delay=0: accumulate until complete
+                        fixed (byte* pb = _pbrBuf) Buffer.MemoryCopy(d, pb, _pbrBuf.Length, dlen);
+                        _pbrLen = dlen;
+                        _pbrDelay = 0;
+                        LastError = "pbr-buffering";
+                        return false;
                     }
                 }
             }
@@ -981,6 +1000,7 @@ namespace VetroDcaXll
                     // Guard against 256 KiB PBR buffer overflow on corrupt/runaway streams!
                     _pbrLen = 0;
                     _pbrDelay = 0;
+                    _pbrResetCount++;
                     LastError = "pbr-overflow";
                     return false;
                 }
@@ -999,6 +1019,7 @@ namespace VetroDcaXll
                         {
                             _pbrLen = 0;
                             _pbrDelay = 0;
+                            _pbrResetCount++;
                             LastError = "pbr-frame-too-large";
                             return false;
                         }
@@ -1019,6 +1040,7 @@ namespace VetroDcaXll
                         // Corrupt PBR sync -> reset cleanly so next sync recovers
                         _pbrLen = 0;
                         _pbrDelay = 0;
+                        _pbrResetCount++;
                         LastError = "pbr-desync";
                         return false;
                     }
@@ -1047,12 +1069,12 @@ namespace VetroDcaXll
 
         private bool LocateAndDecode(byte* xll, int frameLen, in XllCommonGeom geom, int navOff, int navSz)
         {
-            // 1. EXSS 64-bit navigation hint fast path
+            // 1. EXSS 64-bit navigation hint fast path (falls back to CRC-16 scan if hint disagrees with PBR frame)
             if (navOff >= 0 && navSz >= 24 && navOff + navSz <= frameLen)
             {
                 uint sw = DcaMath.ReadU32BE(xll + navOff);
-                if (sw == ExssMiniParser.SyncXllX)
-                    return DecodeStandardPayload(xll + navOff, navSz, geom);
+                if (sw == ExssMiniParser.SyncXllX && DecodeStandardPayload(xll + navOff, navSz, geom))
+                    return true;
             }
 
             // 2. CRC-16 verified scan over XLL frame for Standard 0x02000850 and Alternate 0xF14000D0..D4
