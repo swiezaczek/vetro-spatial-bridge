@@ -1,7 +1,7 @@
 {
   "id": "spatial-bridge",
   "name": "Spatial Audio Bridge (5.1.2 IAMF)",
-  "version": "0.3.3-beta.1",
+  "version": "0.3.4-beta.1",
   "apiVersion": 1,
   "permissions": ["exec"],
   "main": "index.js",

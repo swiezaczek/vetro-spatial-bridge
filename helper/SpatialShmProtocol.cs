@@ -42,24 +42,34 @@ namespace SpatialBridge
         public const int OFF_IACB_BYTES      = 0x68; // up to 160 bytes -> 0x108
         public const int MAX_IACB_BYTES      = 160;
 
-        // Diagnostic breadcrumbs written by cave (SpatialAudiobinHook + SpatialSrcProbe + SpatialPadProbe) in 0x120..0x13B
-        public const int OFF_BC_LAST_STAGE    = 0x120;
-        public const int OFF_BC_HOOK_ENTER    = 0x124;
-        public const int OFF_BC_HOOK_ATTACH   = 0x128;
-        public const int OFF_BC_PROBE_CAPS    = 0x12C;
-        public const int OFF_BC_PROBE_BUFFERS = 0x130;
-        public const int OFF_BC_PROBE_PUSHES  = 0x134;
-        public const int OFF_BC_SRC_QUERIES   = 0x138;
+        // Diagnostic breadcrumbs written by cave (SpatialAudiobinHook + SpatialSrcProbe + SpatialPadProbe + SpatialOmxSrcProbe) in 0x120..0x157
+        public const int OFF_BC_LAST_STAGE      = 0x120;
+        public const int OFF_BC_HOOK_ENTER      = 0x124;
+        public const int OFF_BC_HOOK_ATTACH     = 0x128;
+        public const int OFF_BC_PROBE_CAPS      = 0x12C;
+        public const int OFF_BC_PROBE_BUFFERS   = 0x130;
+        public const int OFF_BC_PROBE_PUSHES    = 0x134;
+        public const int OFF_BC_SRC_QUERIES     = 0x138;
+        public const int OFF_BC_GET_RES_RET     = 0x13C; // int32: __mmplayer_get_resource(player, omx_audiodec, iamf_caps) return (-1 = not called)
+        public const int OFF_BC_CAPS_PUSH_RET   = 0x140; // int32: gst_pad_push_event(identity:src, CAPS) return (-1 = not called, 0 = FALSE, 1 = TRUE)
+        public const int OFF_BC_LAST_PUSH_FLOW  = 0x144; // int32: last gst_pad_push(identity:src, out_buf) GstFlowReturn (0x7FFFFFFF = not called, 0 = OK, <0 = error)
+        public const int OFF_BC_PUSH_ERRORS     = 0x148; // uint32: count of gst_pad_push() calls returning < 0
+        public const int OFF_BC_OMX_SRC_CAPS    = 0x14C; // uint32: GST_EVENT_CAPS count observed on omx_audiodec:src
+        public const int OFF_BC_OMX_SRC_BUFS    = 0x150; // uint32: GstBuffer count observed on omx_audiodec:src
+        public const int OFF_BC_OMX_SRC_LAST_EV = 0x154; // uint32: last GstEventType observed on omx_audiodec:src
 
-        public const uint BC_STAGE_NONE       = 0u;
-        public const uint BC_STAGE_HOOK_ENTER = 1u;
-        public const uint BC_STAGE_HOOK_ATTACH= 2u;
-        public const uint BC_STAGE_PROBE_QUERY= 3u;
-        public const uint BC_STAGE_PROBE_CAPS = 4u;
-        public const uint BC_STAGE_PROBE_BUF  = 5u;
-        public const uint BC_STAGE_PROBE_PUSH = 6u;
-        public const uint BC_STAGE_PROBE_FLUSH= 7u;
-        public const uint BC_STAGE_SRC_QUERY  = 8u;
+        public const uint BC_STAGE_NONE         = 0u;
+        public const uint BC_STAGE_HOOK_ENTER   = 1u;
+        public const uint BC_STAGE_HOOK_ATTACH  = 2u;
+        public const uint BC_STAGE_PROBE_QUERY  = 3u;
+        public const uint BC_STAGE_PROBE_CAPS   = 4u;
+        public const uint BC_STAGE_PROBE_BUF    = 5u;
+        public const uint BC_STAGE_PROBE_PUSH   = 6u;
+        public const uint BC_STAGE_PROBE_FLUSH  = 7u;
+        public const uint BC_STAGE_SRC_QUERY    = 8u;
+        public const uint BC_STAGE_GET_RESOURCE = 9u;
+        public const uint BC_STAGE_OMX_SRC_CAPS = 10u;
+        public const uint BC_STAGE_OMX_SRC_BUF  = 11u;
 
         public static string BreadcrumbStageName(uint stage) => stage switch
         {
@@ -71,6 +81,9 @@ namespace SpatialBridge
             BC_STAGE_PROBE_PUSH => "probe-iamf-pushed",
             BC_STAGE_PROBE_FLUSH => "probe-flush",
             BC_STAGE_SRC_QUERY => "src-query-iamf",
+            BC_STAGE_GET_RESOURCE => "get-resource-rm",
+            BC_STAGE_OMX_SRC_CAPS => "omx-src-caps",
+            BC_STAGE_OMX_SRC_BUF => "omx-src-buffer",
             _ => "none"
         };
 
@@ -143,6 +156,9 @@ namespace SpatialBridge
             int iacbCopy = Math.Min(iacbBytes.Length, MAX_IACB_BYTES);
             BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(OFF_IACB_LEN, 4), (uint)iacbCopy);
             if (iacbCopy > 0) iacbBytes.Slice(0, iacbCopy).CopyTo(shm.Slice(OFF_IACB_BYTES, iacbCopy));
+            BinaryPrimitives.WriteInt32LittleEndian(shm.Slice(OFF_BC_GET_RES_RET, 4), -1);
+            BinaryPrimitives.WriteInt32LittleEndian(shm.Slice(OFF_BC_CAPS_PUSH_RET, 4), -1);
+            BinaryPrimitives.WriteInt32LittleEndian(shm.Slice(OFF_BC_LAST_PUSH_FLOW, 4), int.MaxValue);
             BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(OFF_HEARTBEAT_MS, 8), (ulong)Compat.MonotonicMs());
         }
 

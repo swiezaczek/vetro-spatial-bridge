@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '0.3.3-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '0.3.4-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -244,7 +244,7 @@ function renderPage(version) {
         '    else { cbChip.textContent = "armed (restarts=" + String((cb && cb.restartsInWindow) || 0) + "/2 in 120s)"; cbChip.className = "chip"; }\n' +
         '    var sc = swSt && swSt.sidecar;\n' +
         '    var bc = sc && sc.breadcrumbs;\n' +
-        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " srcQ=" + (bc.srcQueries || 0) + " caps=" + bc.probeCaps + " bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "]") : "";\n' +
+        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " rmRet=" + (bc.getResourceRet !== undefined ? bc.getResourceRet : -1) + " srcQ=" + (bc.srcQueries || 0) + " caps=" + bc.probeCaps + "(ret=" + (bc.capsPushRet !== undefined ? bc.capsPushRet : -1) + ") bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "(flow=" + (bc.lastPushFlow !== undefined ? bc.lastPushFlow : "?") + ",err=" + (bc.pushErrors || 0) + ") omxSrc(caps=" + (bc.omxSrcCaps || 0) + ",bufs=" + (bc.omxSrcBuffers || 0) + ",ev=0x" + Number(bc.omxSrcLastEvent || 0).toString(16) + ")]") : "";\n' +
         '    $("stSwStats").textContent = sc ? ("framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus") + bcTxt) : "-";\n' +
         '    updateBuiltMovieUrl();\n' +
         '  }\n' +

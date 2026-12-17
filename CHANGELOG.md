@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.4-beta.1 (2026-12-17) — Allocate `RM_CATEGORY_AUDIO_DECODER` (`IAMF_OPUS`) for `omx_audiodec` + `omx_audiodec:src` & Push-Return Breadcrumbs
+
+- **Root Cause Fix for Run 4 (`probePushes=303`, `AVOC co[UNKNOWN:LPCM]`, `"audio file not supported"`):**
+  - Forensic analysis of Run 4's `dmesg-omx-avoc.txt` against S95H `sdp_alsa_5.4.261.ko` (`sdp_compress_set_extra_dec_info`), `libgstomx.so`, and `libmmfplayer.so.0.0.0` showed **zero** `extra_dec_info->nChannels` `KERN_ERR` lines despite `omx_audiodec` loading cleanly and receiving 303 IAMF Temporal Units (`6.06 s`), proving `omx_audiodec` failed on TU #1 before `sdp_set_extra_info()` and then silently dropped subsequent buffers.
+  - Because `decodebin` selected SW `ffdec_truehd`/`ffdec_dca`, Samsung's `autoplug_select` never ran `__mmplayer_get_resource(player, omx_audiodec, iamf_caps)` (`0x08956c`) to reserve `RM_CATEGORY_AUDIO_DECODER` (`"IAMF_OPUS"`) in the Resource Manager or set `*(player + 0x46cc) = 1`.
+  - `DiscoverMmfPatches` now dynamically discovers and prologue-verifies `__mmplayer_get_resource` (OTA-safe `BL` decode right after `hookContOff`), and `SpatialAudiobinHook` calls `__mmplayer_get_resource(r4, omx_audiodec, iamf_caps)` + sets `*(r4 + 0x46cc) = 1` on success before attaching probes.
+- **Full Downstream X-Ray Breadcrumbs (`SpatialOmxSrcProbe` + Push Return Telemetry):**
+  - Added zero-call passive observer `SpatialOmxSrcProbe` (`BUFFER | EVENT_DOWNSTREAM = 0x50`) on `omx_audiodec:src` tracking `omxSrcCaps`, `omxSrcBuffers`, and `omxSrcLastEvent` (`0x14C..0x157`).
+  - Recorded `getResourceRet` (`0x13C`), `capsPushRet` (`0x140`), `lastPushFlow` (`0x144`), and `pushErrors` (`0x148`) in SHM breadcrumbs, exposed in `/internal/system-wide-status`, Web UI, and `helper.log`.
+  - Tightly packed cave string table (`CODE_START_REL = 0x240`) to keep the entire single-page `r-xp` cave well within `2888 B`.
+
 ## 0.3.3-beta.1 (2026-12-17) — Fix `identity:src -> omx_audiodec:sink` GStreamer Linking (`SpatialSrcProbe` `0x400`), Direct `gst_pad_push_event` CAPS Push & Mount-Namespace Cleanup
 
 - **Root Cause Fix for `hookAttached=8, probeCaps=0` (`SpatialSrcProbe` on `identity:src`):**

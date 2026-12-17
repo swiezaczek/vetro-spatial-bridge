@@ -15,6 +15,13 @@ namespace SpatialBridge
         public uint ProbeCaps { get; set; }
         public uint ProbeBuffers { get; set; }
         public uint ProbePushes { get; set; }
+        public int GetResourceRet { get; set; } = -1;
+        public int CapsPushRet { get; set; } = -1;
+        public int LastPushFlow { get; set; } = int.MaxValue;
+        public uint PushErrors { get; set; }
+        public uint OmxSrcCaps { get; set; }
+        public uint OmxSrcBuffers { get; set; }
+        public uint OmxSrcLastEvent { get; set; }
     }
 
     public sealed class SpatialSidecarTelemetry
@@ -98,6 +105,13 @@ namespace SpatialBridge
                     bc.ProbeCaps = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_CAPS));
                     bc.ProbeBuffers = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_BUFFERS));
                     bc.ProbePushes = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_PUSHES));
+                    bc.GetResourceRet = Volatile.Read(ref *(int*)(p + SpatialShmProtocol.OFF_BC_GET_RES_RET));
+                    bc.CapsPushRet = Volatile.Read(ref *(int*)(p + SpatialShmProtocol.OFF_BC_CAPS_PUSH_RET));
+                    bc.LastPushFlow = Volatile.Read(ref *(int*)(p + SpatialShmProtocol.OFF_BC_LAST_PUSH_FLOW));
+                    bc.PushErrors = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PUSH_ERRORS));
+                    bc.OmxSrcCaps = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_OMX_SRC_CAPS));
+                    bc.OmxSrcBuffers = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_OMX_SRC_BUFS));
+                    bc.OmxSrcLastEvent = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_OMX_SRC_LAST_EV));
                 }
                 catch { }
             }
@@ -334,7 +348,8 @@ namespace SpatialBridge
             if (_shmRegion != null)
             {
                 var tel = GetTelemetry();
-                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} bc=[stage={tel.Breadcrumbs.LastStage} enter={tel.Breadcrumbs.HookEntered} attach={tel.Breadcrumbs.HookAttached} srcQ={tel.Breadcrumbs.SrcQueries} caps={tel.Breadcrumbs.ProbeCaps} bufs={tel.Breadcrumbs.ProbeBuffers} pushes={tel.Breadcrumbs.ProbePushes}]");
+                var b = tel.Breadcrumbs;
+                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} bc=[stage={b.LastStage} enter={b.HookEntered} attach={b.HookAttached} rmRet={b.GetResourceRet} srcQ={b.SrcQueries} caps={b.ProbeCaps}(ret={b.CapsPushRet}) bufs={b.ProbeBuffers} pushes={b.ProbePushes}(flow={b.LastPushFlow},err={b.PushErrors}) omxSrc(caps={b.OmxSrcCaps},bufs={b.OmxSrcBuffers},ev=0x{b.OmxSrcLastEvent:x})]");
                 _shmRegion.Dispose();
                 _shmRegion = null;
             }

@@ -551,6 +551,7 @@ namespace SpatialBridge.Tests
             byte[] idr = Fmp4Muxer.GetMinimalTestVideoIdrSample();
             byte[] mkv = BuildSyntheticMkv("V_MPEG4/ISO/AVC", vidCfg.ConfigPayload, idr, "A_PCM/INT/LIT", 8, 48000, 16, clusterCount: 25);
             int originHits = 0;
+            var resumeGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             var originListener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
             originListener.Start();
@@ -590,9 +591,14 @@ namespace SpatialBridge.Tests
                             }
                         }
 
-                        // Simulate an origin/CDN dropping the very first GET connection at 35% of the MKV!
+                        // Simulate an origin/CDN dropping the initial streaming GET (!hasRange) at 33% of the MKV,
+                        // and holding the subsequent Range reconnect (rStart > 0) open until the paused TV resumes!
                         int avail = (int)Math.Max(0, mkv.Length - rStart);
-                        int toSend = (hit == 1 && !hasRange) ? Math.Min(avail, mkv.Length / 3) : avail;
+                        bool isStreamingDrop = !hasRange;
+                        bool isResumeReconnect = hasRange && rStart > 0;
+                        int toSend = isStreamingDrop ? Math.Min(avail, mkv.Length / 3) : avail;
+                        if (isResumeReconnect)
+                            await Task.WhenAny(resumeGate.Task, Task.Delay(10000, originCts.Token));
                         string resp = hasRange
                             ? $"HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {rStart}-{mkv.Length - 1}/{mkv.Length}\r\nContent-Length: {avail}\r\nConnection: close\r\n\r\n"
                             : $"HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Length: {mkv.Length}\r\nConnection: close\r\n\r\n";
@@ -627,18 +633,20 @@ namespace SpatialBridge.Tests
 
                 using var fullOut = new MemoryStream();
                 byte[] chunk = new byte[4096];
-                // Read just the initial 8 KB (init segment + start of fragment 1), then PAUSE for 3.2 s (> IdleTimeoutSec=2!)
-                while (fullOut.Length < 8192)
+                // Read the initial init segment (>= 512 B from Hit 1), then PAUSE for 3.2 s (> IdleTimeoutSec=2!)
+                // while Hit 2 (Range reconnect) is held open in-flight!
+                while (fullOut.Length < 512)
                 {
                     int n = await bodyStream.ReadAsync(chunk, 0, chunk.Length);
                     if (n <= 0) break;
                     fullOut.Write(chunk, 0, n);
                 }
-                Assert(fullOut.Length >= 1024, "Expected initial bytes before pause");
+                Assert(fullOut.Length >= 256, "Expected initial init segment bytes before pause");
 
                 // Simulate paused TV player: open socket, 0 reads for 3.2 s (> IdleTimeoutSec = 2 s)!
                 await Task.Delay(3200);
                 Assert(!runTask.IsCompleted, "Helper must NOT idle-exit while paused client socket is open");
+                resumeGate.TrySetResult(true);
 
                 // Resume reading all the way to EOF!
                 while (true)
@@ -863,6 +871,9 @@ namespace SpatialBridge.Tests
 
             Assert(BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_MAGIC) == SpatialShmProtocol.MagicValue, "SHM magic");
             Assert(BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_SIDECAR_READY) == 1u, "Sidecar ready flag");
+            Assert(BitConverter.ToInt32(shm, SpatialShmProtocol.OFF_BC_GET_RES_RET) == -1, "Initial getResourceRet must be -1");
+            Assert(BitConverter.ToInt32(shm, SpatialShmProtocol.OFF_BC_CAPS_PUSH_RET) == -1, "Initial capsPushRet must be -1");
+            Assert(BitConverter.ToInt32(shm, SpatialShmProtocol.OFF_BC_LAST_PUSH_FLOW) == int.MaxValue, "Initial lastPushFlow must be int.MaxValue");
             uint iacbLen = BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_IACB_LEN);
             Assert(iacbLen >= 40 && iacbLen <= SpatialShmProtocol.MAX_IACB_BYTES, $"iacbLen={iacbLen}");
 
@@ -958,6 +969,7 @@ namespace SpatialBridge.Tests
             Assert(plan.MmfPatches.Count == 7, $"MmfPatches={plan.MmfPatches.Count}");
             Assert(plan.CaveFileOffset == SystemWidePatcher.CAVE_DEFAULT_OFFSET, $"CaveOff=0x{plan.CaveFileOffset:x}");
             Assert(plan.CaveMaxBytes == 2888u, $"CaveMax={plan.CaveMaxBytes}");
+            Assert(plan.GetResourceFileOffset == 0x08956Cu, $"GetResourceOff=0x{plan.GetResourceFileOffset:x} (expected 0x08956c)");
             Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "full") == 10, "full=10");
             Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "mmf-only") == 7, "mmf-only=7");
             Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "ff-only") == 3, "ff-only=3");
@@ -986,9 +998,33 @@ namespace SpatialBridge.Tests
             }
             byte[] iacb = Iamf512Builder.BuildIacbPayload(312);
             var cave = SystemWidePatcher.BuildSpatialCave(plan, 0xA0000000u, fakeSyms, iacb, enabled: true, interceptAllSw: false);
-            Assert(cave.TotalBytes > 800 && cave.TotalBytes < (int)plan.CaveMaxBytes, $"Cave size out of expected bounds: {cave.TotalBytes} / {plan.CaveMaxBytes}");
+            Assert(cave.TotalBytes > 800 && cave.TotalBytes <= (int)plan.CaveMaxBytes, $"Cave size out of expected bounds: {cave.TotalBytes} / {plan.CaveMaxBytes}");
             // Verify entire cave stays strictly inside single 4 KiB page 0x139000..0x139fff!
             Assert((cave.CaveFileOffset >> 12) == ((cave.CaveFileOffset + (uint)cave.TotalBytes - 1u) >> 12), "Cave must fit inside a single 4 KiB r-xp page");
+            // Verify HDR_FN_GET_RESOURCE & HDR_OMX_SRC_PROBE_FN_VA + zero-overlap tightly packed string table
+            Assert(BitConverter.ToUInt32(cave.CaveBytes, SystemWidePatcher.HDR_FN_GET_RESOURCE) == ((0xA0000000u + 0x08956Cu) | 1u), "HDR_FN_GET_RESOURCE VA mismatch");
+            Assert(BitConverter.ToUInt32(cave.CaveBytes, SystemWidePatcher.HDR_OMX_SRC_PROBE_FN_VA) == ((0xA0000000u + cave.OmxSrcProbeOffset) | 1u), "HDR_OMX_SRC_PROBE_FN_VA mismatch");
+            string ReadCaveStr(int off)
+            {
+                int end = Array.IndexOf(cave.CaveBytes, (byte)0, off);
+                return end > off ? Encoding.ASCII.GetString(cave.CaveBytes, off, end - off) : "";
+            }
+            Assert(ReadCaveStr(SystemWidePatcher.STR_IDENTITY) == "identity", "STR_IDENTITY");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_TAP_NAME) == "spatial-bridge-tap", "STR_TAP_NAME");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_OMX_DEC) == "omx_audiodec", "STR_OMX_DEC");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_OMX_NAME) == "spatial-iamf-dec", "STR_OMX_NAME");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_SINK) == "sink", "STR_SINK");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_SRC) == "src", "STR_SRC");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_SHM_PATH) == SpatialShmProtocol.DefaultShmPath, "STR_SHM_PATH");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_IAMF_MIME) == "audio/x-iamf", "STR_IAMF_MIME");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_RATE) == "rate", "STR_RATE");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_CHANNELS) == "channels", "STR_CHANNELS");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_CODEC_DATA) == "codec_data", "STR_CODEC_DATA");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_FFDEC_TRUEHD) == "ffdec_truehd", "STR_FFDEC_TRUEHD");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_FFDEC_DCA) == "ffdec_dca", "STR_FFDEC_DCA");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_RAW_CAPS).StartsWith("audio/x-raw, format=(string)S16LE", StringComparison.Ordinal) && ReadCaveStr(SystemWidePatcher.STR_RAW_CAPS).EndsWith("channels=(int)[1,8]", StringComparison.Ordinal), "STR_RAW_CAPS");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_IAMF_CODEC_ID) == "iamf-codec-id", "STR_IAMF_CODEC_ID");
+            Assert(ReadCaveStr(SystemWidePatcher.STR_OPUS) == "opus", "STR_OPUS");
 
             // Optional dump for Capstone instruction-by-instruction verification of cave + ALL 10 patch sites!
             if (Environment.GetEnvironmentVariable("SPATIAL_DUMP_CAVE") == "1")
@@ -1000,6 +1036,7 @@ namespace SpatialBridge.Tests
                     hookVa = 0xA0000000u + cave.HookOffset,
                     destroyVa = 0xA0000000u + cave.DestroyOffset,
                     probeVa = 0xA0000000u + cave.ProbeOffset,
+                    omxSrcProbeVa = 0xA0000000u + cave.OmxSrcProbeOffset,
                     caveTotalBytes = cave.TotalBytes,
                     caveHex = Compat.ToHexLower(cave.CaveBytes),
                     apOff = apPatch.FileOffset,
@@ -1008,7 +1045,8 @@ namespace SpatialBridge.Tests
                     ffPatches = plan.FfPatches.Select(p => new { label = p.Label, off = p.FileOffset, hex = Compat.ToHexLower(p.Replacement) }).ToArray(),
                     hookSiteOff = plan.HookSiteFileOffset,
                     hookContOff = plan.HookContFileOffset,
-                    funEd500Off = plan.FunEd500FileOffset
+                    funEd500Off = plan.FunEd500FileOffset,
+                    getResOff = plan.GetResourceFileOffset
                 });
                 File.WriteAllText(@"E:\tmp\s95h-phase2\verify_cave.json", json);
             }
