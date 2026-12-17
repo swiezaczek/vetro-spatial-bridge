@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0-beta.1 (2026-12-17) — Full 7.1.4 IAMF Opus, Default Discrete 7.1.0 (`plain71Mode`) & Phase 2c System-Wide True 3D (Atmos OAMD + Opt-In DTS:X)
+
+- **Full 7.1.4 IAMF Opus (`layoutMode`: `auto-714` default / `dual-512-stereo`):**
+  - Renders true 3D object tracks (Dolby TrueHD Atmos OAMD & opt-in DTS:X XLL-X / D0–D4) to full **7.1.4 IAMF** (12 channels, 4 discrete heights `TFL`/`TFR`/`TBL`/`TBR`, 7 Opus substreams with automatic bitrate scaling & 12-ch accumulator safety).
+  - Fixes `>512 KiB` 4K IDR MKV 3D stream peek, 7.1.0 `ForceBedOnly` guard, and mixed block-DSP / native-512 transitions + EOS flush.
+- **Default Discrete 7.1.0 IAMF for Plain 7.1 (`plain71Mode`):**
+  - Promotes **`native-710-iamf`** to default (discrete 7.1.0 IAMF without height bleed, using a reversible `AlsaWatermarkGuard` lease on `"iamf watermark enable"` that releases automatically on EOS, 3 s idle, or shutdown and falls back cleanly with 0 ALSA writes to `diffuse-height` if the control is absent).
+  - Full opt-out via **`plain71Mode`** (`diffuse-height` V5b 0-GC DSP or `purist-510` 5.1.2 with silent heights — zero ALSA watermark toggles).
+- **Phase 2c System-Wide True 3D (`Arch C2`, 3 MMF Patches):**
+  - Unifies system-wide interception in `muse-server` to tap raw `audio/x-true-hd` and `audio/x-dts` bitstreams directly (only **3** `libmmfplayer.so.0.0.0` patches, keeping Phase 2b selectable), enabling real **3D TrueHD Atmos OAMD** and opt-in **DTS:X** objects system-wide across USB, Nuvio, Plex, and Jellyfin.
+
 ## 0.4.0-beta.1 (2026-12-17) — Unified Live-Verified Phase 2b Eclipsa Audio + True 3D TrueHD Atmos OAMD & DTS:X XLL-X (`VetroDcaXll.dll`)
 
 - **Phase 2b System-Wide Eclipsa Audio (Live-Verified on S95H + HW-Q995GH in Run 7):**

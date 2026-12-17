@@ -1,11 +1,11 @@
 {
   "id": "spatial-bridge",
   "name": "Spatial Audio Bridge (5.1.2 IAMF)",
-  "version": "0.4.0-beta.1",
+  "version": "0.5.0-beta.1",
   "apiVersion": 1,
   "permissions": ["exec"],
   "main": "index.js",
-  "description": "RAM-only 5.1.2 IAMF_OPUS Eclipsa Audio bridge (on-demand proxy + opt-in S95H system-wide /dev/shm sidecar, 0 ALSA writes) for Tizen 9+ eARC.",
+  "description": "RAM-only 7.1.4/7.1.0/5.1.2 IAMF Eclipsa Audio bridge (Phase 1.5 proxy + Phase 2c S95H system-wide TrueHD Atmos OAMD & opt-in DTS:X 3D) for Tizen 9+.",
   "ui": {
     "label": "Spatial Bridge"
   }
