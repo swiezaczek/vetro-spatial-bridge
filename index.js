@@ -777,6 +777,7 @@ module.exports = function (ctx) {
                     if (body && typeof body.systemWidePatchProfile === 'string') patch.systemWidePatchProfile = body.systemWidePatchProfile;
                     if (body && typeof body.plain71Mode === 'string') patch.plain71Mode = body.plain71Mode;
                     if (body && typeof body.upmixMode === 'string') patch.upmixMode = body.upmixMode;
+                    if (body && typeof body.enableDtsXObjects === 'boolean') patch.enableDtsXObjects = body.enableDtsXObjects;
                     var next = saveConfig(patch);
                     return enableSystemWide(next).catch(function (err) {
                         saveConfig({ systemWideMode: false });

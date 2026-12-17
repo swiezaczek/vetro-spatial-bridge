@@ -335,7 +335,7 @@ function renderPage(version) {
         '  });\n' +
         '  bindAction($("btnSwEnable"), function(){\n' +
         '    setMsg("Enabling System-Wide Eclipsa Audio...");\n' +
-        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "phase2c", plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height", upmixMode: ($("cfgUpmix") && $("cfgUpmix").value) || "diffuse-height" }).then(function(st){\n' +
+        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "phase2c", plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height", upmixMode: ($("cfgUpmix") && $("cfgUpmix").value) || "diffuse-height", enableDtsXObjects: Boolean($("cfgDtsXObjects") && $("cfgDtsXObjects").checked) }).then(function(st){\n' +
         '      renderStatus(st);\n' +
         '      $("diagOut").textContent = JSON.stringify(st.systemWideState || st, null, 2);\n' +
         '      setMsg("System-Wide Eclipsa Audio ENABLED.");\n' +

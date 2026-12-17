@@ -1493,6 +1493,8 @@ namespace SpatialBridge
             private readonly V5aPuristHilbert510 _v5a = new V5aPuristHilbert510();
             private readonly V5bActiveMatrixVelvet _v5b = new V5bActiveMatrixVelvet();
             private bool _useBlockDsp;
+            private bool _pendingInBlockDsp;
+            private int _dspStartPos;
             private int _outPos;
             private double _srcPhase;
             private double _step;
@@ -1519,6 +1521,7 @@ namespace SpatialBridge
                 string next = RemuxOptions.NormalizeUpmixMode(upmixMode);
                 if (next != _upmixMode)
                 {
+                    if (_pendingInBlockDsp) FlushPendingBlockDspToOutFrame();
                     _upmixMode = next;
                     UpdateBlockDspFlag();
                 }
@@ -1537,6 +1540,7 @@ namespace SpatialBridge
                 int c = Math.Clamp(srcChannels, 1, 8);
                 if (r != _srcRate || c != _srcChannels)
                 {
+                    if (_pendingInBlockDsp) FlushPendingBlockDspToOutFrame();
                     _srcRate = r;
                     _srcChannels = c;
                     _step = (double)_srcRate / 48000.0;
@@ -1607,6 +1611,8 @@ namespace SpatialBridge
             /// </summary>
             public void PushNative512Shorts(ReadOnlySpan<short> pcm512, int frames, Frame960Callback onFrame960)
             {
+                if (frames <= 0) return;
+                if (_pendingInBlockDsp) FlushPendingBlockDspToOutFrame();
                 if (_srcRate == 48000)
                 {
                     for (int f = 0; f < frames; f++)
@@ -1645,10 +1651,12 @@ namespace SpatialBridge
             public void Flush(Frame960Callback onFrame960)
             {
                 if (_outPos == 0) return;
-                if (_useBlockDsp)
+                if (_pendingInBlockDsp)
                 {
                     _dspIn71.AsSpan(_outPos * 8).Clear();
-                    RunBlockDspAndEmit(onFrame960);
+                    _outPos = ChannelId512Generator.FrameSamples;
+                    FlushPendingBlockDspToOutFrame();
+                    onFrame960(_outFrame);
                 }
                 else
                 {
@@ -1656,11 +1664,15 @@ namespace SpatialBridge
                     onFrame960(_outFrame);
                 }
                 _outPos = 0;
+                _pendingInBlockDsp = false;
+                _dspStartPos = 0;
             }
 
             public void Reset()
             {
                 _outPos = 0;
+                _pendingInBlockDsp = false;
+                _dspStartPos = 0;
                 _srcPhase = 0.0;
                 _hpfPrevInL = 0;
                 _hpfPrevOutL = 0;
@@ -1672,14 +1684,26 @@ namespace SpatialBridge
                 _outFrame.AsSpan().Clear();
             }
 
-            private void RunBlockDspAndEmit(Frame960Callback onFrame960)
+            private unsafe void FlushPendingBlockDspToOutFrame()
             {
-                bool foldRears = _srcChannels == 8;
-                if (_upmixMode == "purist-510")
-                    _v5a.Process960(_dspIn71, _outFrame, foldRears);
-                else
-                    _v5b.Process960(_dspIn71, _outFrame, foldRears);
-                onFrame960(_outFrame);
+                if (!_pendingInBlockDsp) return;
+                int count = _outPos - _dspStartPos;
+                if (count > 0)
+                {
+                    bool foldRears = _srcChannels == 8;
+                    fixed (short* pSrc = _dspIn71)
+                    fixed (short* pDst = _outFrame)
+                    {
+                        short* srcPtr = pSrc + (_dspStartPos * 8);
+                        short* dstPtr = pDst + (_dspStartPos * 8);
+                        if (_upmixMode == "purist-510")
+                            _v5a.ProcessSamples(srcPtr, dstPtr, count, foldRears);
+                        else
+                            _v5b.ProcessSamples(srcPtr, dstPtr, count, foldRears);
+                    }
+                }
+                _pendingInBlockDsp = false;
+                _dspStartPos = 0;
             }
 
             private void EmitMappedSample(ReadOnlySpan<short> src, Frame960Callback onFrame960)
@@ -1687,6 +1711,11 @@ namespace SpatialBridge
                 int dst = _outPos * 8;
                 if (_useBlockDsp)
                 {
+                    if (!_pendingInBlockDsp)
+                    {
+                        _pendingInBlockDsp = true;
+                        _dspStartPos = _outPos;
+                    }
                     // Stage canonical SMPTE 7.1 [FL, FR, FC, LFE, BL, BR, SL, SR] into zero-GC 960-sample frame buffer
                     _dspIn71[dst + 0] = src[0];
                     _dspIn71[dst + 1] = src[1];
@@ -1709,11 +1738,14 @@ namespace SpatialBridge
                     _outPos++;
                     if (_outPos == ChannelId512Generator.FrameSamples)
                     {
-                        RunBlockDspAndEmit(onFrame960);
+                        FlushPendingBlockDspToOutFrame();
+                        onFrame960(_outFrame);
                         _outPos = 0;
                     }
                     return;
                 }
+
+                if (_pendingInBlockDsp) FlushPendingBlockDspToOutFrame();
 
                 short fl = 0, fr = 0, sl = 0, sr = 0, tfl = 0, tfr = 0, fc = 0, lfe = 0;
 

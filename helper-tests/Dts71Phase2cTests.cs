@@ -1173,12 +1173,184 @@ namespace SpatialBridge.Tests
                         "Plain 7.1 DTS ES EOS (FLAG_FLUSH_DRAIN) MUST restore ALSA WM=1");
                     Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1, 0, 1 }),
                         $"Expected DTS ES ALSA writes [0,1,0,1], got [{string.Join(",", mockAlsa.Writes)}]");
+
+                    // --- Case D: Buffering DTS bed decoder EOS AFTER 3s idle release MUST NOT bounce ALSA [0,1] ---
+                    mockAlsa.Writes.Clear();
+                    using var bufDtsSidecar = new SpatialShmSidecar(
+                        enc, 640, "diffuse-height", ownsEncoder: false,
+                        plain71Mode: "native-710-iamf", watermarkManager: wmMgr,
+                        dtsBedDecoderFactory: (ch, rate) => new SyntheticZeroBedDecoder(ch, rate, flushReturnsBufferedFrame: true),
+                        watermarkIdleReleaseMs: 3000, clockMs: () => fakeNowMs);
+                    uint bSeq = 0, bSeen = 0;
+                    SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+                    fakeNowMs = 45000;
+                    bSeq++;
+                    WriteShmRequest(shm, bSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: 0, ptsNs: 0UL,
+                        payload: plainDts.AsSpan(0, half));
+                    Assert(bufDtsSidecar.PollWorkerStep(shm, ref bSeen), "Buffering DTS ES chunk processed");
+                    Assert(bufDtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "Buffering DTS ES acquired WM=0");
+
+                    // Idle 3000 ms -> releases lease (WM=1)
+                    fakeNowMs = 48000;
+                    Assert(!bufDtsSidecar.PollWorkerStep(shm, ref bSeen), "Buffering DTS ES idle poll");
+                    Assert(!bufDtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 1, "Buffering DTS ES idle restored WM=1");
+
+                    // 0-byte EOS arrives while decoder still has 512 buffered samples -> Flush emits them WITHOUT re-acquiring WM=0!
+                    fakeNowMs = 48020;
+                    bSeq++;
+                    WriteShmRequest(shm, bSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: SpatialShmProtocol.FLAG_FLUSH_DRAIN, ptsNs: 500_000_000UL,
+                        payload: ReadOnlySpan<byte>.Empty);
+                    Assert(bufDtsSidecar.PollWorkerStep(shm, ref bSeen), "Buffering DTS ES post-idle EOS processed");
+                    Assert(BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_COUNT, 4)) >= 1u,
+                        "Buffering DTS ES EOS must still flush buffered samples");
+                    Assert(!bufDtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                        "Buffering DTS ES post-idle EOS must keep WM=1");
+                    Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1 }),
+                        $"Buffering DTS ES post-idle EOS MUST NOT bounce ALSA WM! Expected [0,1], got [{string.Join(",", mockAlsa.Writes)}]");
                 }
+
+                // --- Case E: Exception during EOS (FLAG_FLUSH_DRAIN) releases _wmLease immediately via finally;
+                //             exception during non-EOS request still releases cleanly after 3000 ms idle ---
+                mockAlsa.Writes.Clear();
+                using var faultEnc = new FaultInjectingOpus512Encoder();
+                using var faultSidecar = new SpatialShmSidecar(
+                    faultEnc, 640, "diffuse-height", ownsEncoder: false,
+                    plain71Mode: "native-710-iamf", watermarkManager: wmMgr,
+                    watermarkIdleReleaseMs: 3000, clockMs: () => fakeNowMs);
+                uint fSeq = 0, fSeen = 0;
+                SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+
+                fakeNowMs = 50000;
+                fSeq++;
+                WriteShmRequest(shm, fSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000Frames);
+                Assert(faultSidecar.PollWorkerStep(shm, ref fSeen), "Fault sidecar req #1 processed");
+                Assert(faultSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "Fault sidecar acquired WM=0");
+
+                // EOS flush throws inside EncodeFrame512 -> PollWorkerStep catches & sets status=1, finally MUST release WM=1 immediately!
+                faultEnc.ThrowNext = true;
+                fakeNowMs = 50020;
+                fSeq++;
+                WriteShmRequest(shm, fSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_FLUSH_DRAIN, ptsNs: 20_000_000UL,
+                    payload: ReadOnlySpan<byte>.Empty);
+                Assert(faultSidecar.PollWorkerStep(shm, ref fSeen), "Fault sidecar throwing EOS handled");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_STATUS, 4)) == 1u,
+                    "Throwing EOS must report respStatus=1");
+                Assert(!faultSidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                    $"Exception during EOS MUST still release _wmLease immediately! val={mockAlsa.Value}, mod={wmMgr.IsModified}");
+
+                // Non-EOS stream at t=60000 acquires WM=0, then throws at t=62000 -> idle timer counts 3000 ms from t=62000 -> releases at t=65000!
+                mockAlsa.Writes.Clear();
+                fakeNowMs = 60000;
+                fSeq++;
+                WriteShmRequest(shm, fSeq, streamGen: 2, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000Frames);
+                Assert(faultSidecar.PollWorkerStep(shm, ref fSeen), "Fault sidecar streamGen 2 req #1 processed");
+                Assert(faultSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "Fault sidecar streamGen 2 acquired WM=0");
+
+                faultEnc.ThrowNext = true;
+                fakeNowMs = 62000;
+                fSeq++;
+                WriteShmRequest(shm, fSeq, streamGen: 2, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 20_000_000UL,
+                    payload: pcm1000Frames);
+                Assert(faultSidecar.PollWorkerStep(shm, ref fSeen), "Fault sidecar throwing non-EOS handled");
+                Assert(faultSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "Non-EOS error keeps lease until idle timeout");
+
+                fakeNowMs = 64999;
+                Assert(!faultSidecar.PollWorkerStep(shm, ref fSeen), "Idle poll 2999 ms after error");
+                Assert(faultSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "At 2999 ms after error lease still held");
+
+                fakeNowMs = 65000;
+                Assert(!faultSidecar.PollWorkerStep(shm, ref fSeen), "Idle poll 3000 ms after error");
+                Assert(!faultSidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                    "At 3000 ms after non-EOS error lease MUST be released & ALSA WM restored to 1");
             }
 
             Assert(mockAlsa.Value == 1 && !wmMgr.IsModified && wmMgr.ActiveLeaseCount == 0,
                 "Final state must be cleanly restored to WM=1");
-            Console.WriteLine("       -> Sidecar ALSA WM lifecycle verified: EOS restore, 0-bounce duplicate EOS, 3000ms idle restore, seamless PCM & DTS ES resume re-acquisition");
+            Console.WriteLine("       -> Sidecar ALSA WM lifecycle verified: EOS restore, 0-bounce duplicate/buffering EOS, exception finally/idle safety, 3000ms idle restore & seamless resume");
+        }
+
+        // =========================================================================
+        //  6. PcmTo512FrameAccumulator Mixed Block-DSP / Native-512 & EOS Flush Safety:
+        //     - TrueHD Atmos OAMD / DTS:X 7.1.4 EOS Flush under default diffuse-height / purist-510
+        //     - DTS:X F0-gate (bed DSP) -> Frame 1 unfolded (native 5.1.2) mid-frame transition
+        //     - Reverse native 5.1.2 -> bed DSP mid-frame fallback + Flush
+        // =========================================================================
+        public static void TestAccumulatorMixedNative512AndBlockDspTransitions()
+        {
+            foreach (string mode in new[] { "diffuse-height", "purist-510" })
+            {
+                // Case A: Pure native 5.1.2 (TrueHD Atmos / DTS:X) -> 1000 samples + Flush()
+                var acc = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, mode);
+                short[] native1000 = new short[1000 * 8];
+                for (int i = 0; i < 1000; i++)
+                {
+                    native1000[i * 8 + 0] = 3000;  // FL
+                    native1000[i * 8 + 4] = 9000;  // TFL (true 3D height!)
+                    native1000[i * 8 + 5] = -7000; // TFR
+                }
+                var emitted = new List<short[]>();
+                acc.PushNative512Shorts(native1000, 1000, frame => emitted.Add(frame.ToArray()));
+                Assert(emitted.Count == 1, $"[{mode}] Expected 1 full frame from 1000 native samples");
+                acc.Flush(frame => emitted.Add(frame.ToArray()));
+                Assert(emitted.Count == 2, $"[{mode}] Expected 2nd flushed frame from remaining 40 native samples");
+                short[] tail = emitted[1];
+                for (int i = 0; i < 40; i++)
+                {
+                    Assert(tail[i * 8 + 0] == 3000 && tail[i * 8 + 4] == 9000 && tail[i * 8 + 5] == -7000,
+                        $"[{mode}] EOS Flush corrupted/zeroed native 5.1.2 sample {i}: FL={tail[i * 8 + 0]} TFL={tail[i * 8 + 4]} TFR={tail[i * 8 + 5]}");
+                }
+                Assert(tail[40 * 8 + 0] == 0 && tail[40 * 8 + 4] == 0, $"[{mode}] Tail padding after sample 40 must be 0");
+
+                // Case B: DTS:X F0-gate (512 bed samples via PushInterleavedShorts) -> Frame 1 unfolded (512 native 5.1.2 samples)
+                acc.Reset();
+                emitted.Clear();
+                short[] bed512 = new short[512 * 8];
+                for (int i = 0; i < 512; i++)
+                {
+                    bed512[i * 8 + 0] = 5000; // FL
+                    bed512[i * 8 + 6] = 4000; // SL
+                }
+                short[] dtsx512 = new short[512 * 8];
+                for (int i = 0; i < 512; i++)
+                {
+                    dtsx512[i * 8 + 0] = 2500; // FL
+                    dtsx512[i * 8 + 4] = 8500; // TFL height
+                }
+                acc.PushInterleavedShorts(bed512, 512, frame => emitted.Add(frame.ToArray()));
+                Assert(emitted.Count == 0, $"[{mode}] 512 F0 samples should stay buffered");
+                acc.PushNative512Shorts(dtsx512, 512, frame => emitted.Add(frame.ToArray()));
+                Assert(emitted.Count == 1, $"[{mode}] 512 F0 + 512 F1 must emit 1 full 960-sample frame");
+                short[] mixed = emitted[0];
+                // First 512 samples MUST contain real F0 bed FL=5000 (ZERO silence dropout!)
+                Assert(mixed[0] == 5000 && mixed[255 * 8 + 0] == 5000 && mixed[511 * 8 + 0] == 5000,
+                    $"[{mode}] F0->F1 transition dropped bed samples in [0..512)! s0={mixed[0]} s255={mixed[255 * 8]} s511={mixed[511 * 8]}");
+                // Samples 512..959 MUST contain exact F1 unfolded DTS:X FL=2500, TFL=8500!
+                Assert(mixed[512 * 8 + 0] == 2500 && mixed[512 * 8 + 4] == 8500 && mixed[959 * 8 + 4] == 8500,
+                    $"[{mode}] F0->F1 transition corrupted F1 native samples in [512..960)! FL={mixed[512 * 8]} TFL={mixed[512 * 8 + 4]}");
+
+                // Case C: Reverse mid-frame fallback (64 native 5.1.2 samples -> 100 bed samples -> Flush)
+                acc.Reset();
+                emitted.Clear();
+                acc.PushNative512Shorts(dtsx512.AsSpan(0, 64 * 8), 64, frame => emitted.Add(frame.ToArray()));
+                acc.PushInterleavedShorts(bed512.AsSpan(0, 100 * 8), 100, frame => emitted.Add(frame.ToArray()));
+                acc.Flush(frame => emitted.Add(frame.ToArray()));
+                Assert(emitted.Count == 1, $"[{mode}] Reverse fallback Flush must emit 1 frame");
+                short[] rev = emitted[0];
+                Assert(rev[0] == 2500 && rev[0 * 8 + 4] == 8500 && rev[63 * 8 + 4] == 8500,
+                    $"[{mode}] Reverse fallback overwrote native 5.1.2 prefix [0..64)! s0.TFL={rev[4]} s63.TFL={rev[63 * 8 + 4]}");
+                Assert(rev[64 * 8 + 0] == 5000 && rev[163 * 8 + 0] == 5000,
+                    $"[{mode}] Reverse fallback dropped bed suffix [64..164)! s64.FL={rev[64 * 8]} s163.FL={rev[163 * 8]}");
+                Assert(rev[164 * 8 + 0] == 0, $"[{mode}] Padding after sample 164 must be 0");
+            }
+            Console.WriteLine("       -> PcmTo512FrameAccumulator mixed block-DSP / native-512 transitions & EOS Flush verified (0 silence dropouts, 0 dropped Atmos/DTS:X tails)");
         }
 
         private static byte[] BuildMinimalDtsMp4(byte[] sampleBytes, int repeatCount, int channels, int sampleRate)
@@ -1307,19 +1479,41 @@ namespace SpatialBridge.Tests
             public void Dispose() { }
         }
 
+        private sealed class FaultInjectingOpus512Encoder : IOpus512Encoder
+        {
+            private readonly OfflineSilenceOpus512Encoder _inner = new OfflineSilenceOpus512Encoder(640_000);
+            public bool ThrowNext { get; set; }
+            public int PreSkipSamples => _inner.PreSkipSamples;
+            public int BitrateBps => _inner.BitrateBps;
+            public string BackendName => "test-fault-injecting-opus";
+            public byte[][] EncodeFrame512(ReadOnlySpan<short> interleaved512)
+            {
+                if (ThrowNext)
+                {
+                    ThrowNext = false;
+                    throw new InvalidOperationException("injected-opus-encode-fault");
+                }
+                return _inner.EncodeFrame512(interleaved512);
+            }
+            public void Dispose() => _inner.Dispose();
+        }
+
         private sealed class SyntheticZeroBedDecoder : IAudioFrameDecoder
         {
             private readonly short[] _pcm;
+            private readonly bool _flushReturnsBufferedFrame;
+            private bool _hasBufferedForFlush;
             public string CodecName => "dts";
             public int SampleRate { get; }
             public int Channels { get; }
             public bool IsSynchronous => true;
             public string BackendName => "test-synthetic-dts-bed";
 
-            public SyntheticZeroBedDecoder(int ch, int rate)
+            public SyntheticZeroBedDecoder(int ch, int rate, bool flushReturnsBufferedFrame = false)
             {
                 Channels = ch;
                 SampleRate = rate;
+                _flushReturnsBufferedFrame = flushReturnsBufferedFrame;
                 _pcm = new short[512 * ch];
                 for (int i = 0; i < 512; i++)
                 {
@@ -1332,6 +1526,7 @@ namespace SpatialBridge.Tests
             {
                 channels = Channels;
                 sampleRate = SampleRate;
+                if (_flushReturnsBufferedFrame) _hasBufferedForFlush = true;
                 for (int i = 0; i < _pcm.Length; i++) pcmOut.Add(_pcm[i]);
             }
 
@@ -1339,6 +1534,11 @@ namespace SpatialBridge.Tests
             {
                 channels = Channels;
                 sampleRate = SampleRate;
+                if (_flushReturnsBufferedFrame && _hasBufferedForFlush)
+                {
+                    _hasBufferedForFlush = false;
+                    for (int i = 0; i < _pcm.Length; i++) pcmOut.Add(_pcm[i]);
+                }
             }
 
             public void Dispose() { }

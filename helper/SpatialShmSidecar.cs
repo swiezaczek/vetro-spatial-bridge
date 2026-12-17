@@ -88,6 +88,7 @@ namespace SpatialBridge
         private TrueHdOamd512Pipeline? _trueHdPipeline;
         private DtsX512Pipeline? _dtsPipeline;
         private IDisposable? _wmLease;
+        private bool _suppressNewWatermarkLease;
         private long _lastRequestActivityMs = long.MinValue;
         private int _dtsRxLen;
         private uint _lastStreamGen;
@@ -264,8 +265,11 @@ namespace SpatialBridge
                 var lease = Volatile.Read(ref _wmLease);
                 if (lease == null)
                 {
-                    Volatile.Write(ref _lastRequestActivityMs, _clockMs());
-                    Volatile.Write(ref _wmLease, _watermarkManager.AcquireLease(desiredWm));
+                    if (!_suppressNewWatermarkLease)
+                    {
+                        Volatile.Write(ref _lastRequestActivityMs, _clockMs());
+                        Volatile.Write(ref _wmLease, _watermarkManager.AcquireLease(desiredWm));
+                    }
                 }
                 else
                 {
@@ -348,6 +352,7 @@ namespace SpatialBridge
             }
 
             int safeBytes = (int)Math.Min(reqBytes, (uint)SpatialShmProtocol.MAX_REQ_PCM_BYTES);
+            bool isFlushDrain = (reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0;
             int respOffset = SpatialShmProtocol.OFF_RESP_BUF;
             int respCount = 0;
             int framesInThisReq = 0;
@@ -396,128 +401,136 @@ namespace SpatialBridge
                     Interlocked.Add(ref _totalTusOut, 1L);
                 }
 
-                if (inCodec == SpatialShmProtocol.CODEC_TRUEHD_ES)
+                try
                 {
-                    // Phase 2c (Arch C2): Raw TrueHD / TrueHD Atmos OAMD elementary stream
-                    if (safeBytes > 0)
+                    if (inCodec == SpatialShmProtocol.CODEC_TRUEHD_ES)
                     {
-                        ReadOnlySpan<byte> es = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, safeBytes);
-                        if (!_esDetectedTrue3d)
+                        // Phase 2c (Arch C2): Raw TrueHD / TrueHD Atmos OAMD elementary stream
+                        if (safeBytes > 0)
                         {
-                            var bs = AudioBitstreamInspector.Inspect("truehd", es);
-                            if (bs.AtmosDetected) _esDetectedTrue3d = true;
-                        }
-                        if (_trueHdPipeline == null)
-                        {
-                            _trueHdPipeline = new TrueHdOamd512Pipeline(_spatialTelemetry)
-                            {
-                                OnBeforeEmitPcm = _onEsFormatReady
-                            };
-                        }
-
-                        _trueHdPipeline.PushPacket(es, _accum, EmitEncodedFrame);
-                        if (_trueHdPipeline.HasDecodedHeader)
-                        {
-                            _curRate = (uint)_trueHdPipeline.SampleRate;
-                            _curChannels = (uint)Math.Clamp(_trueHdPipeline.Channels, 1, 8);
-                        }
-                        framesInThisReq = safeBytes;
-                        Interlocked.Add(ref _totalFramesIn, framesInThisReq);
-                    }
-                    if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
-                    {
-                        _accum.Flush(EmitEncodedFrame);
-                        ReleaseWatermarkLease();
-                    }
-                }
-                else if (inCodec == SpatialShmProtocol.CODEC_DTS_ES)
-                {
-                    // Phase 2c (Arch C2): Raw DTS / DTS-HD MA / DTS:X XLL-X & D0-D4 elementary stream
-                    if (safeBytes > 0)
-                    {
-                        ReadOnlySpan<byte> es = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, safeBytes);
-                        if (_dtsRxLen + safeBytes > _dtsRxBuf.Length)
-                        {
-                            // Keep trailing half of buffer on extreme overflow so sync recovery never stalls
-                            int drop = Math.Min(_dtsRxLen, (_dtsRxLen + safeBytes) - _dtsRxBuf.Length);
-                            int keep = _dtsRxLen - drop;
-                            if (keep > 0) Buffer.BlockCopy(_dtsRxBuf, drop, _dtsRxBuf, 0, keep);
-                            _dtsRxLen = keep;
-                        }
-                        es.CopyTo(_dtsRxBuf.AsSpan(_dtsRxLen, safeBytes));
-                        _dtsRxLen += safeBytes;
-
-                        int scanPos = 0;
-                        int lastConsumedEnd = 0;
-                        while (DtsSyncFramer.TryReadNextFrame(_dtsRxBuf.AsSpan(0, _dtsRxLen), scanPos, out DtsFrameSpan slice))
-                        {
-                            ReadOnlySpan<byte> au = _dtsRxBuf.AsSpan(slice.StartOffset, slice.TotalLength);
+                            ReadOnlySpan<byte> es = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, safeBytes);
                             if (!_esDetectedTrue3d)
                             {
-                                var bs = AudioBitstreamInspector.Inspect("dts", au);
-                                if (bs.DtsXDetected) _esDetectedTrue3d = true;
+                                var bs = AudioBitstreamInspector.Inspect("truehd", es);
+                                if (bs.AtmosDetected) _esDetectedTrue3d = true;
                             }
-                            if (_dtsPipeline == null)
+                            if (_trueHdPipeline == null)
                             {
-                                IAudioFrameDecoder bedDec = _dtsBedDecoderFactory != null
-                                    ? _dtsBedDecoderFactory((int)inCh, (int)inRate)
-                                    : AudioDecoderFactory.CreateForDtsBed((int)inCh, (int)inRate, null, _allowFfmpegCli);
-                                _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry)
+                                _trueHdPipeline = new TrueHdOamd512Pipeline(_spatialTelemetry)
                                 {
                                     OnBeforeEmitPcm = _onEsFormatReady
                                 };
                             }
 
-                            _dtsPipeline.PushPacket(au, _accum, EmitEncodedFrame);
-                            if (_dtsPipeline.HasDecodedBed)
+                            _trueHdPipeline.PushPacket(es, _accum, EmitEncodedFrame);
+                            if (_trueHdPipeline.HasDecodedHeader)
                             {
-                                _curRate = (uint)_dtsPipeline.BedSampleRate;
-                                _curChannels = (uint)Math.Clamp(_dtsPipeline.BedChannels, 1, 8);
+                                _curRate = (uint)_trueHdPipeline.SampleRate;
+                                _curChannels = (uint)Math.Clamp(_trueHdPipeline.Channels, 1, 8);
+                            }
+                            framesInThisReq = safeBytes;
+                            Interlocked.Add(ref _totalFramesIn, framesInThisReq);
+                        }
+                        if (isFlushDrain)
+                            _accum.Flush(EmitEncodedFrame);
+                    }
+                    else if (inCodec == SpatialShmProtocol.CODEC_DTS_ES)
+                    {
+                        // Phase 2c (Arch C2): Raw DTS / DTS-HD MA / DTS:X XLL-X & D0-D4 elementary stream
+                        if (safeBytes > 0)
+                        {
+                            ReadOnlySpan<byte> es = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, safeBytes);
+                            if (_dtsRxLen + safeBytes > _dtsRxBuf.Length)
+                            {
+                                // Keep trailing half of buffer on extreme overflow so sync recovery never stalls
+                                int drop = Math.Min(_dtsRxLen, (_dtsRxLen + safeBytes) - _dtsRxBuf.Length);
+                                int keep = _dtsRxLen - drop;
+                                if (keep > 0) Buffer.BlockCopy(_dtsRxBuf, drop, _dtsRxBuf, 0, keep);
+                                _dtsRxLen = keep;
+                            }
+                            es.CopyTo(_dtsRxBuf.AsSpan(_dtsRxLen, safeBytes));
+                            _dtsRxLen += safeBytes;
+
+                            int scanPos = 0;
+                            int lastConsumedEnd = 0;
+                            while (DtsSyncFramer.TryReadNextFrame(_dtsRxBuf.AsSpan(0, _dtsRxLen), scanPos, out DtsFrameSpan slice))
+                            {
+                                ReadOnlySpan<byte> au = _dtsRxBuf.AsSpan(slice.StartOffset, slice.TotalLength);
+                                if (!_esDetectedTrue3d)
+                                {
+                                    var bs = AudioBitstreamInspector.Inspect("dts", au);
+                                    if (bs.DtsXDetected) _esDetectedTrue3d = true;
+                                }
+                                if (_dtsPipeline == null)
+                                {
+                                    IAudioFrameDecoder bedDec = _dtsBedDecoderFactory != null
+                                        ? _dtsBedDecoderFactory((int)inCh, (int)inRate)
+                                        : AudioDecoderFactory.CreateForDtsBed((int)inCh, (int)inRate, null, _allowFfmpegCli);
+                                    _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry)
+                                    {
+                                        OnBeforeEmitPcm = _onEsFormatReady
+                                    };
+                                }
+
+                                _dtsPipeline.PushPacket(au, _accum, EmitEncodedFrame);
+                                if (_dtsPipeline.HasDecodedBed)
+                                {
+                                    _curRate = (uint)_dtsPipeline.BedSampleRate;
+                                    _curChannels = (uint)Math.Clamp(_dtsPipeline.BedChannels, 1, 8);
+                                }
+
+                                int nextOff = slice.StartOffset + slice.TotalLength;
+                                scanPos = nextOff;
+                                lastConsumedEnd = nextOff;
                             }
 
-                            int nextOff = slice.StartOffset + slice.TotalLength;
-                            scanPos = nextOff;
-                            lastConsumedEnd = nextOff;
-                        }
+                            if (lastConsumedEnd > 0)
+                            {
+                                int rem = _dtsRxLen - lastConsumedEnd;
+                                if (rem > 0) Buffer.BlockCopy(_dtsRxBuf, lastConsumedEnd, _dtsRxBuf, 0, rem);
+                                _dtsRxLen = rem;
+                            }
 
-                        if (lastConsumedEnd > 0)
+                            framesInThisReq = safeBytes;
+                            Interlocked.Add(ref _totalFramesIn, framesInThisReq);
+                        }
+                        if (isFlushDrain)
                         {
-                            int rem = _dtsRxLen - lastConsumedEnd;
-                            if (rem > 0) Buffer.BlockCopy(_dtsRxBuf, lastConsumedEnd, _dtsRxBuf, 0, rem);
-                            _dtsRxLen = rem;
+                            // Prevent buffering bed decoders (e.g. lavc dca) from acquiring a new ALSA WM lease
+                            // during a pure EOS drain after idle (avoiding a spurious 1 -> 0 -> 1 ALSA bounce).
+                            if (safeBytes == 0) _suppressNewWatermarkLease = true;
+                            _dtsPipeline?.Flush(_accum, EmitEncodedFrame);
+                            _accum.Flush(EmitEncodedFrame);
+                            _dtsRxLen = 0;
+                        }
+                    }
+                    else
+                    {
+                        // Phase 2b fallback: S16LE interleaved PCM slices
+                        int frameStride = (int)inCh * 2;
+                        int frames = frameStride > 0 ? safeBytes / frameStride : 0;
+                        bool use710 = _optInNative710 && inCh == 8;
+
+                        if (frames > 0)
+                        {
+                            SyncLayoutAndWatermark(use710);
+                            ReadOnlySpan<byte> pcmBytes = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, frames * frameStride);
+                            _accum.PushInterleavedBytes(pcmBytes, frames, 16, false, EmitEncodedFrame);
+                            framesInThisReq = frames;
+                            Interlocked.Add(ref _totalFramesIn, frames);
                         }
 
-                        framesInThisReq = safeBytes;
-                        Interlocked.Add(ref _totalFramesIn, framesInThisReq);
-                    }
-                    if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
-                    {
-                        _dtsPipeline?.Flush(_accum, EmitEncodedFrame);
-                        _accum.Flush(EmitEncodedFrame);
-                        ReleaseWatermarkLease();
+                        if (isFlushDrain)
+                            _accum.Flush(EmitEncodedFrame);
                     }
                 }
-                else
+                finally
                 {
-                    // Phase 2b fallback: S16LE interleaved PCM slices
-                    int frameStride = (int)inCh * 2;
-                    int frames = frameStride > 0 ? safeBytes / frameStride : 0;
-                    bool use710 = _optInNative710 && inCh == 8;
-
-                    if (frames > 0)
-                    {
-                        SyncLayoutAndWatermark(use710);
-                        ReadOnlySpan<byte> pcmBytes = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, frames * frameStride);
-                        _accum.PushInterleavedBytes(pcmBytes, frames, 16, false, EmitEncodedFrame);
-                        framesInThisReq = frames;
-                        Interlocked.Add(ref _totalFramesIn, frames);
-                    }
-
-                    if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
-                    {
-                        _accum.Flush(EmitEncodedFrame);
+                    _suppressNewWatermarkLease = false;
+                    if (isFlushDrain)
                         ReleaseWatermarkLease();
-                    }
+                    else
+                        Volatile.Write(ref _lastRequestActivityMs, _clockMs());
                 }
             }
 

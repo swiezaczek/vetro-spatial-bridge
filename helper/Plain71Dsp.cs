@@ -150,9 +150,12 @@ namespace SpatialBridge
             }
         }
 
-        public void Process960(short* src, short* dst, bool foldRears = true)
+        public void Process960(short* src, short* dst, bool foldRears = true) =>
+            ProcessSamples(src, dst, 960, foldRears);
+
+        public void ProcessSamples(short* src, short* dst, int sampleCount, bool foldRears = true)
         {
-            for (int i = 0; i < 960; i++)
+            for (int i = 0; i < sampleCount; i++)
             {
                 int s = i * 8;
                 dst[s + 0] = src[s + 0]; // FL
@@ -256,16 +259,21 @@ namespace SpatialBridge
             }
         }
 
-        public void Process960(short* src, short* dst, bool foldRears = true)
+        public void Process960(short* src, short* dst, bool foldRears = true) =>
+            ProcessSamples(src, dst, 960, foldRears);
+
+        public void ProcessSamples(short* src, short* dst, int sampleCount, bool foldRears = true)
         {
+            if (sampleCount <= 0) return;
             fixed (float* rL = _ringL, rR = _ringR, gL = _tapGainL, gR = _tapGainR)
             fixed (int* pL = _tapPosL, pR = _tapPosR)
             {
-                for (int blk = 0; blk < 4; blk++)
+                for (int i0 = 0; i0 < sampleCount; i0 += 240)
                 {
-                    int i0 = blk * 240;
+                    int blkLen = Math.Min(240, sampleCount - i0);
+                    int iEnd = i0 + blkLen;
                     float fcE = 0f, fmE = 0f, slE = 0f, srE = 0f, blE = 0f, brE = 0f;
-                    for (int i = i0; i < i0 + 240; i++)
+                    for (int i = i0; i < iEnd; i++)
                     {
                         int s = i * 8;
                         float fl = src[s + 0], fr = src[s + 1], fc = src[s + 2];
@@ -279,8 +287,11 @@ namespace SpatialBridge
                         brE += br * br;
                     }
 
-                    float surTot = slE + srE + blE + brE + 1f;
-                    float dlgRatio = (fcE + 0.5f * fmE) / (surTot + fcE + 0.5f * fmE + 1f);
+                    float blkScale = blkLen == 240 ? 1f : (240f / blkLen);
+                    float surTot = (slE + srE + blE + brE) * blkScale + 1f;
+                    float fcScaled = fcE * blkScale;
+                    float fmScaled = fmE * blkScale;
+                    float dlgRatio = (fcScaled + 0.5f * fmScaled) / (surTot + fcScaled + 0.5f * fmScaled + 1f);
                     float gDlg = MathF.Max(0.03f, 1f - 1.15f * dlgRatio);
                     float asym = MathF.Max(
                         MathF.Abs(blE - brE) / (blE + brE + 1f),
@@ -296,7 +307,7 @@ namespace SpatialBridge
                     _gate += (target < _gate ? 0.95f : 0.12f) * (target - _gate);
                     float curG = _gate;
 
-                    for (int i = i0; i < i0 + 240; i++)
+                    for (int i = i0; i < iEnd; i++)
                     {
                         int s = i * 8;
                         float fl = src[s + 0], fr = src[s + 1];

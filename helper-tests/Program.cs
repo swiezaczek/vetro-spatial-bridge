@@ -54,6 +54,7 @@ namespace SpatialBridge.Tests
             Run("V9 ALSA Watermark Guard: 0 writes by default, reversible 1->0->1 on native-710-iamf, exception & nested lease safety", Dts71Phase2cTests.TestV9AlsaWatermarkGuardReversibility);
             Run("V6 Phase 2c (Arch C2): 3 MMF/0 FFmpeg @0x0c5e50, slimmed cave, TrueHD Atmos OAMD & DTS:X 7.1.4 & Plain 7.1 sidecar unification", Dts71Phase2cTests.TestV6Phase2cArchC2AndSidecarUnification);
             Run("V9 Sidecar WM Lifecycle: EOS (FLAG_FLUSH_DRAIN) restore, 3s idle-after-stop restore & seamless PCM/DTS resume re-acquisition", Dts71Phase2cTests.TestSidecarWatermarkEosAndIdleLifecycle);
+            Run("V5a/V5b Accumulator Safety: mixed block-DSP / native-512 transitions (F0->F1, fallback) & Atmos/DTS:X EOS Flush", Dts71Phase2cTests.TestAccumulatorMixedNative512AndBlockDspTransitions);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
