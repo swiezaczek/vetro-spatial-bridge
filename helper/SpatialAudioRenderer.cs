@@ -341,12 +341,14 @@ namespace SpatialBridge
         public int Channels { get; private set; } = 8;
         public bool HasDecodedHeader => _lastChCount > 0;
         public bool Render714 { get; set; }
+        public bool ForceBedOnly { get; set; }
         public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
 
-        public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry, bool render714 = false)
+        public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry, bool render714 = false, bool forceBedOnly = false)
         {
             _telemetry = telemetry;
             Render714 = render714;
+            ForceBedOnly = forceBedOnly;
             _telemetry.BedDecoderArch = "managed-truehd";
             for (int i = 0; i < _pendingSubBlocks.Length; i++)
                 _pendingSubBlocks[i] = new PendingSubBlock();
@@ -417,7 +419,7 @@ namespace SpatialBridge
                         : $"TrueHD channel bed ({chCnt}ch @ {sr}Hz)";
                 }
 
-                if (_hasOamd)
+                if (_hasOamd && !ForceBedOnly)
                 {
                     OnBeforeEmitPcm?.Invoke(true, chCnt, sr);
                     RenderOamdFrame(nsamp, chCnt, sr, resampler, onFrame960);
@@ -883,6 +885,7 @@ namespace SpatialBridge
         public int BedSampleRate => _bedSampleRate;
         public bool HasDecodedBed => _bedFrameIndex > 0;
         public bool Render714 { get; set; }
+        public bool ForceBedOnly { get; set; }
         public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
         internal bool PhaseDesyncTripped => _phaseDesyncTripped;
 
@@ -890,12 +893,14 @@ namespace SpatialBridge
             IAudioFrameDecoder bedDecoder,
             bool enableDtsXObjects,
             SpatialTelemetryState telemetry,
-            bool render714 = false)
+            bool render714 = false,
+            bool forceBedOnly = false)
         {
             _bedDecoder = bedDecoder;
             _bedDecoder24 = bedDecoder as IAudioFrameDecoder24;
             _telemetry = telemetry;
             Render714 = render714;
+            ForceBedOnly = forceBedOnly;
             _xll = new BareXllChannelSetDecoder { EnableAlternateProfiles = enableDtsXObjects };
             _ring = new XllRingSlot?[RingSize];
             for (int c = 0; c < 8; c++) _bedPlanar[c] = new int[4096];
@@ -1185,7 +1190,7 @@ namespace SpatialBridge
                 bool bedLayoutOk = matched != null &&
                     ((_bedChannels == 8 && matched.Metadata.ReferenceCount == 8) ||
                      (_bedChannels == 6 && matched.Metadata.ReferenceCount == 6));
-                if (matched != null && matched.Valid && !f0Blocked && !_phaseDesyncTripped && bedLayoutOk &&
+                if (!ForceBedOnly && matched != null && matched.Valid && !f0Blocked && !_phaseDesyncTripped && bedLayoutOk &&
                     matched.FrameSamples == frameLen && !matched.FoldPlan.HasUnknown)
                 {
                     OnBeforeEmitPcm?.Invoke(true, _bedChannels, _bedSampleRate);

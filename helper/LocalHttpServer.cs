@@ -515,14 +515,23 @@ namespace SpatialBridge
             int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
             bool includeVideo = ParseQueryBool(req.Query, "video", _opts.IncludeTestVideo);
             bool chunkedMode = ParseQueryBool(req.Query, "stream", false);
+            string reqLayout = req.Query.TryGetValue("layout", out string? lq) && !string.IsNullOrWhiteSpace(lq)
+                ? lq.Trim().ToLowerInvariant()
+                : "5.1.2";
+            var layout = (reqLayout == "7.1.4" || reqLayout == "714")
+                ? Iamf512Builder.IamfLayoutKind.Layout714
+                : ((reqLayout == "7.1.0" || reqLayout == "710")
+                    ? Iamf512Builder.IamfLayoutKind.Layout710
+                    : Iamf512Builder.IamfLayoutKind.Layout512);
 
-            if (chunkedMode)
+            if (chunkedMode && layout == Iamf512Builder.IamfLayoutKind.Layout512)
             {
                 await StreamGeneratedFragmentsAsync(stream, req.Method == "HEAD", durSec, bitrateKbps, includeVideo, loop: false, ct);
                 return;
             }
 
-            string cacheKey = $"{durSec}:{bitrateKbps}:{(includeVideo ? 1 : 0)}";
+            string layoutTag = Iamf512Builder.LayoutToString(layout);
+            string cacheKey = $"{layoutTag}:{durSec}:{bitrateKbps}:{(includeVideo ? 1 : 0)}";
             byte[] clip;
             lock (_cacheLock)
             {
@@ -533,7 +542,7 @@ namespace SpatialBridge
                 else
                 {
                     using var enc = CreateEncoder(bitrateKbps);
-                    clip = GenerateFiniteTest512Fmp4(enc, durSec, includeVideo);
+                    clip = GenerateFiniteTest512Fmp4(enc, durSec, includeVideo, layout);
                     _cachedTestClip = clip;
                     _cachedTestKey = cacheKey;
                 }
@@ -551,13 +560,16 @@ namespace SpatialBridge
             }
 
             long sendLen = end - start + 1;
+            string layoutHdr = layout == Iamf512Builder.IamfLayoutKind.Layout714
+                ? "dual(stereo+5.1.2+7.1.4)"
+                : (layout == Iamf512Builder.IamfLayoutKind.Layout710 ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)");
             var sb = new StringBuilder(256);
             sb.Append(isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
             sb.Append("Content-Type: video/mp4\r\n");
             sb.Append("Accept-Ranges: bytes\r\n");
             sb.Append("Cache-Control: no-store\r\n");
             sb.Append("X-Spatial-Codec: IAMF_OPUS\r\n");
-            sb.Append("X-Spatial-Layout: dual(stereo+5.1.2)\r\n");
+            sb.Append($"X-Spatial-Layout: {layoutHdr}\r\n");
             if (isPartial)
                 sb.Append($"Content-Range: bytes {start}-{end}/{totalLen}\r\n");
             sb.Append($"Content-Length: {sendLen}\r\n");

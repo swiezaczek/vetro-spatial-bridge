@@ -181,7 +181,7 @@ namespace SpatialBridge
             bool wantAuto714 = RemuxOptions.NormalizeLayoutMode(opts.LayoutMode) == "auto-714";
             bool wantNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
             bool isTrue3dTrack = false;
-            if ((wantAuto714 || (wantNative710 && aud.Channels == 8)) && (canonicalAudio == "truehd" || canonicalAudio == "dts") && audSamples.Count > 0)
+            if ((wantAuto714 || (wantNative710 && aud.Channels == 8)) && (canonicalAudio == "truehd" || canonicalAudio == "mlp" || canonicalAudio == "dts") && audSamples.Count > 0)
             {
                 try
                 {
@@ -223,12 +223,12 @@ namespace SpatialBridge
             {
                 if (canonicalAudio == "truehd" || canonicalAudio == "mlp")
                 {
-                    thdPipeline = new TrueHdOamd512Pipeline(telemetry, render714: use714);
+                    thdPipeline = new TrueHdOamd512Pipeline(telemetry, render714: use714, forceBedOnly: useNative710);
                 }
                 else if (canonicalAudio == "dts")
                 {
                     var bedDec = AudioDecoderFactory.CreateForDtsBed(aud.Channels, aud.SampleRate, aud.ConfigPayload, opts.AllowFfmpegCli);
-                    dtsPipeline = new DtsX512Pipeline(bedDec, opts.EnableDtsXObjects, telemetry, render714: use714);
+                    dtsPipeline = new DtsX512Pipeline(bedDec, opts.EnableDtsXObjects, telemetry, render714: use714, forceBedOnly: useNative710);
                 }
                 else
                 {

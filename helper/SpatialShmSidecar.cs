@@ -273,9 +273,9 @@ namespace SpatialBridge
             _spatialTelemetry.SetLayout(Iamf512Builder.LayoutToString(targetLayout));
             bool is714 = targetLayout == Iamf512Builder.IamfLayoutKind.Layout714;
             bool is710 = targetLayout == Iamf512Builder.IamfLayoutKind.Layout710;
-            _accum.SetOutput714(is714);
             if (!is714)
                 _accum.SetUpmixMode(is710 ? "native-710-iamf" : _effective512Upmix);
+            _accum.SetOutput714(is714);
 
             if (is710)
             {

@@ -57,6 +57,7 @@ namespace SpatialBridge.Tests
             Run("V5a/V5b Accumulator Safety: mixed block-DSP / native-512 transitions (F0->F1, fallback) & Atmos/DTS:X EOS Flush", Dts71Phase2cTests.TestAccumulatorMixedNative512AndBlockDspTransitions);
             Run("Full 7.1.4 IAMF Opus: 03a verbatim OBUs, FFmpeg 9.0.1 -f iamf decode, discrete 4-height TFL/TFR/TBL/TBR & 0 B GC", Dts71Phase2cTests.TestFull714IamfAndDiscreteFourHeightsZeroGc);
             Run("Default plain71Mode=native-710-iamf ALSA-unavailable fallback -> V5b diffuse-height (0 ALSA writes) & layoutMode compat", Dts71Phase2cTests.TestAlsaUnavailableFallbackAndLayoutModeCompat);
+            Run("7.1.4 Hardening: >512KiB 4K IDR MKV peek, BlockGroup probe, 12-ch accumulator safety, ForceBedOnly & 896kbps scaling", Dts71Phase2cTests.Test714HardeningRegressions);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;

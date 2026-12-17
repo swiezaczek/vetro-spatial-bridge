@@ -55,9 +55,10 @@ namespace SpatialBridge
         public static readonly byte[] IdentityMapping714 = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 
         private const string LogicalLibName = "opus";
-        private static readonly object ResolveLock = new object();
-        private static bool _resolverInstalled;
         private static string? _resolvedPath;
+
+        public static int ComputeBitrate714Bps(int bitrate512Bps) =>
+            Math.Clamp((int)((long)bitrate512Bps * Streams714 / Streams512), 256_000, 1_280_000);
 
         internal sealed class OpusMSEncoderHandle : SafeHandleZeroOrMinusOneIsInvalid
         {
@@ -293,7 +294,7 @@ namespace SpatialBridge
                     h.Dispose();
                     throw new InvalidOperationException($"opus_multistream_encoder_create(7.1.4) failed with error {err}");
                 }
-                ConfigureEncoder(h, BitrateBps, _complexity);
+                ConfigureEncoder(h, ComputeBitrate714Bps(BitrateBps), _complexity);
                 _handle714 = h;
                 return h;
             }

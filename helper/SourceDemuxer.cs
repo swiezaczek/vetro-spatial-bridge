@@ -806,25 +806,46 @@ namespace SpatialBridge
             double durSec = scan.DurationTicks > 0 ? (scan.DurationTicks * scan.TimestampScaleNs) / 1_000_000_000.0 : 0.0;
             string? canonicalAudio = audioTrack != null ? AudioDecoderFactory.NormalizeCodecName(audioTrack.CodecId) : null;
 
-            // Peek first audio block in first cluster to detect TrueHD Atmos / DTS-HD MA / DTS:X bitstream signatures
+            // Peek up to 8 audio frames in first cluster (SimpleBlock 0xA3 & BlockGroup 0xA0)
+            // without allocating multi-MB video IDR keyframes, detecting TrueHD Atmos / DTS-HD MA / DTS:X.
             BitstreamMetadata bsMeta = new BitstreamMetadata(false, false, false, false);
             if (audioTrack != null && canonicalAudio != null && scan.FirstClusterFileOffset >= 0)
             {
                 try
                 {
-                    int peekRead = 0;
-                    while (peekRead < 24 && TryReadElementHeader(s, out uint cid, out ulong csz))
+                    int elemRead = 0;
+                    int audioChecked = 0;
+                    while (elemRead < 256 && audioChecked < 8 && TryReadElementHeader(s, out uint cid, out ulong csz))
                     {
+                        elemRead++;
                         if (cid == 0x1F43B675) break;
-                        if (cid == 0xA3 && csz < 4 * 1024 * 1024)
+                        if (cid == 0xA3 && csz < 16 * 1024 * 1024)
                         {
-                            byte[] blk = ReadElementPayload(s, csz, 4 * 1024 * 1024);
-                            peekRead++;
-                            if (TryUnpackFirstFrameForTrack(blk, audioTrack, out byte[]? frame) && frame != null)
+                            if (TryPeekSimpleBlockForTrack(s, csz, audioTrack, out byte[]? frame) && frame != null)
                             {
-                                bsMeta = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
-                                break;
+                                audioChecked++;
+                                var cand = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
+                                bsMeta = MergeBitstreamMetadata(bsMeta, cand);
+                                if (bsMeta.AtmosDetected || bsMeta.DtsXDetected) break;
                             }
+                        }
+                        else if (cid == 0xA0 && csz < 4 * 1024 * 1024)
+                        {
+                            byte[] grp = ReadElementPayload(s, csz, 4 * 1024 * 1024);
+                            int gp = 0;
+                            while (gp < grp.Length && audioChecked < 8 && !(bsMeta.AtmosDetected || bsMeta.DtsXDetected))
+                            {
+                                if (!TryReadElementHeaderSpan(grp, ref gp, out uint gid, out ulong gsz)) break;
+                                if (gid == 0xA1 && gp + (int)gsz <= grp.Length &&
+                                    TryUnpackFirstFrameForTrack(grp.AsSpan(gp, (int)gsz), audioTrack, out byte[]? frame) && frame != null)
+                                {
+                                    audioChecked++;
+                                    var cand = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
+                                    bsMeta = MergeBitstreamMetadata(bsMeta, cand);
+                                }
+                                gp += (int)gsz;
+                            }
+                            if (bsMeta.AtmosDetected || bsMeta.DtsXDetected) break;
                         }
                         else if (csz == ulong.MaxValue) break;
                         else SkipBytes(s, (long)csz);
@@ -949,7 +970,7 @@ namespace SpatialBridge
                 bool wantAuto714 = RemuxOptions.NormalizeLayoutMode(opts.LayoutMode) == "auto-714";
                 bool wantNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
                 bool isTrue3dTrack = false;
-                if ((wantAuto714 || (wantNative710 && audioTrack.Channels == 8)) && (canonicalAudio == "truehd" || canonicalAudio == "dts") && scan.FirstClusterFileOffset >= 0 && source.SupportsRange)
+                if ((wantAuto714 || (wantNative710 && audioTrack.Channels == 8)) && (canonicalAudio == "truehd" || canonicalAudio == "mlp" || canonicalAudio == "dts") && scan.FirstClusterFileOffset >= 0 && source.SupportsRange)
                 {
                     long savedSinglePassPos = (singlePassStream != null && singlePassStream.CanSeek) ? singlePassStream.Position : -1;
                     try
@@ -965,10 +986,9 @@ namespace SpatialBridge
                             {
                                 elemRead++;
                                 if (cid == 0x1F43B675) break;
-                                if (cid == 0xA3 && csz < 4 * 1024 * 1024)
+                                if (cid == 0xA3 && csz < 16 * 1024 * 1024)
                                 {
-                                    byte[] blk = ReadElementPayload(ps, csz, 4 * 1024 * 1024);
-                                    if (TryUnpackFirstFrameForTrack(blk, audioTrack, out byte[]? frame) && frame != null)
+                                    if (TryPeekSimpleBlockForTrack(ps, csz, audioTrack, out byte[]? frame) && frame != null)
                                     {
                                         audioFramesChecked++;
                                         var bs = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
@@ -999,12 +1019,19 @@ namespace SpatialBridge
 
                         if (peekRead > 0)
                         {
-                            using var peekMs = new MemoryStream(peekBuf, 0, peekRead, writable: false);
-                            ScanClusterPeek(peekMs);
+                            try
+                            {
+                                using var peekMs = new MemoryStream(peekBuf, 0, peekRead, writable: false);
+                                ScanClusterPeek(peekMs);
+                            }
+                            catch (InvalidDataException)
+                            {
+                                // 512 KiB peek buffer truncated mid-block (e.g. >512 KiB 4K HEVC IDR keyframe); fall through to streaming peek
+                            }
                         }
                         if (audioFramesChecked == 0 && peekRead == peekBuf.Length)
                         {
-                            // Fallback only if first video keyframe exceeded 512 KiB before first audio block
+                            // Fallback when first 4K video keyframe exceeded 512 KiB before first audio block
                             using var peekStream = source.OpenStreamAt(scan.FirstClusterFileOffset);
                             ScanClusterPeek(peekStream);
                         }
@@ -1029,7 +1056,7 @@ namespace SpatialBridge
                 {
                     if (canonicalAudio == "truehd" || canonicalAudio == "mlp")
                     {
-                        thdPipeline = new TrueHdOamd512Pipeline(telemetry, render714: use714);
+                        thdPipeline = new TrueHdOamd512Pipeline(telemetry, render714: use714, forceBedOnly: useNative710);
                     }
                     else if (canonicalAudio == "dts")
                     {
@@ -1038,7 +1065,7 @@ namespace SpatialBridge
                             (int)Math.Round(audioTrack.SamplingFrequency),
                             audioTrack.CodecPrivate,
                             opts.AllowFfmpegCli);
-                        dtsPipeline = new DtsX512Pipeline(bedDec, opts.EnableDtsXObjects, telemetry, render714: use714);
+                        dtsPipeline = new DtsX512Pipeline(bedDec, opts.EnableDtsXObjects, telemetry, render714: use714, forceBedOnly: useNative710);
                     }
                     else
                     {
@@ -1332,6 +1359,71 @@ namespace SpatialBridge
             }
         }
 
+        private static BitstreamMetadata MergeBitstreamMetadata(BitstreamMetadata a, BitstreamMetadata b) =>
+            new BitstreamMetadata(
+                AtmosDetected: a.AtmosDetected || b.AtmosDetected,
+                DtsHdMaDetected: a.DtsHdMaDetected || b.DtsHdMaDetected,
+                DtsXDetected: a.DtsXDetected || b.DtsXDetected,
+                Eac3Detected: a.Eac3Detected || b.Eac3Detected,
+                DtsXProfile: b.DtsXProfile ?? a.DtsXProfile);
+
+        /// <summary>
+        /// Reads only the TrackNumber VINT of an MKV SimpleBlock (0xA3) before deciding whether to skip
+        /// (avoiding multi-MB RAM allocations for 4K video IDR keyframes during audio bitstream peeking).
+        /// </summary>
+        private static bool TryPeekSimpleBlockForTrack(Stream s, ulong blockSize, MkvTrackInfo track, out byte[]? frame)
+        {
+            frame = null;
+            if (blockSize < 4 || blockSize > 16 * 1024 * 1024)
+            {
+                if (blockSize > 0 && blockSize != ulong.MaxValue) SkipBytes(s, (long)blockSize);
+                return false;
+            }
+            int b0 = s.ReadByte();
+            if (b0 < 0) throw new InvalidDataException("Truncated EBML SimpleBlock.");
+            int vlen = VintLength((byte)b0);
+            if (vlen < 1 || vlen > 8 || (ulong)vlen + 3 > blockSize)
+            {
+                SkipBytes(s, (long)blockSize - 1);
+                return false;
+            }
+            Span<byte> hdr = stackalloc byte[8];
+            hdr[0] = (byte)b0;
+            if (vlen > 1)
+            {
+                int got = 0;
+                while (got < vlen - 1)
+                {
+                    int r = s.ReadByte();
+                    if (r < 0) throw new InvalidDataException("Truncated EBML SimpleBlock track VINT.");
+                    hdr[1 + got] = (byte)r;
+                    got++;
+                }
+            }
+            int bp = 0;
+            if (!TryReadVintSpan(hdr.Slice(0, vlen), ref bp, out ulong trackNum))
+            {
+                SkipBytes(s, (long)blockSize - vlen);
+                return false;
+            }
+            if (trackNum != track.TrackNumber)
+            {
+                SkipBytes(s, (long)blockSize - vlen);
+                return false;
+            }
+            if (blockSize > 4 * 1024 * 1024)
+            {
+                SkipBytes(s, (long)blockSize - vlen);
+                return false;
+            }
+            byte[] blk = new byte[(int)blockSize];
+            hdr.Slice(0, vlen).CopyTo(blk);
+            int rem = blk.Length - vlen;
+            if (rem > 0 && ReadExact(s, blk, vlen, rem) < rem)
+                throw new InvalidDataException("Truncated EBML SimpleBlock payload.");
+            return TryUnpackFirstFrameForTrack(blk, track, out frame);
+        }
+
         private static bool TryUnpackFirstFrameForTrack(ReadOnlySpan<byte> blockData, MkvTrackInfo track, out byte[]? frame)
         {
             frame = null;
@@ -1591,6 +1683,7 @@ namespace SpatialBridge
                     }
                     else
                     {
+                        bool dstIs710 = _upmixMode == "native-710-iamf";
                         for (int i = 0; i < _outPos; i++)
                         {
                             int s = i * 12, d = i * 8;
@@ -1598,8 +1691,8 @@ namespace SpatialBridge
                             _outFrame[d + 1] = _outFrame714[s + 1];
                             _outFrame[d + 2] = _outFrame714[s + 2];
                             _outFrame[d + 3] = _outFrame714[s + 3];
-                            _outFrame[d + 4] = _outFrame714[s + 6];
-                            _outFrame[d + 5] = _outFrame714[s + 7];
+                            _outFrame[d + 4] = dstIs710 ? _outFrame714[s + 4] : _outFrame714[s + 6];
+                            _outFrame[d + 5] = dstIs710 ? _outFrame714[s + 5] : _outFrame714[s + 7];
                             _outFrame[d + 6] = _outFrame714[s + 10];
                             _outFrame[d + 7] = _outFrame714[s + 11];
                         }
@@ -1644,7 +1737,7 @@ namespace SpatialBridge
 
             public void PushInterleavedBytes(ReadOnlySpan<byte> bytes, int frames, int bitsPerSample, bool isFloat, Frame960Callback onFrame960)
             {
-                Span<short> srcSample = stackalloc short[8];
+                Span<short> srcSample = stackalloc short[12];
                 int bps = bitsPerSample / 8;
                 int stride = _srcChannels * bps;
                 if (_srcRate == 48000)
@@ -1674,7 +1767,7 @@ namespace SpatialBridge
 
             public void PushInterleavedShorts(ReadOnlySpan<short> pcm, int frames, Frame960Callback onFrame960)
             {
-                Span<short> srcSample = stackalloc short[8];
+                Span<short> srcSample = stackalloc short[12];
                 if (_srcRate == 48000)
                 {
                     for (int f = 0; f < frames; f++)
@@ -1861,14 +1954,14 @@ namespace SpatialBridge
                     int d12 = _outPos * 12;
                     _outFrame714[d12 + 0] = _srcChannels >= 2 ? src[0] : (short)0;
                     _outFrame714[d12 + 1] = _srcChannels >= 2 ? src[1] : (short)0;
-                    _outFrame714[d12 + 2] = _srcChannels == 8 ? src[6] : (_srcChannels >= 6 ? src[4] : (short)0);
-                    _outFrame714[d12 + 3] = _srcChannels == 8 ? src[7] : (_srcChannels >= 6 ? src[5] : (short)0);
-                    _outFrame714[d12 + 4] = _srcChannels == 8 ? src[4] : (short)0;
-                    _outFrame714[d12 + 5] = _srcChannels == 8 ? src[5] : (short)0;
-                    _outFrame714[d12 + 6] = 0;
-                    _outFrame714[d12 + 7] = 0;
-                    _outFrame714[d12 + 8] = 0;
-                    _outFrame714[d12 + 9] = 0;
+                    _outFrame714[d12 + 2] = _srcChannels >= 8 ? src[6] : (_srcChannels >= 6 ? src[4] : (short)0);
+                    _outFrame714[d12 + 3] = _srcChannels >= 8 ? src[7] : (_srcChannels >= 6 ? src[5] : (short)0);
+                    _outFrame714[d12 + 4] = _srcChannels >= 8 ? src[4] : (short)0;
+                    _outFrame714[d12 + 5] = _srcChannels >= 8 ? src[5] : (short)0;
+                    _outFrame714[d12 + 6] = _srcChannels >= 12 ? src[8] : (short)0;
+                    _outFrame714[d12 + 7] = _srcChannels >= 12 ? src[9] : (short)0;
+                    _outFrame714[d12 + 8] = _srcChannels >= 12 ? src[10] : (short)0;
+                    _outFrame714[d12 + 9] = _srcChannels >= 12 ? src[11] : (short)0;
                     _outFrame714[d12 + 10] = _srcChannels == 1 ? src[0] : (_srcChannels >= 6 ? src[2] : (short)0);
                     _outFrame714[d12 + 11] = _srcChannels >= 6 ? src[3] : (short)0;
                     _outPos++;

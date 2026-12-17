@@ -1794,6 +1794,172 @@ namespace SpatialBridge.Tests
             Console.WriteLine("       -> ALSA-unavailable fallback (native-710-iamf -> V5b 5.1.2, 0 writes) & layoutMode=dual-512-stereo backward compat PASS");
         }
 
+        public static void Test714HardeningRegressions()
+        {
+            // 1. PcmTo512FrameAccumulator 12-ch safety (no IndexOutOfRangeException on stackalloc short[12])
+            //    + SetOutput714(false) preserves BL/BR when switching to native-710-iamf vs TFL/TFR for 5.1.2.
+            var acc12 = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 12, 0, "diffuse-height");
+            acc12.SetOutput714(true);
+            short[] pcm12 = new short[960 * 12];
+            for (int f = 0; f < 960; f++)
+            {
+                pcm12[f * 12 + 0] = 1000;  // FL
+                pcm12[f * 12 + 4] = 4000;  // BL
+                pcm12[f * 12 + 6] = 6000;  // SL
+                pcm12[f * 12 + 8] = 8000;  // TFL
+                pcm12[f * 12 + 10] = 10000; // TBL
+            }
+            int emitted12 = 0;
+            short gotFl = 0, gotBl = 0, gotSl = 0, gotTfl = 0, gotTbl = 0;
+            acc12.PushInterleavedShorts(pcm12, 960, fr =>
+            {
+                emitted12++;
+                gotFl = fr[0]; gotSl = fr[2]; gotBl = fr[4]; gotTfl = fr[6]; gotTbl = fr[8];
+            });
+            Assert(emitted12 == 1 && gotFl == 1000 && gotSl == 6000 && gotBl == 4000 && gotTfl == 8000 && gotTbl == 10000,
+                $"12-ch PushInterleavedShorts failed: em={emitted12} FL={gotFl} SL={gotSl} BL={gotBl} TFL={gotTfl} TBL={gotTbl}");
+
+            // Partial 7.1.4 -> 7.1.0 transition must copy BL/BR (not TFL/TFR!) into ch[4..5]
+            var accTrans = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 12, 0, "diffuse-height");
+            accTrans.SetOutput714(true);
+            short[] partial714 = new short[100 * 12];
+            for (int f = 0; f < 100; f++)
+            {
+                partial714[f * 12 + 4] = 7777; // BL
+                partial714[f * 12 + 5] = 8888; // BR
+                partial714[f * 12 + 6] = 1111; // TFL
+                partial714[f * 12 + 7] = 2222; // TFR
+            }
+            accTrans.PushNative714Shorts(partial714, 100, _ => { });
+            accTrans.SetUpmixMode("native-710-iamf");
+            accTrans.SetOutput714(false);
+            short trCh4 = 0, trCh5 = 0;
+            accTrans.Flush(fr => { trCh4 = fr[4]; trCh5 = fr[5]; });
+            Assert(trCh4 == 7777 && trCh5 == 8888, $"7.1.4->7.1.0 transition must preserve BL/BR (7777/8888), got {trCh4}/{trCh5}");
+
+            // 2. NativeOpus 7.1.4 proportional bitrate scaling (matches 03a 7x128k = 896k at 640k default)
+            Assert(NativeOpus.ComputeBitrate714Bps(640_000) == 896_000, "640k 5.1.2 -> 896k 7.1.4");
+            Assert(NativeOpus.ComputeBitrate714Bps(192_000) == 268_800, "192k 5.1.2 -> 268.8k 7.1.4");
+            Assert(NativeOpus.ComputeBitrate714Bps(1_024_000) == 1_280_000, "1024k 5.1.2 -> capped 1280k 7.1.4");
+
+            // 3. 4K >512 KiB video IDR keyframe BEFORE first TrueHD Atmos block in MKV:
+            //    RemuxMkv MUST survive 512 KiB peek truncation, detect Atmos, and output 7.1.4 (NOT fall into 7.1.0!)
+            //    AND ProbeMkv MUST detect Atmos inside BlockGroup (0xA0) too!
+            string thdPath = @"E:\tmp\phase0_probe\truehd_atmos.thd";
+            if (File.Exists(thdPath))
+            {
+                byte[] rawThd = File.ReadAllBytes(thdPath);
+                int thdChunk = Math.Min(rawThd.Length, 48 * 1024);
+                byte[] big4kMkv = BuildSynthetic4kMkvWithLargeVideoKeyframe(640 * 1024, rawThd.AsSpan(0, thdChunk), useBlockGroup: false);
+                var okAlsa = new MockAlsaBackend { Value = 1 };
+                var wmMgr = new AlsaWatermarkManager(okAlsa);
+                using var msIn = new MemoryStream(big4kMkv);
+                using var src = new StreamRangeSource(msIn);
+                var probe = SourceRemuxer.ProbeSource(src);
+                Assert(probe.Ok && probe.AtmosDetected, $"ProbeMkv must detect Atmos after 640 KiB 4K video IDR: ok={probe.Ok} atmos={probe.AtmosDetected}");
+
+                using var enc = new OfflineSilenceOpus512Encoder(640_000);
+                using var msOut = new MemoryStream();
+                var telem = new SpatialTelemetryState();
+                var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, msOut, enc, new RemuxOptions
+                {
+                    LayoutMode = "auto-714",
+                    Plain71Mode = "native-710-iamf",
+                    Telemetry = telem,
+                    WatermarkManager = wmMgr
+                });
+                var val = Fmp4Muxer.ValidateFmp4(msOut.ToArray());
+                Assert(summary.Ok && val.Ok && val.Iacb != null && val.Iacb.LoudspeakerLayout == Iamf512Builder.LoudspeakerLayout714 && val.Iacb.Substreams == 7,
+                    $"4K >512 KiB keyframe MKV MUST remux to 7.1.4 (not 7.1.0/5.1.2): layout={val.Iacb?.LoudspeakerLayout} subs={val.Iacb?.Substreams} active={telem.ActiveLayout}");
+                Assert(okAlsa.Writes.Count == 0 && okAlsa.Value == 1, "Atmos 7.1.4 remux must NOT toggle WM=0");
+
+                // Also verify ProbeMkv detects Atmos inside MKV BlockGroup (0xA0)
+                byte[] bgMkv = BuildSynthetic4kMkvWithLargeVideoKeyframe(1024, rawThd.AsSpan(0, 8192), useBlockGroup: true);
+                using var bgIn = new MemoryStream(bgMkv);
+                using var bgSrc = new StreamRangeSource(bgIn);
+                var bgProbe = SourceRemuxer.ProbeSource(bgSrc);
+                Assert(bgProbe.Ok && bgProbe.AtmosDetected, "ProbeMkv must detect Atmos inside BlockGroup (0xA0)");
+
+                // 4. ForceBedOnly guard on TrueHdOamd512Pipeline (prevents dumping 5.1.2 heights into a 7.1.0 container)
+                var bedTel = new SpatialTelemetryState();
+                using var thdBedOnly = new TrueHdOamd512Pipeline(bedTel, render714: false, forceBedOnly: true);
+                var acc710 = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, "native-710-iamf");
+                int bedFrames = 0;
+                thdBedOnly.PushPacket(rawThd.AsSpan(0, thdChunk), acc710, _ => bedFrames++);
+                Assert(bedFrames > 0 && bedTel.ActiveMode == SpatialModes.BedUpmix,
+                    $"ForceBedOnly must stay in BedUpmix for 7.1.0 safety: frames={bedFrames} mode={bedTel.ActiveMode}");
+            }
+
+            Console.WriteLine("       -> 7.1.4 hardening PASS: >512KiB 4K IDR peek -> 7.1.4, BlockGroup probe, 12ch accumulator, ForceBedOnly & 896kbps scaling");
+        }
+
+        private static byte[] BuildSynthetic4kMkvWithLargeVideoKeyframe(int videoKeyframeBytes, ReadOnlySpan<byte> trueHdBytes, bool useBlockGroup)
+        {
+            static byte[] VintSize(int len)
+            {
+                if (len < 0x7F) return new[] { (byte)(0x80 | len) };
+                if (len < 0x3FFF) return new[] { (byte)(0x40 | (len >> 8)), (byte)(len & 0xFF) };
+                if (len < 0x1FFFFF) return new[] { (byte)(0x20 | (len >> 16)), (byte)((len >> 8) & 0xFF), (byte)(len & 0xFF) };
+                return new[] { (byte)(0x10 | (len >> 24)), (byte)((len >> 16) & 0xFF), (byte)((len >> 8) & 0xFF), (byte)(len & 0xFF) };
+            }
+            static byte[] Elem(uint id, byte[] payload)
+            {
+                var idBytes = new List<byte>(4);
+                if (id > 0xFFFFFF) idBytes.Add((byte)(id >> 24));
+                if (id > 0xFFFF) idBytes.Add((byte)((id >> 16) & 0xFF));
+                if (id > 0xFF) idBytes.Add((byte)((id >> 8) & 0xFF));
+                idBytes.Add((byte)(id & 0xFF));
+                byte[] sz = VintSize(payload.Length);
+                byte[] res = new byte[idBytes.Count + sz.Length + payload.Length];
+                idBytes.CopyTo(res, 0);
+                Buffer.BlockCopy(sz, 0, res, idBytes.Count, sz.Length);
+                Buffer.BlockCopy(payload, 0, res, idBytes.Count + sz.Length, payload.Length);
+                return res;
+            }
+            static byte[] Concat(params byte[][] arrs)
+            {
+                int total = arrs.Sum(a => a.Length);
+                byte[] res = new byte[total];
+                int p = 0;
+                foreach (var a in arrs) { Buffer.BlockCopy(a, 0, res, p, a.Length); p += a.Length; }
+                return res;
+            }
+
+            byte[] ebml = Elem(0x1A45DFA3, Elem(0x4282, Encoding.ASCII.GetBytes("matroska")));
+            byte[] info = Elem(0x1549A966, Elem(0x2AD7B1, new byte[] { 0x0F, 0x42, 0x40 })); // 1,000,000 ns
+            byte[] avcC = { 0x01, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0xC0, 0x1E, 0x01, 0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80 };
+            byte[] vTrack = Elem(0xAE, Concat(
+                Elem(0xD7, new byte[] { 1 }),
+                Elem(0x83, new byte[] { 1 }),
+                Elem(0x86, Encoding.ASCII.GetBytes("V_MPEG4/ISO/AVC")),
+                Elem(0x63A2, avcC),
+                Elem(0xE0, Concat(Elem(0xB0, new byte[] { 0x07, 0x80 }), Elem(0xBA, new byte[] { 0x04, 0x38 })))));
+            byte[] srFloat = BitConverter.GetBytes(48000.0f);
+            if (BitConverter.IsLittleEndian) Array.Reverse(srFloat);
+            byte[] aTrack = Elem(0xAE, Concat(
+                Elem(0xD7, new byte[] { 2 }),
+                Elem(0x83, new byte[] { 2 }),
+                Elem(0x86, Encoding.ASCII.GetBytes("A_TRUEHD")),
+                Elem(0xE1, Concat(Elem(0x9F, new byte[] { 8 }), Elem(0xB5, srFloat)))));
+            byte[] tracks = Elem(0x1654AE6B, Concat(vTrack, aTrack));
+
+            // Large 4K video SimpleBlock (track 1, keyframe)
+            byte[] vidBlk = new byte[4 + videoKeyframeBytes];
+            vidBlk[0] = 0x81; vidBlk[1] = 0; vidBlk[2] = 0; vidBlk[3] = 0x80;
+            BinaryPrimitives.WriteUInt32BigEndian(vidBlk.AsSpan(4, 4), (uint)(videoKeyframeBytes - 4));
+            vidBlk[8] = 0x65; // IDR NALU
+
+            // TrueHD Atmos audio block(s) (track 2)
+            byte[] audBlk = new byte[4 + trueHdBytes.Length];
+            audBlk[0] = 0x82; audBlk[1] = 0; audBlk[2] = 0; audBlk[3] = 0x80;
+            trueHdBytes.CopyTo(audBlk.AsSpan(4));
+            byte[] audElem = useBlockGroup ? Elem(0xA0, Elem(0xA1, audBlk)) : Elem(0xA3, audBlk);
+
+            byte[] cluster = Elem(0x1F43B675, Concat(Elem(0xE7, new byte[] { 0 }), Elem(0xA3, vidBlk), audElem));
+            byte[] seg = Elem(0x18538067, Concat(info, tracks, cluster));
+            return Concat(ebml, seg);
+        }
+
         private static byte[] BuildMinimalDtsMp4(byte[] sampleBytes, int repeatCount, int channels, int sampleRate)
         {
             static byte[] Box(string fourCc, byte[] payload)
