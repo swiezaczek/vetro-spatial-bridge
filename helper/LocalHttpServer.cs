@@ -20,7 +20,8 @@ namespace SpatialBridge
         public int BitrateKbps { get; set; } = 640;
         public int TestDurationSec { get; set; } = 18;
         public bool IncludeTestVideo { get; set; } = true;
-        public string UpmixMode { get; set; } = "elevate-surrounds";
+        public string UpmixMode { get; set; } = "diffuse-height";
+        public string Plain71Mode { get; set; } = "diffuse-height";
         public string? StatusFilePath { get; set; }
         public string? LogFilePath { get; set; }
         public bool AllowOfflineSilenceStub { get; set; } = false;
@@ -28,7 +29,7 @@ namespace SpatialBridge
         public bool EnableDtsXObjects { get; set; } = false;
         public bool SystemWideMode { get; set; } = false;
         public bool SystemWideAllSw { get; set; } = false;
-        public string SystemWidePatchProfile { get; set; } = "full";
+        public string SystemWidePatchProfile { get; set; } = "phase2c";
     }
 
     /// <summary>
@@ -160,7 +161,7 @@ namespace SpatialBridge
             TouchActivity();
             if (!string.IsNullOrWhiteSpace(_opts.LogFilePath))
                 HelperLogger.Configure(_opts.LogFilePath);
-            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} profile={SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile)} bitrate={_opts.BitrateKbps} upmix={_opts.UpmixMode} allSw={_opts.SystemWideAllSw}");
+            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} profile={SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile)} bitrate={_opts.BitrateKbps} upmix={_opts.UpmixMode} plain71={_opts.Plain71Mode} allSw={_opts.SystemWideAllSw}");
 
             Task? systemWideWatcher = null;
             if (_opts.SystemWideMode)
@@ -209,7 +210,15 @@ namespace SpatialBridge
             try
             {
                 var enc = CreateEncoder(_opts.BitrateKbps);
-                _sidecar = new SpatialShmSidecar(enc, _opts.BitrateKbps, _opts.UpmixMode, ownsEncoder: true);
+                _sidecar = new SpatialShmSidecar(
+                    enc,
+                    _opts.BitrateKbps,
+                    _opts.UpmixMode,
+                    ownsEncoder: true,
+                    plain71Mode: _opts.Plain71Mode,
+                    enableDtsXObjects: _opts.EnableDtsXObjects,
+                    allowFfmpegCli: _opts.AllowFfmpegCli,
+                    watermarkManager: AlsaWatermarkManager.Default);
                 if (Compat.IsLinux())
                 {
                     _sidecar.StartLinuxWorker(SpatialShmProtocol.DefaultShmPath);
@@ -255,16 +264,17 @@ namespace SpatialBridge
                     long nowMs = Compat.MonotonicMs();
                     if (_lastPatchedMusePid > 0 && pid != _lastPatchedMusePid)
                     {
-                        HelperLogger.Warn($"muse-server PID changed {_lastPatchedMusePid} -> {pid} while Phase 2b active");
+                        string profLog = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
+                        HelperLogger.Warn($"muse-server PID changed {_lastPatchedMusePid} -> {pid} while System-Wide ({profLog}) active");
                         if (_circuitBreaker.ObservePid(pid, nowMs))
                         {
-                            HelperLogger.Error($"CIRCUIT BREAKER TRIPPED: {_circuitBreaker.Reason} — auto-disabling Phase 2b without re-patching!");
+                            HelperLogger.Error($"CIRCUIT BREAKER TRIPPED: {_circuitBreaker.Reason} — auto-disabling System-Wide without re-patching!");
                             _lastPatchResult = new SystemWidePatchResult
                             {
                                 Ok = false,
                                 OtaBlocked = true,
                                 MusePid = pid,
-                                PatchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
+                                PatchProfile = profLog,
                                 Message = "circuit-breaker-tripped:" + _circuitBreaker.Reason
                             };
                             WriteStatusFile("circuit-breaker-tripped");
@@ -276,7 +286,9 @@ namespace SpatialBridge
                     // Re-apply idempotently on single muse-server restart OR when lazy-loaded libgstffmpeg.so appears
                     // Never spam retries on the same PID after an OTA/fail-closed block.
                     string profile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
-                    int expPatches = _lastPatchResult?.ExpectedPatches > 0 ? _lastPatchResult.ExpectedPatches : 10;
+                    int expPatches = _lastPatchResult?.ExpectedPatches > 0
+                        ? _lastPatchResult.ExpectedPatches
+                        : (profile == "phase2c" ? 3 : 10);
                     bool otaBlockedSamePid = _lastPatchResult != null && _lastPatchResult.OtaBlocked && _lastPatchResult.MusePid == pid;
                     if (!otaBlockedSamePid && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < expPatches))
                     {
@@ -296,14 +308,21 @@ namespace SpatialBridge
 
         private void StopSystemWideAndRestore()
         {
-            if (_opts.SystemWideMode && Compat.IsLinux())
+            try
             {
-                try { SystemWidePatcher.RestoreLiveToStock(); } catch { }
+                if (_opts.SystemWideMode && Compat.IsLinux())
+                {
+                    try { SystemWidePatcher.RestoreLiveToStock(); } catch { }
+                }
+                if (_sidecar != null)
+                {
+                    try { _sidecar.Dispose(); } catch { }
+                    _sidecar = null;
+                }
             }
-            if (_sidecar != null)
+            finally
             {
-                try { _sidecar.Dispose(); } catch { }
-                _sidecar = null;
+                try { AlsaWatermarkManager.Default.RestoreOriginalIfModified(); } catch { }
             }
         }
 
@@ -373,6 +392,9 @@ namespace SpatialBridge
                         activeRequests = Volatile.Read(ref _activeRequests),
                         totalServed = Volatile.Read(ref _totalServed),
                         idleTimeoutSec = _opts.IdleTimeoutSec,
+                        upmixMode = _opts.UpmixMode,
+                        plain71Mode = _opts.Plain71Mode,
+                        alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
                         spatialMode = _lastSpatialMode,
                         spatialDetail = _lastSpatialDetail,
                         bedDecoderArch = _lastBedArch,
@@ -403,6 +425,8 @@ namespace SpatialBridge
                         systemWideMode = _opts.SystemWideMode,
                         systemWideAllSw = _opts.SystemWideAllSw,
                         patchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
+                        plain71Mode = _opts.Plain71Mode,
+                        alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
                         patch = _lastPatchResult,
                         sidecar = _sidecar?.GetTelemetry(),
                         circuitBreaker = new
@@ -637,6 +661,7 @@ namespace SpatialBridge
 
             int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
             string upmix = req.Query.TryGetValue("upmix", out string? um) && !string.IsNullOrWhiteSpace(um) ? um : _opts.UpmixMode;
+            string plain71 = req.Query.TryGetValue("plain71", out string? p71) && !string.IsNullOrWhiteSpace(p71) ? p71 : _opts.Plain71Mode;
             double startSec = ParseQueryDouble(req.Query, "start", 0.0, 0.0, 86400.0);
             int? audioTrack = req.Query.TryGetValue("audioTrack", out string? at) && int.TryParse(at, out int atn) ? atn : (int?)null;
             bool enableDtsXObjects = ParseQueryBool(req.Query, "dtsxObjects", _opts.EnableDtsXObjects);
@@ -697,12 +722,14 @@ namespace SpatialBridge
                     SourceRemuxer.RemuxToIamf512Fmp4(src, ms, enc, new RemuxOptions
                     {
                         UpmixMode = upmix,
+                        Plain71Mode = plain71,
                         StartSec = startSec,
                         AudioTrackNumber = audioTrack,
                         AllowFfmpegCli = _opts.AllowFfmpegCli,
                         EnableDtsXObjects = enableDtsXObjects,
                         MaxOutputBytes = wantTotalBytes,
-                        Telemetry = probeTelemetry
+                        Telemetry = probeTelemetry,
+                        WatermarkManager = AlsaWatermarkManager.Default
                     });
                     _lastSpatialMode = probeTelemetry.ActiveMode;
                     _lastSpatialDetail = probeTelemetry.Detail;
@@ -774,11 +801,13 @@ namespace SpatialBridge
                 var remuxOpts = new RemuxOptions
                 {
                     UpmixMode = upmix,
+                    Plain71Mode = plain71,
                     StartSec = startSec,
                     AudioTrackNumber = audioTrack,
                     AllowFfmpegCli = _opts.AllowFfmpegCli,
                     EnableDtsXObjects = enableDtsXObjects,
-                    Telemetry = streamTelemetry
+                    Telemetry = streamTelemetry,
+                    WatermarkManager = AlsaWatermarkManager.Default
                 };
                 var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, chunkedOut, enc, remuxOpts);
                 _lastSpatialMode = summary.SpatialMode;
@@ -825,15 +854,20 @@ namespace SpatialBridge
             return true;
         }
 
-        public static byte[] GenerateFiniteTest512Fmp4(IOpus512Encoder encoder, int durationSec = 18, bool includeVideo = true)
+        public static byte[] GenerateFiniteTest512Fmp4(
+            IOpus512Encoder encoder,
+            int durationSec = 18,
+            bool includeVideo = true,
+            Iamf512Builder.IamfLayoutKind layout = Iamf512Builder.IamfLayoutKind.Layout512)
         {
             durationSec = Math.Clamp(durationSec, 2, 60);
             var videoCfg = includeVideo ? Fmp4Muxer.CreateMinimalTestVideoConfig(1000) : null;
-            var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps);
+            var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps, layout);
             byte[]? idr = includeVideo ? Fmp4Muxer.GetMinimalTestVideoIdrSample() : null;
 
             using var ms = new MemoryStream(durationSec * 96 * 1024);
-            byte[] init = muxer.BuildInitSegment("Main", "5.1.2_Channel_ID", durationSec);
+            string mixLabel = layout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0_Channel_ID" : "5.1.2_Channel_ID";
+            byte[] init = muxer.BuildInitSegment("Main", mixLabel, durationSec);
             ms.Write(init, 0, init.Length);
 
             short[] pcm = new short[ChannelId512Generator.FrameSamples * ChannelId512Generator.Channels];
@@ -879,6 +913,8 @@ namespace SpatialBridge
                     bitrateKbps = _opts.BitrateKbps,
                     idleTimeoutSec = _opts.IdleTimeoutSec,
                     upmixMode = _opts.UpmixMode,
+                    plain71Mode = _opts.Plain71Mode,
+                    alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
                     spatialMode = _lastSpatialMode,
                     spatialDetail = _lastSpatialDetail,
                     bedDecoderArch = _lastBedArch,

@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Threading;
+using VetroDcaXll;
 
 namespace SpatialBridge
 {
@@ -30,7 +31,13 @@ namespace SpatialBridge
         public string ShmPath { get; set; } = SpatialShmProtocol.DefaultShmPath;
         public string EncoderBackend { get; set; } = "";
         public int BitrateKbps { get; set; }
-        public string UpmixMode { get; set; } = "elevate-surrounds";
+        public string UpmixMode { get; set; } = "diffuse-height";
+        public string Plain71Mode { get; set; } = "diffuse-height";
+        public string InCodec { get; set; } = "pcm-s16le";
+        public string SpatialMode { get; set; } = SpatialModes.BedUpmix;
+        public string? SpatialDetail { get; set; }
+        public string ActiveIamfLayout { get; set; } = "5.1.2";
+        public string AlsaWatermarkState { get; set; } = "untouched";
         public int PreSkipSamples { get; set; }
         public uint StreamGen { get; set; }
         public uint FlushGen { get; set; }
@@ -44,25 +51,46 @@ namespace SpatialBridge
     }
 
     /// <summary>
-    /// Phase 2b /dev/shm real-time PCM -> 5.1.2 IAMF_OPUS sidecar engine.
-    /// Consumes S16LE PCM slices from SpatialPadProbe (muse-server), maps 1..8 ch -> 5.1.2,
-    /// encodes 5 Opus substreams via /usr/lib/libopus.so.0, and returns packed IAMF Temporal Units
-    /// (OBU_IA_AUDIO_FRAME_ID0..4) with exact monotonic 20 ms PTS alignment.
+    /// Unified Phase 2b + Phase 2c (Arch C2) /dev/shm real-time IAMF_OPUS sidecar engine.
+    ///   - Phase 2b (CODEC_PCM_S16LE): S16LE PCM slices -> V5b/V5a/native-710-iamf -> IAMF Opus.
+    ///   - Phase 2c (CODEC_TRUEHD_ES): Raw TrueHD ES -> TrueHdOamd512Pipeline (true 3D Atmos OAMD 5.1.2
+    ///     or plain 7.1 V5b/V5a/V1+V9 7.1.0 with automatic bitstream inspection).
+    ///   - Phase 2c (CODEC_DTS_ES): Raw DTS ES -> DtsSyncFramer + VetroDcaXll.dll + DtsX512Pipeline
+    ///     (true 3D DTS:X 7.1.4/D0-D4 5.1.2 or plain 7.1 DTS-HD MA V5b/V5a/V1+V9 7.1.0 with 0 confusion).
+    /// Always restores ALSA "iamf watermark enable" on stop/dispose/finally when opt-in V1+V9 is used.
     /// </summary>
     internal sealed unsafe class SpatialShmSidecar : IDisposable
     {
         private readonly IOpus512Encoder _encoder;
         private readonly bool _ownsEncoder;
         private readonly string _upmixMode;
+        private readonly string _plain71Mode;
+        private readonly string _effective512Upmix;
+        private readonly bool _optInNative710;
+        private readonly bool _enableDtsXObjects;
+        private readonly bool _allowFfmpegCli;
+        private readonly Func<int, int, IAudioFrameDecoder>? _dtsBedDecoderFactory;
+        private readonly AlsaWatermarkManager _watermarkManager;
         private readonly int _bitrateKbps;
         private readonly byte[] _iacbBytes;
-        private readonly byte[] _descriptorObus;
+        private readonly byte[] _iacbBytes710;
+        private readonly byte[] _descriptorObus512;
+        private readonly byte[] _descriptorObus710;
         private readonly SourceRemuxer.PcmTo512FrameAccumulator _accum;
+        private readonly SpatialTelemetryState _spatialTelemetry = new SpatialTelemetryState();
+        private readonly byte[] _dtsRxBuf = new byte[128 * 1024];
 
+        private TrueHdOamd512Pipeline? _trueHdPipeline;
+        private DtsX512Pipeline? _dtsPipeline;
+        private IDisposable? _wmLease;
+        private int _dtsRxLen;
         private uint _lastStreamGen;
         private uint _lastFlushGen;
+        private uint _curCodec = SpatialShmProtocol.CODEC_PCM_S16LE;
         private uint _curRate = 48000;
         private uint _curChannels = 8;
+        private bool _esDetectedTrue3d;
+        private Iamf512Builder.IamfLayoutKind _activeLayout = Iamf512Builder.IamfLayoutKind.Layout512;
         private bool _hasBasePts;
         private bool _logFirstTu = true;
         private ulong _nextOutPtsNs;
@@ -77,21 +105,46 @@ namespace SpatialBridge
         private string _lastError = "";
         private bool _disposed;
 
-        public SpatialShmSidecar(IOpus512Encoder encoder, int bitrateKbps, string upmixMode, bool ownsEncoder = false)
+        public SpatialShmSidecar(
+            IOpus512Encoder encoder,
+            int bitrateKbps,
+            string upmixMode,
+            bool ownsEncoder = false,
+            string plain71Mode = "diffuse-height",
+            bool enableDtsXObjects = false,
+            bool allowFfmpegCli = false,
+            Func<int, int, IAudioFrameDecoder>? dtsBedDecoderFactory = null,
+            AlsaWatermarkManager? watermarkManager = null)
         {
             _encoder = encoder ?? throw new ArgumentNullException(nameof(encoder));
             _ownsEncoder = ownsEncoder;
             _bitrateKbps = Math.Clamp(bitrateKbps, 192, 1024);
-            _upmixMode = string.IsNullOrWhiteSpace(upmixMode) ? "elevate-surrounds" : upmixMode.Trim().ToLowerInvariant();
+            _upmixMode = RemuxOptions.NormalizeUpmixMode(upmixMode);
+            _plain71Mode = RemuxOptions.NormalizePlain71Mode(plain71Mode);
+            _optInNative710 = _plain71Mode == "native-710-iamf";
+            _effective512Upmix = (_plain71Mode == "purist-510" && (_upmixMode == "diffuse-height" || _upmixMode == "purist-510"))
+                ? "purist-510"
+                : (_upmixMode == "native-710-iamf" ? "diffuse-height" : _upmixMode);
+            _enableDtsXObjects = enableDtsXObjects;
+            _allowFfmpegCli = allowFfmpegCli;
+            _dtsBedDecoderFactory = dtsBedDecoderFactory;
+            _watermarkManager = watermarkManager ?? AlsaWatermarkManager.Default;
+
             ushort preSkip = (ushort)Math.Max(0, encoder.PreSkipSamples);
             _iacbBytes = Iamf512Builder.BuildIacbPayload(preSkip);
-            _descriptorObus = Iamf512Builder.BuildDualLayout512DescriptorObus(preSkip);
-            _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _upmixMode);
+            _iacbBytes710 = Iamf512Builder.BuildIacbPayload710(preSkip);
+            _descriptorObus512 = Iamf512Builder.BuildDualLayout512DescriptorObus(preSkip);
+            _descriptorObus710 = Iamf512Builder.BuildDualLayout710DescriptorObus(preSkip);
+            _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _optInNative710 ? "native-710-iamf" : _effective512Upmix);
         }
 
         public byte[] IacbBytes => (byte[])_iacbBytes.Clone();
-        public byte[] DescriptorObusBytes => (byte[])_descriptorObus.Clone();
+        public byte[] IacbBytes710 => (byte[])_iacbBytes710.Clone();
+        public byte[] DescriptorObusBytes => (byte[])_descriptorObus512.Clone();
+        public byte[] DescriptorObus710Bytes => (byte[])_descriptorObus710.Clone();
         public bool IsRunning => _running;
+        public SpatialTelemetryState SpatialTelemetry => _spatialTelemetry;
+        public Iamf512Builder.IamfLayoutKind ActiveIamfLayout => _activeLayout;
 
         public SpatialSidecarTelemetry GetTelemetry()
         {
@@ -127,6 +180,12 @@ namespace SpatialBridge
                 EncoderBackend = _encoder.BackendName,
                 BitrateKbps = _bitrateKbps,
                 UpmixMode = _upmixMode,
+                Plain71Mode = _plain71Mode,
+                InCodec = SpatialShmProtocol.CodecCodeToName(_curCodec),
+                SpatialMode = _spatialTelemetry.ActiveMode,
+                SpatialDetail = _spatialTelemetry.Detail,
+                ActiveIamfLayout = _activeLayout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0" : "5.1.2",
+                AlsaWatermarkState = _watermarkManager.StateLabel,
                 PreSkipSamples = _encoder.PreSkipSamples,
                 StreamGen = _lastStreamGen,
                 FlushGen = _lastFlushGen,
@@ -138,6 +197,42 @@ namespace SpatialBridge
                 Breadcrumbs = bc,
                 LastError = _lastError
             };
+        }
+
+        private void ResetEsPipelines()
+        {
+            _trueHdPipeline?.Dispose();
+            _trueHdPipeline = null;
+            _dtsPipeline?.Dispose();
+            _dtsPipeline = null;
+            _dtsRxLen = 0;
+            _esDetectedTrue3d = false;
+            _activeLayout = Iamf512Builder.IamfLayoutKind.Layout512;
+            _spatialTelemetry.Reset();
+        }
+
+        private void ReleaseWatermarkLease()
+        {
+            var lease = _wmLease;
+            _wmLease = null;
+            if (lease != null)
+            {
+                try { lease.Dispose(); } catch { }
+            }
+        }
+
+        private void SyncLayoutAndWatermark(bool useNative710)
+        {
+            _activeLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
+            _accum.SetUpmixMode(useNative710 ? "native-710-iamf" : _effective512Upmix);
+            if (_optInNative710)
+            {
+                int desiredWm = useNative710 ? 0 : 1;
+                if (_wmLease == null)
+                    _wmLease = _watermarkManager.AcquireLease(desiredWm);
+                else
+                    _watermarkManager.UpdateLeaseValue(_wmLease, desiredWm);
+            }
         }
 
         /// <summary>
@@ -156,19 +251,24 @@ namespace SpatialBridge
             uint reqBytes = BinaryPrimitives.ReadUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_REQ_PCM_BYTES, 4));
             uint reqFlags = BinaryPrimitives.ReadUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_REQ_FLAGS, 4));
             ulong reqPtsNs = BinaryPrimitives.ReadUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_REQ_PTS_NS, 8));
+            uint inCodec = BinaryPrimitives.ReadUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_IN_CODEC, 4));
 
             if (inRate < 8000 || inRate > 384000) inRate = 48000;
             if (inCh < 1 || inCh > 8) inCh = 8;
 
-            if (streamGen != _lastStreamGen || flushGen != _lastFlushGen)
+            if (streamGen != _lastStreamGen || flushGen != _lastFlushGen || inCodec != _curCodec)
             {
                 _accum.Reset();
+                ResetEsPipelines();
+                if (streamGen != _lastStreamGen || inCodec != _curCodec)
+                    ReleaseWatermarkLease();
                 _hasBasePts = false;
                 _logFirstTu = true;
                 _nextOutPtsNs = 0;
                 _lastStreamGen = streamGen;
                 _lastFlushGen = flushGen;
-                HelperLogger.Info($"sidecar stream/flush transition streamGen={streamGen} flushGen={flushGen} in={inCh}ch@{inRate}Hz");
+                _curCodec = inCodec;
+                HelperLogger.Info($"sidecar stream/flush transition streamGen={streamGen} flushGen={flushGen} codec={SpatialShmProtocol.CodecCodeToName(inCodec)} in={inCh}ch@{inRate}Hz");
             }
 
             if (inRate != _curRate || inCh != _curChannels)
@@ -193,26 +293,26 @@ namespace SpatialBridge
             }
 
             int safeBytes = (int)Math.Min(reqBytes, (uint)SpatialShmProtocol.MAX_REQ_PCM_BYTES);
-            int frameStride = (int)inCh * 2; // S16LE interleaved
-            int frames = frameStride > 0 ? safeBytes / frameStride : 0;
-
             int respOffset = SpatialShmProtocol.OFF_RESP_BUF;
             int respCount = 0;
+            int framesInThisReq = 0;
 
             fixed (byte* shmBase = shm)
             {
                 byte* shmPtr = shmBase;
 
-                void EmitEncodedFrame(ReadOnlySpan<short> pcm512)
+                void EmitEncodedFrame(ReadOnlySpan<short> pcm8)
                 {
                     if (respCount >= SpatialShmProtocol.MAX_RESP_RECORDS) return;
-                    byte[][] subs = _encoder.EncodeFrame512(pcm512);
+                    byte[][] subs = _encoder.EncodeFrame512(pcm8);
+                    byte[] descObus = _activeLayout == Iamf512Builder.IamfLayoutKind.Layout710
+                        ? _descriptorObus710
+                        : _descriptorObus512;
                     // S95H AE DSP wraps each sdp_compress_feed write() in its own PES packet and requires
-                    // the 126 B raw IAMF Descriptor OBUs at the head of EVERY Temporal Unit (Run 6 proved
-                    // 4/4 TUs with descriptors decoded vs 0/1400 without -> OMX_NO_OUTPUT_FRAME_DONE > 600).
+                    // raw IAMF Descriptor OBUs at the head of EVERY Temporal Unit (126 B for 5.1.2, 113 B for 7.1.0).
                     byte[] tu = Iamf512Builder.PackTemporalUnitForElementaryStream(
                         subs,
-                        _descriptorObus,
+                        descObus,
                         includeTemporalDelimiter: true);
                     int alignedPayload = SpatialShmProtocol.Align4(tu.Length);
                     if (respOffset + SpatialShmProtocol.REC_HDR_SIZE + alignedPayload > SpatialShmProtocol.TotalSize)
@@ -232,7 +332,7 @@ namespace SpatialBridge
                     if (_logFirstTu)
                     {
                         _logFirstTu = false;
-                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} inBandDescEveryTu={_descriptorObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
+                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} codec={SpatialShmProtocol.CodecCodeToName(_curCodec)} layout={(_activeLayout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0" : "5.1.2")} spatialMode={_spatialTelemetry.ActiveMode} desc={descObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
                     }
 
                     respOffset += SpatialShmProtocol.REC_HDR_SIZE + alignedPayload;
@@ -241,22 +341,138 @@ namespace SpatialBridge
                     Interlocked.Add(ref _totalTusOut, 1L);
                 }
 
-                if (frames > 0)
+                if (inCodec == SpatialShmProtocol.CODEC_TRUEHD_ES)
                 {
-                    ReadOnlySpan<byte> pcmBytes = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, frames * frameStride);
-                    _accum.PushInterleavedBytes(pcmBytes, frames, 16, false, EmitEncodedFrame);
-                    Interlocked.Add(ref _totalFramesIn, frames);
-                }
+                    // Phase 2c (Arch C2): Raw TrueHD / TrueHD Atmos OAMD elementary stream
+                    if (safeBytes > 0)
+                    {
+                        ReadOnlySpan<byte> es = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, safeBytes);
+                        if (!_esDetectedTrue3d)
+                        {
+                            var bs = AudioBitstreamInspector.Inspect("truehd", es);
+                            if (bs.AtmosDetected) _esDetectedTrue3d = true;
+                        }
+                        _trueHdPipeline ??= new TrueHdOamd512Pipeline(_spatialTelemetry);
+                        bool is3dPre = _esDetectedTrue3d || _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd;
+                        bool use710Pre = !is3dPre && _optInNative710 && (_trueHdPipeline.Channels == 8 || inCh == 8);
+                        SyncLayoutAndWatermark(use710Pre);
 
-                if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
+                        _trueHdPipeline.PushPacket(es, _accum, frame960 =>
+                        {
+                            bool is3dNow = _esDetectedTrue3d || _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd;
+                            if (is3dNow) _esDetectedTrue3d = true;
+                            bool use710Now = !is3dNow && _optInNative710 && _trueHdPipeline.Channels == 8;
+                            SyncLayoutAndWatermark(use710Now);
+                            EmitEncodedFrame(frame960);
+                        });
+                        _curRate = (uint)_trueHdPipeline.SampleRate;
+                        _curChannels = (uint)Math.Clamp(_trueHdPipeline.Channels, 1, 8);
+                        framesInThisReq = safeBytes;
+                        Interlocked.Add(ref _totalFramesIn, framesInThisReq);
+                    }
+                    if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
+                    {
+                        _accum.Flush(EmitEncodedFrame);
+                    }
+                }
+                else if (inCodec == SpatialShmProtocol.CODEC_DTS_ES)
                 {
-                    _accum.Flush(EmitEncodedFrame);
+                    // Phase 2c (Arch C2): Raw DTS / DTS-HD MA / DTS:X XLL-X & D0-D4 elementary stream
+                    if (safeBytes > 0)
+                    {
+                        ReadOnlySpan<byte> es = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, safeBytes);
+                        if (_dtsRxLen + safeBytes > _dtsRxBuf.Length)
+                        {
+                            // Keep trailing half of buffer on extreme overflow so sync recovery never stalls
+                            int drop = Math.Min(_dtsRxLen, (_dtsRxLen + safeBytes) - _dtsRxBuf.Length);
+                            int keep = _dtsRxLen - drop;
+                            if (keep > 0) Buffer.BlockCopy(_dtsRxBuf, drop, _dtsRxBuf, 0, keep);
+                            _dtsRxLen = keep;
+                        }
+                        es.CopyTo(_dtsRxBuf.AsSpan(_dtsRxLen, safeBytes));
+                        _dtsRxLen += safeBytes;
+
+                        int scanPos = 0;
+                        int lastConsumedEnd = 0;
+                        while (DtsSyncFramer.TryReadNextFrame(_dtsRxBuf.AsSpan(0, _dtsRxLen), scanPos, out DtsFrameSpan slice))
+                        {
+                            ReadOnlySpan<byte> au = _dtsRxBuf.AsSpan(slice.StartOffset, slice.TotalLength);
+                            if (!_esDetectedTrue3d)
+                            {
+                                var bs = AudioBitstreamInspector.Inspect("dts", au);
+                                if (bs.DtsXDetected) _esDetectedTrue3d = true;
+                            }
+                            if (_dtsPipeline == null)
+                            {
+                                IAudioFrameDecoder bedDec = _dtsBedDecoderFactory != null
+                                    ? _dtsBedDecoderFactory((int)inCh, (int)inRate)
+                                    : AudioDecoderFactory.CreateForDtsBed((int)inCh, (int)inRate, null, _allowFfmpegCli);
+                                _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry);
+                            }
+
+                            bool is3d = _esDetectedTrue3d
+                                || _spatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714
+                                || _spatialTelemetry.ActiveMode == SpatialModes.DtsXMdaObj;
+                            bool use710 = !is3d && _optInNative710 && inCh == 8;
+                            SyncLayoutAndWatermark(use710);
+
+                            _dtsPipeline.PushPacket(au, _accum, frame960 =>
+                            {
+                                bool is3dNow = _esDetectedTrue3d
+                                    || _spatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714
+                                    || _spatialTelemetry.ActiveMode == SpatialModes.DtsXMdaObj;
+                                if (is3dNow) _esDetectedTrue3d = true;
+                                SyncLayoutAndWatermark(!is3dNow && _optInNative710 && _curChannels == 8);
+                                EmitEncodedFrame(frame960);
+                            });
+
+                            int nextOff = slice.StartOffset + slice.TotalLength;
+                            scanPos = nextOff;
+                            lastConsumedEnd = nextOff;
+                        }
+
+                        if (lastConsumedEnd > 0)
+                        {
+                            int rem = _dtsRxLen - lastConsumedEnd;
+                            if (rem > 0) Buffer.BlockCopy(_dtsRxBuf, lastConsumedEnd, _dtsRxBuf, 0, rem);
+                            _dtsRxLen = rem;
+                        }
+
+                        framesInThisReq = safeBytes;
+                        Interlocked.Add(ref _totalFramesIn, framesInThisReq);
+                    }
+                    if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
+                    {
+                        _dtsPipeline?.Flush(_accum, EmitEncodedFrame);
+                        _accum.Flush(EmitEncodedFrame);
+                    }
+                }
+                else
+                {
+                    // Phase 2b fallback: S16LE interleaved PCM slices
+                    int frameStride = (int)inCh * 2;
+                    int frames = frameStride > 0 ? safeBytes / frameStride : 0;
+                    bool use710 = _optInNative710 && inCh == 8;
+                    SyncLayoutAndWatermark(use710);
+
+                    if (frames > 0)
+                    {
+                        ReadOnlySpan<byte> pcmBytes = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, frames * frameStride);
+                        _accum.PushInterleavedBytes(pcmBytes, frames, 16, false, EmitEncodedFrame);
+                        framesInThisReq = frames;
+                        Interlocked.Add(ref _totalFramesIn, frames);
+                    }
+
+                    if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
+                    {
+                        _accum.Flush(EmitEncodedFrame);
+                    }
                 }
             }
 
             Interlocked.Add(ref _totalRequests, 1L);
             if (Volatile.Read(ref _totalRequests) == 1L)
-                HelperLogger.Info($"sidecar first PCM slice processed: {inCh}ch@{inRate}Hz frames={frames} tusOut={respCount}");
+                HelperLogger.Info($"sidecar first request processed: codec={SpatialShmProtocol.CodecCodeToName(inCodec)} {inCh}ch@{inRate}Hz units={framesInThisReq} tusOut={respCount}");
             BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_RESP_COUNT, 4), (uint)respCount);
             BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_RESP_STATUS, 4), 0u);
             BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_TOTAL_FRAMES_IN, 8), (ulong)Volatile.Read(ref _totalFramesIn));
@@ -288,7 +504,7 @@ namespace SpatialBridge
                 Priority = ThreadPriority.AboveNormal
             };
             _workerThread.Start();
-            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} iacb={_iacbBytes.Length}B descObus={_descriptorObus.Length}B");
+            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} plain71={_plain71Mode} iacb512={_iacbBytes.Length}B iacb710={_iacbBytes710.Length}B");
         }
 
         private void WorkerLoop()
@@ -337,6 +553,7 @@ namespace SpatialBridge
             }
             finally
             {
+                ReleaseWatermarkLease();
                 _running = false;
             }
         }
@@ -363,11 +580,13 @@ namespace SpatialBridge
             }
             _workerThread = null;
             _running = false;
+            ResetEsPipelines();
+            ReleaseWatermarkLease();
             if (_shmRegion != null)
             {
                 var tel = GetTelemetry();
                 var b = tel.Breadcrumbs;
-                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} bc=[stage={b.LastStage} enter={b.HookEntered} attach={b.HookAttached} rmRet={b.GetResourceRet} srcQ={b.SrcQueries} caps={b.ProbeCaps}(ret={b.CapsPushRet}) bufs={b.ProbeBuffers} pushes={b.ProbePushes}(flow={b.LastPushFlow},err={b.PushErrors}) omxSrc(caps={b.OmxSrcCaps},bufs={b.OmxSrcBuffers},ev=0x{b.OmxSrcLastEvent:x})]");
+                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} codec={tel.InCodec} spatial={tel.SpatialMode} layout={tel.ActiveIamfLayout} wm={tel.AlsaWatermarkState} bc=[stage={b.LastStage} enter={b.HookEntered} attach={b.HookAttached} rmRet={b.GetResourceRet} srcQ={b.SrcQueries} caps={b.ProbeCaps}(ret={b.CapsPushRet}) bufs={b.ProbeBuffers} pushes={b.ProbePushes}(flow={b.LastPushFlow},err={b.PushErrors})]");
                 _shmRegion.Dispose();
                 _shmRegion = null;
             }
@@ -377,10 +596,17 @@ namespace SpatialBridge
         {
             if (_disposed) return;
             _disposed = true;
-            Stop();
-            if (_ownsEncoder)
+            try
             {
-                try { _encoder.Dispose(); } catch { }
+                Stop();
+            }
+            finally
+            {
+                ReleaseWatermarkLease();
+                if (_ownsEncoder)
+                {
+                    try { _encoder.Dispose(); } catch { }
+                }
             }
         }
     }

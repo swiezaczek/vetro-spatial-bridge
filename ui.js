@@ -37,8 +37,8 @@ function renderPage(version) {
         '</style>\n' +
         '</head>\n' +
         '<body>\n' +
-        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 + Phase 2b · 5.1.2 IAMF_OPUS</span></h1>\n' +
-        '<p class="sub">100% RAM-only 5.1.2 Eclipsa/IAMF bridge for Samsung Tizen 9+ eARC. Phase 1.5 on-demand fMP4 proxy (:47622, 0 MB idle) + Phase 2b opt-in System-Wide Eclipsa Audio (muse-server COW + /dev/shm .NET Opus/IAMF sidecar for Plex, Jellyfin, Nuvio &amp; USB/DLNA). Zero ALSA writes.</p>\n' +
+        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 + Phase 2c · 5.1.2 / 7.1.0 IAMF_OPUS</span></h1>\n' +
+        '<p class="sub">100% RAM-only Eclipsa/IAMF bridge for Samsung Tizen 9+ eARC. Phase 1.5 on-demand fMP4 proxy (:47622, 0 MB idle) + Phase 2c System-Wide Arch C2 (3 MMF / 0 FFmpeg COW + /dev/shm .NET TrueHD Atmos OAMD &amp; DTS:X XLL-X sidecar) + psychoacoustic 7.1 DSP (V5b/V5a) &amp; opt-in reversible IAMF 7.1.0 (V1+V9).</p>\n' +
         '<div id="warnOpus" class="banner" role="alert">System /usr/lib/libopus.so.0 not detected during preflight. Live IAMF Opus encoding requires system libopus.so.0 (present on Samsung S95H / Tizen 9+ Eclipsa models).</div>\n' +
         '<div class="grid">\n' +
         '  <div class="card">\n' +
@@ -67,19 +67,21 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">Helper Idle Auto-Exit (sec)</div><div class="hint">Helper terminates completely after N idle seconds (0 MB RAM / 0% CPU)</div></div><input type="number" tabindex="0" id="cfgIdle" min="5" max="120" step="5"></div>\n' +
         '    <div class="row"><div><div class="lbl">Include Minimal H.264 Video in Test Stream</div><div class="hint">Recommended ON for Samsung AVPlay / PlusPlayer compatibility</div></div><input type="checkbox" tabindex="0" id="cfgVideo"></div>\n' +
         '    <div class="row"><div><div class="lbl">5.1.2 Test Clip Duration (sec)</div><div class="hint">Default 18 s (2 s intro chime + 8 x 2 s FL/FR/FC/LFE/SL/SR/TFL/TFR)</div></div><input type="number" tabindex="0" id="cfgDur" min="6" max="60" step="2"></div>\n' +
-        '    <div class="row"><div><div class="lbl">7.1 / 5.1 Spatial Height Mapping</div><div class="hint">How 7.1/5.1 movie beds (TrueHD/DTS-HD MA/E-AC-3) map to 5.1.2 TFL/TFR up-firing speakers</div></div><select tabindex="0" id="cfgUpmix"><option value="elevate-surrounds">Elevate Surrounds (HPF Ambient -> TFL/TFR, Recommended)</option><option value="rear-to-height">Rear-to-Height 1:1 (7.1 BL/BR -> TFL/TFR)</option><option value="direct">Direct (5.1.2 Native / 7.1 Bed Fold)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">Plain 7.1 Handling Mode (DTS-HD MA / TrueHD 7.1)</div><div class="hint">How non-Atmos/non-DTS:X 7.1 tracks play. Diffuse-Height (V5b) &amp; Purist 5.1.0 (V5a) use 0-GC Hilbert 90&deg; DSP with zero ALSA writes; Native IAMF 7.1.0 (V1+V9) is opt-in and reversibly sets ALSA Card 0 watermark=0 (always restored on stop/exit).</div></div><select tabindex="0" id="cfgPlain71"><option value="diffuse-height">Diffuse-Height V5b (Default: Active-Matrix + Velvet + Hilbert 90&deg;)</option><option value="purist-510">Purist 5.1.0 V5a (Hilbert 90&deg; Fold + 0.0 Height Silence)</option><option value="native-710-iamf">Native IAMF 7.1.0 + ALSA WM=0 (Opt-In V1+V9, Reversible 0-kmod)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">7.1 / 5.1 Bed Upmix DSP Mode</div><div class="hint">Default: Diffuse-Height (V5b). Legacy modes preserved for compatibility &mdash; Direct is NOT recommended for 7.1 tracks (maps BL/BR directly into TFL/TFR heights).</div></div><select tabindex="0" id="cfgUpmix"><option value="diffuse-height">Diffuse-Height V5b (Default: Active-Matrix + Velvet Decorrelator + Hilbert 90&deg;)</option><option value="purist-510">Purist 5.1.0 V5a (Hilbert 90&deg; BL/BR-&gt;SL/SR + 0.0 Ceiling Silence)</option><option value="elevate-surrounds">Elevate Surrounds (Legacy HPF Ambient -&gt; TFL/TFR)</option><option value="rear-to-height">Rear-to-Height 1:1 (Legacy: 7.1 BL/BR -&gt; TFL/TFR)</option><option value="direct">Direct (Compatibility Only &mdash; NOT recommended for 7.1: BL/BR -&gt; heights)</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">Experimental DTS:X D0-D4 Object Profiles <span class="chip warn">Opt-In</span></div><div class="hint">Standard DTS:X 7.1.4 (0x02000850) is always active. Enable opt-in D0/D1/D3/D4 dynamic 3D objects (0xF14000D0..D4, LGPL-2.1 VetroDcaXll.dll)</div></div><input type="checkbox" tabindex="0" id="cfgDtsXObjects"></div>\n' +
         '    <div class="actions"><button type="button" tabindex="0" id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
         '</div>\n' +
         '<div class="card" style="margin-bottom:14px">\n' +
-        '  <h2>Phase 2b: System-Wide Eclipsa Audio (S95H · Opt-In)</h2>\n' +
+        '  <h2>Phase 2c: System-Wide Eclipsa Audio (Arch C2 · S95H · Opt-In)</h2>\n' +
         '  <div class="row"><span class="lbl">System-Wide Status</span><span id="stSwMode" class="chip">off (on-demand proxy only)</span></div>\n' +
         '  <div class="row"><span class="lbl">muse-server COW Patch / OTA Guard</span><span id="stSwPatch" class="chip">not checked</span></div>\n' +
+        '  <div class="row"><span class="lbl">ALSA Watermark Guard (V9 Opt-In)</span><span id="stAlsaWm" class="chip">untouched (0 writes)</span></div>\n' +
         '  <div class="row"><span class="lbl">PlusPlayer HTTP Whitelist (RAM Bind)</span><span id="stSwPp" class="chip">not checked</span></div>\n' +
         '  <div class="row"><span class="lbl">Crash-Loop Circuit Breaker</span><span id="stSwCb" class="chip">armed (auto-disable on 2 restarts / 120s)</span></div>\n' +
         '  <div class="row"><span class="lbl">/dev/shm Sidecar Telemetry &amp; Breadcrumbs</span><span id="stSwStats" class="mono">-</span></div>\n' +
-        '  <div class="row"><div><div class="lbl">Patch Profile (Bisect / Debug)</div><div class="hint">Full (recommended) applies all 10 sites; bisect profiles isolate MMF vs libgstffmpeg cleanly</div></div><select tabindex="0" id="cfgSwProfile"><option value="full">Full (7 MMF + 3 FFmpeg, Recommended)</option><option value="mmf-only">Bisect: MMF + Cave Only (0 FFmpeg patches)</option><option value="ff-only">Bisect: FFmpeg Unlock Only (0 MMF patches)</option><option value="mmf-no-autoplug">Bisect: Full Minus Autoplug Patch (9 sites)</option></select></div>\n' +
+        '  <div class="row"><div><div class="lbl">Patch Architecture / Profile</div><div class="hint">Phase 2c Arch C2 (default: 3 MMF / 0 FFmpeg) delivers true 3D TrueHD Atmos OAMD &amp; DTS:X XLL-X in System-Wide. Select Phase 2b Full for verified SW-PCM fallback.</div></div><select tabindex="0" id="cfgSwProfile"><option value="phase2c">Phase 2c Arch C2 (Default: 3 MMF / 0 FFmpeg, True 3D Atmos &amp; DTS:X)</option><option value="full">Phase 2b Fallback: Full (7 MMF + 3 FFmpeg, SW PCM sidecar)</option><option value="mmf-only">Bisect (2b): MMF + Cave Only (0 FFmpeg patches)</option><option value="ff-only">Bisect (2b): FFmpeg Unlock Only (0 MMF patches)</option><option value="mmf-no-autoplug">Bisect (2b): Full Minus Autoplug Patch (9 sites)</option></select></div>\n' +
         '  <div class="row"><div><div class="lbl">Auto-Route HTTP Apps (Plex / Jellyfin / Nuvio)</div><div class="hint">Reversible RAM bind-mount on /etc/multimedia/models/plusplayer_whitelist_conf.ini (pp_allow_all_HTTP_apps=false)</div></div><input type="checkbox" tabindex="0" id="cfgSwPp"></div>\n' +
         '  <div class="row"><div><div class="lbl">Intercept All SW Decoders (FLAC / Vorbis / PCM)</div><div class="hint">OFF (Recommended): only TrueHD &amp; DTS/DTS-HD MA/DTS:X route to Eclipsa IAMF; AC-3/E-AC-3 Atmos/AAC stay 100% stock OMX</div></div><input type="checkbox" tabindex="0" id="cfgSwAll"></div>\n' +
         '  <div class="actions">\n' +
@@ -149,8 +151,9 @@ function renderPage(version) {
         '    if (!raw){ $("urlMovieBuilt").textContent = "-"; return; }\n' +
         '    var host = lastLanIp || "127.0.0.1";\n' +
         '    var startSec = parseInt($("movieStart").value, 10) || 0;\n' +
-        '    var upmix = $("cfgUpmix").value || "elevate-surrounds";\n' +
-        '    var u = "http://" + host + ":" + lastPort + "/stream.mp4?url=" + encodeURIComponent(raw) + "&upmix=" + encodeURIComponent(upmix);\n' +
+        '    var upmix = $("cfgUpmix").value || "diffuse-height";\n' +
+        '    var plain71 = ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height";\n' +
+        '    var u = "http://" + host + ":" + lastPort + "/stream.mp4?url=" + encodeURIComponent(raw) + "&upmix=" + encodeURIComponent(upmix) + "&plain71=" + encodeURIComponent(plain71);\n' +
         '    if ($("cfgDtsXObjects") && $("cfgDtsXObjects").checked) u += "&dtsxObjects=1";\n' +
         '    if (startSec > 0) u += "&start=" + String(startSec);\n' +
         '    $("urlMovieBuilt").textContent = u;\n' +
@@ -221,11 +224,12 @@ function renderPage(version) {
         '    $("cfgIdle").value = cfg.idleTimeoutSec != null ? cfg.idleTimeoutSec : 15;\n' +
         '    $("cfgVideo").checked = cfg.includeTestVideo !== false;\n' +
         '    $("cfgDur").value = cfg.testDurationSec != null ? cfg.testDurationSec : 18;\n' +
-        '    $("cfgUpmix").value = cfg.upmixMode || "elevate-surrounds";\n' +
+        '    $("cfgUpmix").value = cfg.upmixMode || "diffuse-height";\n' +
+        '    if ($("cfgPlain71")) $("cfgPlain71").value = cfg.plain71Mode || "diffuse-height";\n' +
         '    if ($("cfgDtsXObjects")) $("cfgDtsXObjects").checked = Boolean(cfg.enableDtsXObjects);\n' +
         '    $("cfgSwPp").checked = cfg.systemWidePpWhitelist !== false;\n' +
         '    $("cfgSwAll").checked = Boolean(cfg.systemWideAllSw);\n' +
-        '    $("cfgSwProfile").value = cfg.systemWidePatchProfile || "full";\n' +
+        '    $("cfgSwProfile").value = cfg.systemWidePatchProfile || "phase2c";\n' +
         '    var swOn = Boolean(st.systemWideMode);\n' +
         '    var swModeChip = $("stSwMode");\n' +
         '    swModeChip.textContent = swOn ? "ACTIVE (muse-server + /dev/shm)" : "off (on-demand proxy only)";\n' +
@@ -253,10 +257,16 @@ function renderPage(version) {
         '    var cbChip = $("stSwCb");\n' +
         '    if (cb && cb.tripped){ cbChip.textContent = "TRIPPED: " + (cb.reason || "crash-loop"); cbChip.className = "chip err"; }\n' +
         '    else { cbChip.textContent = "armed (restarts=" + String((cb && cb.restartsInWindow) || 0) + "/2 in 120s)"; cbChip.className = "chip"; }\n' +
+        '    var wmChip = $("stAlsaWm");\n' +
+        '    var wm = st.alsaWatermark || (swSt && swSt.alsaWatermark) || null;\n' +
+        '    if (wmChip){\n' +
+        '      if (!wm){ wmChip.textContent = "untouched (0 writes)"; wmChip.className = "chip"; }\n' +
+        '      else { wmChip.textContent = String(wm.state || "untouched") + " (writes=" + String(wm.writeCount || 0) + ", restores=" + String(wm.restoreCount || 0) + ")"; wmChip.className = "chip " + (wm.modified ? "warn" : "ok"); }\n' +
+        '    }\n' +
         '    var sc = swSt && swSt.sidecar;\n' +
         '    var bc = sc && sc.breadcrumbs;\n' +
-        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " rmRet=" + (bc.getResourceRet !== undefined ? bc.getResourceRet : -1) + " srcQ=" + (bc.srcQueries || 0) + " caps=" + bc.probeCaps + "(ret=" + (bc.capsPushRet !== undefined ? bc.capsPushRet : -1) + ") bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "(flow=" + (bc.lastPushFlow !== undefined ? bc.lastPushFlow : "?") + ",err=" + (bc.pushErrors || 0) + ") omxSrc(caps=" + (bc.omxSrcCaps || 0) + ",bufs=" + (bc.omxSrcBuffers || 0) + ",ev=0x" + Number(bc.omxSrcLastEvent || 0).toString(16) + ")]") : "";\n' +
-        '    $("stSwStats").textContent = sc ? ("framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus") + bcTxt) : "-";\n' +
+        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " rmRet=" + (bc.getResourceRet !== undefined ? bc.getResourceRet : -1) + " srcQ=" + (bc.srcQueries || 0) + " caps=" + bc.probeCaps + "(ret=" + (bc.capsPushRet !== undefined ? bc.capsPushRet : -1) + ") bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "(flow=" + (bc.lastPushFlow !== undefined ? bc.lastPushFlow : "?") + ",err=" + (bc.pushErrors || 0) + ")]") : "";\n' +
+        '    $("stSwStats").textContent = sc ? ("layout=" + (sc.activeIamfLayout || "5.1.2") + " · mode=" + (sc.spatialMode || "bed-upmix") + " · framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus") + bcTxt) : "-";\n' +
         '    updateBuiltMovieUrl();\n' +
         '  }\n' +
         '  function loadStatus(){ return api("GET", "status").then(renderStatus, function(e){ setMsg("Status error: " + e.message); }); }\n' +
@@ -269,10 +279,11 @@ function renderPage(version) {
         '      includeTestVideo: $("cfgVideo").checked,\n' +
         '      testDurationSec: Number($("cfgDur").value || 18),\n' +
         '      upmixMode: $("cfgUpmix").value,\n' +
+        '      plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height",\n' +
         '      enableDtsXObjects: Boolean($("cfgDtsXObjects") && $("cfgDtsXObjects").checked),\n' +
         '      systemWidePpWhitelist: $("cfgSwPp").checked,\n' +
         '      systemWideAllSw: $("cfgSwAll").checked,\n' +
-        '      systemWidePatchProfile: $("cfgSwProfile").value || "full"\n' +
+        '      systemWidePatchProfile: $("cfgSwProfile").value || "phase2c"\n' +
         '    };\n' +
         '  }\n' +
         '  bindAction($("btnRefresh"), function(){ setMsg("Refreshing..."); return loadStatus().then(function(){ setMsg("Updated."); }); });\n' +
@@ -323,8 +334,8 @@ function renderPage(version) {
         '    }, function(e){ setMsg("Verify error: " + e.message); });\n' +
         '  });\n' +
         '  bindAction($("btnSwEnable"), function(){\n' +
-        '    setMsg("Enabling Phase 2b System-Wide Eclipsa Audio...");\n' +
-        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "full" }).then(function(st){\n' +
+        '    setMsg("Enabling System-Wide Eclipsa Audio...");\n' +
+        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "phase2c", plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height" }).then(function(st){\n' +
         '      renderStatus(st);\n' +
         '      $("diagOut").textContent = JSON.stringify(st.systemWideState || st, null, 2);\n' +
         '      setMsg("System-Wide Eclipsa Audio ENABLED.");\n' +
@@ -340,6 +351,7 @@ function renderPage(version) {
         '  $("movieUrl").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("movieStart").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("cfgUpmix").addEventListener("change", updateBuiltMovieUrl);\n' +
+        '  if ($("cfgPlain71")) $("cfgPlain71").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  if ($("cfgDtsXObjects")) $("cfgDtsXObjects").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  loadStatus();\n' +
         '})();\n' +

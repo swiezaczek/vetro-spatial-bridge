@@ -41,6 +41,18 @@ namespace SpatialBridge
         public const int OFF_IACB_LEN        = 0x64;
         public const int OFF_IACB_BYTES      = 0x68; // up to 160 bytes -> 0x108
         public const int MAX_IACB_BYTES      = 160;
+        public const int OFF_IN_CODEC        = 0x108; // uint32: 0=PCM_S16LE (Phase 2b), 1=TRUEHD_ES (Phase 2c), 2=DTS_ES (Phase 2c)
+
+        public const uint CODEC_PCM_S16LE    = 0u;
+        public const uint CODEC_TRUEHD_ES    = 1u;
+        public const uint CODEC_DTS_ES       = 2u;
+
+        public static string CodecCodeToName(uint code) => code switch
+        {
+            CODEC_TRUEHD_ES => "truehd-es",
+            CODEC_DTS_ES => "dts-es",
+            _ => "pcm-s16le"
+        };
 
         // Diagnostic breadcrumbs written by cave (SpatialAudiobinHook + SpatialSrcProbe + SpatialPadProbe + SpatialOmxSrcProbe) in 0x120..0x157
         public const int OFF_BC_LAST_STAGE      = 0x120;
@@ -110,6 +122,9 @@ namespace SpatialBridge
         public const uint UPMIX_ELEVATE_SURROUNDS = 0u;
         public const uint UPMIX_REAR_TO_HEIGHT    = 1u;
         public const uint UPMIX_DIRECT            = 2u;
+        public const uint UPMIX_DIFFUSE_HEIGHT    = 3u;
+        public const uint UPMIX_PURIST_510        = 4u;
+        public const uint UPMIX_NATIVE_710_IAMF   = 5u;
 
         // ARM32/x86_64 Linux shared futex constants
         // Note: __NR_futex is 240 on ARM32 EABI and 202 on x86_64 (never use FUTEX_PRIVATE_FLAG across processes!)
@@ -120,17 +135,23 @@ namespace SpatialBridge
 
         public static uint UpmixModeToCode(string? mode)
         {
-            string m = (mode ?? "elevate-surrounds").Trim().ToLowerInvariant();
+            string m = (mode ?? "diffuse-height").Trim().ToLowerInvariant();
+            if (m == "purist-510") return UPMIX_PURIST_510;
+            if (m == "native-710-iamf") return UPMIX_NATIVE_710_IAMF;
+            if (m == "elevate-surrounds") return UPMIX_ELEVATE_SURROUNDS;
             if (m == "rear-to-height") return UPMIX_REAR_TO_HEIGHT;
             if (m == "direct") return UPMIX_DIRECT;
-            return UPMIX_ELEVATE_SURROUNDS;
+            return UPMIX_DIFFUSE_HEIGHT;
         }
 
         public static string CodeToUpmixMode(uint code) => code switch
         {
+            UPMIX_ELEVATE_SURROUNDS => "elevate-surrounds",
             UPMIX_REAR_TO_HEIGHT => "rear-to-height",
             UPMIX_DIRECT => "direct",
-            _ => "elevate-surrounds"
+            UPMIX_PURIST_510 => "purist-510",
+            UPMIX_NATIVE_710_IAMF => "native-710-iamf",
+            _ => "diffuse-height"
         };
 
         public static void InitializeHeader(

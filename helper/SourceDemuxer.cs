@@ -10,7 +10,8 @@ namespace SpatialBridge
 {
     internal sealed class RemuxOptions
     {
-        public string UpmixMode { get; set; } = "elevate-surrounds";
+        public string UpmixMode { get; set; } = "diffuse-height";
+        public string Plain71Mode { get; set; } = "diffuse-height"; // "diffuse-height" | "purist-510" | "native-710-iamf"
         public double StartSec { get; set; } = 0.0;
         public int? AudioTrackNumber { get; set; }
         public bool AllowFfmpegCli { get; set; } = false;
@@ -18,6 +19,32 @@ namespace SpatialBridge
         public long MaxOutputBytes { get; set; } = 0; // >0 stops cleanly once bounded Range prefix is produced
         public bool PreserveSeekTimestamps { get; set; } = false;
         public SpatialTelemetryState? Telemetry { get; set; }
+        internal AlsaWatermarkManager? WatermarkManager { get; set; }
+
+        public string ResolveEffectiveBedUpmix(bool useNative710)
+        {
+            if (useNative710) return "native-710-iamf";
+            string p71 = NormalizePlain71Mode(Plain71Mode);
+            string um = NormalizeUpmixMode(UpmixMode);
+            if (p71 == "purist-510" && (um == "diffuse-height" || um == "purist-510"))
+                return "purist-510";
+            return um;
+        }
+
+        public static string NormalizePlain71Mode(string? mode)
+        {
+            string m = (mode ?? "diffuse-height").Trim().ToLowerInvariant();
+            if (m == "purist-510" || m == "native-710-iamf") return m;
+            return "diffuse-height";
+        }
+
+        public static string NormalizeUpmixMode(string? mode)
+        {
+            string m = (mode ?? "diffuse-height").Trim().ToLowerInvariant();
+            if (m == "diffuse-height" || m == "purist-510" || m == "elevate-surrounds" || m == "rear-to-height" || m == "direct" || m == "native-710-iamf")
+                return m;
+            return "diffuse-height";
+        }
     }
 
     internal sealed record SourceTrackSummary(
@@ -468,7 +495,7 @@ namespace SpatialBridge
             Stream input,
             Stream output,
             IOpus512Encoder encoder,
-            string upmixMode = "elevate-surrounds",
+            string upmixMode = "diffuse-height",
             bool allowFfmpegCli = false)
         {
             using var src = new StreamRangeSource(input, leaveOpen: true);
@@ -562,19 +589,27 @@ namespace SpatialBridge
             double remDurationSec = (channels > 0 && sampleRate > 0 && bytesPerSample > 0)
                 ? (double)dataLen / (channels * sampleRate * bytesPerSample)
                 : 0.0;
-            var muxer = new Fmp4Muxer(videoConfig: null, preSkipSamples: (ushort)encoder.PreSkipSamples, audioBitrateBps: (uint)encoder.BitrateBps);
+            bool optInNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
+            bool useNative710 = optInNative710 && channels == 8 && channelMask != 0x0000503Fu;
+            var iamfLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
+            string effUpmix = opts.ResolveEffectiveBedUpmix(useNative710);
+
+            IDisposable? wmLease = optInNative710
+                ? (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1)
+                : null;
+            var muxer = new Fmp4Muxer(videoConfig: null, preSkipSamples: (ushort)encoder.PreSkipSamples, audioBitrateBps: (uint)encoder.BitrateBps, iamfLayout: iamfLayout);
             long outBytes = 0;
-            byte[] init = muxer.BuildInitSegment("Main", "5.1.2_WAV_Bridge", remDurationSec);
-            output.Write(init, 0, init.Length);
-            outBytes += init.Length;
-
-            var resampler = new PcmTo512FrameAccumulator(sampleRate, channels, channelMask, opts.UpmixMode);
-            var fragTus = new List<byte[]>(50);
             int totalTus = 0;
-
             byte[] readBuf = ArrayPool<byte>.Shared.Rent(16384);
             try
             {
+                byte[] init = muxer.BuildInitSegment("Main", useNative710 ? "7.1_Bed" : "5.1.2_WAV_Bridge", remDurationSec);
+                output.Write(init, 0, init.Length);
+                outBytes += init.Length;
+
+                var resampler = new PcmTo512FrameAccumulator(sampleRate, channels, channelMask, effUpmix);
+                var fragTus = new List<byte[]>(50);
+
                 long remaining = dataLen;
                 int carry = 0;
                 while (remaining > 0)
@@ -624,6 +659,7 @@ namespace SpatialBridge
             finally
             {
                 ArrayPool<byte>.Shared.Return(readBuf);
+                wmLease?.Dispose();
             }
 
             return new SourceRemuxSummary(true, "wav", null, isFloat ? "pcm_f32le" : $"pcm_s{bitsPerSample}le", channels, sampleRate, 0, totalTus, outBytes, null, "pcm-direct");
@@ -886,7 +922,42 @@ namespace SpatialBridge
                     }
                 }
 
-                var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps);
+                bool optInNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
+                bool isTrue3dTrack = false;
+                if (optInNative710 && audioTrack.Channels == 8 && (canonicalAudio == "truehd" || canonicalAudio == "dts") && scan.FirstClusterFileOffset >= 0 && source.SupportsRange)
+                {
+                    try
+                    {
+                        using var peekStream = source.OpenStreamAt(scan.FirstClusterFileOffset);
+                        if (TryReadElementHeader(peekStream, out uint pcid, out _) && pcid == 0x1F43B675)
+                        {
+                            int peekRead = 0;
+                            while (peekRead < 24 && TryReadElementHeader(peekStream, out uint cid, out ulong csz))
+                            {
+                                if (cid == 0x1F43B675) break;
+                                if (cid == 0xA3 && csz < 4 * 1024 * 1024)
+                                {
+                                    byte[] blk = ReadElementPayload(peekStream, csz, 4 * 1024 * 1024);
+                                    peekRead++;
+                                    if (TryUnpackFirstFrameForTrack(blk, audioTrack, out byte[]? frame) && frame != null)
+                                    {
+                                        var bs = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
+                                        isTrue3dTrack = bs.AtmosDetected || bs.DtsXDetected;
+                                        break;
+                                    }
+                                }
+                                else if (csz == ulong.MaxValue) break;
+                                else SkipBytes(peekStream, (long)csz);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                bool useNative710 = optInNative710 && audioTrack.Channels == 8 && !isTrue3dTrack;
+                var iamfLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
+                string effUpmix = opts.ResolveEffectiveBedUpmix(useNative710);
+
+                var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps, iamfLayout);
                 if (opts.PreserveSeekTimestamps && opts.StartSec > 0.0)
                 {
                     ulong vInit = videoCfg != null ? (ulong)Math.Round(opts.StartSec * videoCfg.Timescale) : 0UL;
@@ -898,7 +969,11 @@ namespace SpatialBridge
                     canonicalAudio == "opus" ? 48000 : (int)Math.Round(audioTrack.SamplingFrequency),
                     Math.Clamp(audioTrack.Channels, 1, 8),
                     0,
-                    opts.UpmixMode);
+                    effUpmix);
+
+                IDisposable? wmLease = optInNative710
+                    ? (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1)
+                    : null;
 
                 var pcmScratch = new List<short>(16384);
                 var fragVideo = new List<Fmp4VideoSample>(64);
@@ -919,7 +994,7 @@ namespace SpatialBridge
 
                 try
                 {
-                    byte[] init = muxer.BuildInitSegment("Main", "5.1.2_MKV_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remainingDurSec);
+                    byte[] init = muxer.BuildInitSegment("Main", useNative710 ? "7.1_Bed" : "5.1.2_MKV_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remainingDurSec);
                     output.Write(init, 0, init.Length);
                     outBytes += init.Length;
                     if (opts.MaxOutputBytes > 0 && outBytes >= opts.MaxOutputBytes)
@@ -1175,6 +1250,7 @@ namespace SpatialBridge
                 }
                 finally
                 {
+                    wmLease?.Dispose();
                     thdPipeline?.Dispose();
                     dtsPipeline?.Dispose();
                     decoder?.Dispose();
@@ -1391,13 +1467,17 @@ namespace SpatialBridge
             private int _srcRate;
             private int _srcChannels;
             private readonly uint _channelMask;
-            private readonly string _upmixMode;
+            private string _upmixMode;
             private readonly short[] _outFrame = new short[ChannelId512Generator.FrameSamples * 8];
+            private readonly short[] _dspIn71 = new short[ChannelId512Generator.FrameSamples * 8];
+            private readonly V5aPuristHilbert510 _v5a = new V5aPuristHilbert510();
+            private readonly V5bActiveMatrixVelvet _v5b = new V5bActiveMatrixVelvet();
+            private bool _useBlockDsp;
             private int _outPos;
             private double _srcPhase;
             private double _step;
 
-            // 1-pole high-pass filter (~250 Hz @ 48 kHz, alpha=0.968) keeps bass/LFE out of up-firing TFL/TFR drivers
+            // Legacy 1-pole high-pass filter (~250 Hz @ 48 kHz, alpha=0.968) retained for compatibility modes
             private const double HpfAlpha = 0.968;
             private double _hpfPrevInL, _hpfPrevOutL;
             private double _hpfPrevInR, _hpfPrevOutR;
@@ -1407,8 +1487,28 @@ namespace SpatialBridge
                 _srcRate = Math.Max(8000, srcRate);
                 _srcChannels = Math.Clamp(srcChannels, 1, 8);
                 _channelMask = channelMask;
-                _upmixMode = (upmixMode ?? "elevate-surrounds").ToLowerInvariant();
+                _upmixMode = RemuxOptions.NormalizeUpmixMode(upmixMode);
                 _step = (double)_srcRate / 48000.0;
+                UpdateBlockDspFlag();
+            }
+
+            public string UpmixMode => _upmixMode;
+
+            public void SetUpmixMode(string upmixMode)
+            {
+                string next = RemuxOptions.NormalizeUpmixMode(upmixMode);
+                if (next != _upmixMode)
+                {
+                    _upmixMode = next;
+                    UpdateBlockDspFlag();
+                }
+            }
+
+            private void UpdateBlockDspFlag()
+            {
+                _useBlockDsp = _channelMask != 0x0000503Fu
+                    && (_srcChannels == 8 || _srcChannels == 6)
+                    && (_upmixMode == "diffuse-height" || _upmixMode == "purist-510");
             }
 
             public void ReconfigureIfChanged(int srcRate, int srcChannels)
@@ -1420,6 +1520,7 @@ namespace SpatialBridge
                     _srcRate = r;
                     _srcChannels = c;
                     _step = (double)_srcRate / 48000.0;
+                    UpdateBlockDspFlag();
                 }
             }
 
@@ -1524,8 +1625,16 @@ namespace SpatialBridge
             public void Flush(Frame960Callback onFrame960)
             {
                 if (_outPos == 0) return;
-                _outFrame.AsSpan(_outPos * 8).Clear();
-                onFrame960(_outFrame);
+                if (_useBlockDsp)
+                {
+                    _dspIn71.AsSpan(_outPos * 8).Clear();
+                    RunBlockDspAndEmit(onFrame960);
+                }
+                else
+                {
+                    _outFrame.AsSpan(_outPos * 8).Clear();
+                    onFrame960(_outFrame);
+                }
                 _outPos = 0;
             }
 
@@ -1537,12 +1646,54 @@ namespace SpatialBridge
                 _hpfPrevOutL = 0;
                 _hpfPrevInR = 0;
                 _hpfPrevOutR = 0;
+                _v5a.Reset();
+                _v5b.Reset();
+                _dspIn71.AsSpan().Clear();
                 _outFrame.AsSpan().Clear();
+            }
+
+            private void RunBlockDspAndEmit(Frame960Callback onFrame960)
+            {
+                if (_upmixMode == "purist-510")
+                    _v5a.Process960(_dspIn71, _outFrame);
+                else
+                    _v5b.Process960(_dspIn71, _outFrame);
+                onFrame960(_outFrame);
             }
 
             private void EmitMappedSample(ReadOnlySpan<short> src, Frame960Callback onFrame960)
             {
                 int dst = _outPos * 8;
+                if (_useBlockDsp)
+                {
+                    // Stage canonical SMPTE 7.1 [FL, FR, FC, LFE, BL, BR, SL, SR] into zero-GC 960-sample frame buffer
+                    _dspIn71[dst + 0] = src[0];
+                    _dspIn71[dst + 1] = src[1];
+                    _dspIn71[dst + 2] = src[2];
+                    _dspIn71[dst + 3] = src[3];
+                    if (_srcChannels == 8)
+                    {
+                        _dspIn71[dst + 4] = src[4]; // BL
+                        _dspIn71[dst + 5] = src[5]; // BR
+                        _dspIn71[dst + 6] = src[6]; // SL
+                        _dspIn71[dst + 7] = src[7]; // SR
+                    }
+                    else // 6-ch SMPTE 5.1: BL/BR=0, SL/SR=src[4..5]
+                    {
+                        _dspIn71[dst + 4] = 0;
+                        _dspIn71[dst + 5] = 0;
+                        _dspIn71[dst + 6] = src[4];
+                        _dspIn71[dst + 7] = src[5];
+                    }
+                    _outPos++;
+                    if (_outPos == ChannelId512Generator.FrameSamples)
+                    {
+                        RunBlockDspAndEmit(onFrame960);
+                        _outPos = 0;
+                    }
+                    return;
+                }
+
                 short fl = 0, fr = 0, sl = 0, sr = 0, tfl = 0, tfr = 0, fc = 0, lfe = 0;
 
                 switch (_srcChannels)
@@ -1569,21 +1720,27 @@ namespace SpatialBridge
                         {
                             sl = src[4]; sr = src[5]; tfl = src[6]; tfr = src[7];
                         }
+                        else if (_upmixMode == "native-710-iamf")
+                        {
+                            // Native discrete IAMF 7.1.0 (loudspeaker_layout=5): [FL, FR, SL, SR, BL, BR, FC, LFE]
+                            // Slots [4]/[5] carry discrete BL/BR (coupled pair #3) instead of TFL/TFR!
+                            sl = src[6]; sr = src[7]; tfl = src[4]; tfr = src[5];
+                        }
                         else if (_upmixMode == "rear-to-height")
                         {
-                            // Exact 1:1 discrete mapping: SL/SR -> SL/SR, BL/BR -> TFL/TFR
+                            // Legacy compatibility mode: 1:1 BL/BR -> TFL/TFR (not recommended for plain 7.1)
                             sl = src[6]; sr = src[7]; tfl = src[4]; tfr = src[5];
                         }
                         else if (_upmixMode == "elevate-surrounds")
                         {
-                            // Cinema 7.1 -> 5.1.2 Eclipsa: Side surrounds + blended rear bed on SL/SR,
-                            // 250 Hz high-passed rear+side atmospheric cues on TFL/TFR up-firing speakers
+                            // Legacy compatibility mode: Side surrounds + blended rear bed on SL/SR,
+                            // 250 Hz high-passed rear+side cues on TFL/TFR
                             sl = ClampShort(src[6] + 0.35 * src[4]);
                             sr = ClampShort(src[7] + 0.35 * src[5]);
                             tfl = ClampShort(ApplyHpfL(0.75 * src[4] + 0.25 * src[6]));
                             tfr = ClampShort(ApplyHpfR(0.75 * src[5] + 0.25 * src[7]));
                         }
-                        else // "direct"
+                        else // "direct" (legacy compatibility, not recommended for 7.1)
                         {
                             if (_channelMask == 0x0000063Fu)
                             {

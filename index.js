@@ -339,6 +339,11 @@ module.exports = function (ctx) {
             if (parsed.query && parsed.query.upmix) {
                 qs += '&upmix=' + encodeURIComponent(String(parsed.query.upmix));
             }
+            if (parsed.query && parsed.query.plain71) {
+                qs += '&plain71=' + encodeURIComponent(String(parsed.query.plain71));
+            } else if (cfg.plain71Mode) {
+                qs += '&plain71=' + encodeURIComponent(String(cfg.plain71Mode));
+            }
             if (parsed.query && parsed.query.bitrate) {
                 qs += '&bitrate=' + encodeURIComponent(String(parsed.query.bitrate));
             }
@@ -640,6 +645,8 @@ module.exports = function (ctx) {
             mode: cfg.systemWideMode ? 'system-wide+proxy' : 'on-demand',
             systemWideMode: cfg.systemWideMode,
             systemWidePatchProfile: cfg.systemWidePatchProfile,
+            plain71Mode: cfg.plain71Mode,
+            alsaWatermark: (lastSystemWideState && lastSystemWideState.alsaWatermark) || (lastStatus.helper && lastStatus.helper.alsaWatermark) || null,
             systemWideVerify: lastSystemWideVerify,
             systemWideState: lastSystemWideState,
             circuitBreaker: lastCircuitBreaker,
@@ -766,6 +773,7 @@ module.exports = function (ctx) {
                     if (body && typeof body.systemWideAllSw === 'boolean') patch.systemWideAllSw = body.systemWideAllSw;
                     if (body && typeof body.systemWidePpWhitelist === 'boolean') patch.systemWidePpWhitelist = body.systemWidePpWhitelist;
                     if (body && typeof body.systemWidePatchProfile === 'string') patch.systemWidePatchProfile = body.systemWidePatchProfile;
+                    if (body && typeof body.plain71Mode === 'string') patch.plain71Mode = body.plain71Mode;
                     var next = saveConfig(patch);
                     return enableSystemWide(next).catch(function (err) {
                         saveConfig({ systemWideMode: false });
@@ -835,6 +843,7 @@ module.exports = function (ctx) {
                         bitrateKbps: st.config.bitrateKbps,
                         idleTimeoutSec: st.config.idleTimeoutSec,
                         upmixMode: st.config.upmixMode,
+                        plain71Mode: st.config.plain71Mode,
                         opusAvailable: pf.opusAvailable,
                         opusVersion: pf.opusVersion,
                         opusLibraryPath: pf.opusLibraryPath,

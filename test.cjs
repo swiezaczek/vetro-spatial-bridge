@@ -193,19 +193,30 @@ chain = chain.then(function () {
         assert.strictEqual(d.idleTimeoutSec, 15);
         assert.strictEqual(d.includeTestVideo, true);
         assert.strictEqual(d.testDurationSec, 18);
-        assert.strictEqual(d.upmixMode, 'elevate-surrounds');
+        assert.strictEqual(d.upmixMode, 'diffuse-height');
+        assert.strictEqual(d.plain71Mode, 'diffuse-height');
+        assert.strictEqual(d.systemWidePatchProfile, 'phase2c');
 
-        var c = configLib.normalize({ listenPort: 50000, helperPort: 50000, bitrateKbps: 99999, idleTimeoutSec: 1, testDurationSec: 999, upmixMode: 'rear-to-height' });
+        var c = configLib.normalize({ listenPort: 50000, helperPort: 50000, bitrateKbps: 99999, idleTimeoutSec: 1, testDurationSec: 999, upmixMode: 'purist-510', plain71Mode: 'native-710-iamf' });
         assert.strictEqual(c.listenPort, 50000);
         assert.strictEqual(c.helperPort, 50001);
         assert.strictEqual(c.bitrateKbps, 1024);
         assert.strictEqual(c.idleTimeoutSec, 5);
         assert.strictEqual(c.testDurationSec, 60);
-        assert.strictEqual(c.upmixMode, 'rear-to-height');
+        assert.strictEqual(c.upmixMode, 'purist-510');
+        assert.strictEqual(c.plain71Mode, 'native-710-iamf');
 
-        var bad = configLib.normalize({ upmixMode: 'bogus', systemWidePatchProfile: 'bogus' });
-        assert.strictEqual(bad.upmixMode, 'elevate-surrounds');
-        assert.strictEqual(bad.systemWidePatchProfile, 'full');
+        var bad = configLib.normalize({ upmixMode: 'bogus', plain71Mode: 'bogus', systemWidePatchProfile: 'bogus' });
+        assert.strictEqual(bad.upmixMode, 'diffuse-height');
+        assert.strictEqual(bad.plain71Mode, 'diffuse-height');
+        assert.strictEqual(bad.systemWidePatchProfile, 'phase2c');
+        assert.strictEqual(configLib.normalize({ upmixMode: 'elevate-surrounds' }).upmixMode, 'elevate-surrounds');
+        assert.strictEqual(configLib.normalize({ upmixMode: 'rear-to-height' }).upmixMode, 'rear-to-height');
+        assert.strictEqual(configLib.normalize({ upmixMode: 'direct' }).upmixMode, 'direct');
+        assert.strictEqual(configLib.normalize({ plain71Mode: 'purist-510' }).plain71Mode, 'purist-510');
+        assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'phase2c' }).systemWidePatchProfile, 'phase2c');
+        assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'phase2b' }).systemWidePatchProfile, 'full');
+        assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'full' }).systemWidePatchProfile, 'full');
         assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'mmf-only' }).systemWidePatchProfile, 'mmf-only');
         assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'ff-only' }).systemWidePatchProfile, 'ff-only');
         assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'mmf-no-autoplug' }).systemWidePatchProfile, 'mmf-no-autoplug');
@@ -848,6 +859,77 @@ chain = chain.then(function () {
         }).then(function () {
             assert.ok(cmds.some(function (c) { return c.indexOf('--dtsx-objects') >= 0 && c.indexOf('/tmp/vetro-spatial-bridge/VetroDcaXll.dll') >= 0; }),
                 'ensureServerRunning must verify VetroDcaXll.dll & pass --dtsx-objects when enabled');
+        });
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('DTS 7.1 + Phase 2c (V5a/V5b/V1+V9/V6): plain71Mode UI/CLI forwarding, direct warning, Phase 2c/2b profiles & FFmpeg 9.0.1 7.1.0 fMP4 check', function () {
+        // 1. UI exposes plain71Mode (diffuse-height / purist-510 / native-710-iamf), direct warning, ALSA WM chip, and Phase 2c + Phase 2b fallback profiles
+        var html = ui.renderPage('0.4.0-beta.1');
+        assert.ok(html.indexOf('id="cfgPlain71"') >= 0, 'UI must render cfgPlain71 selector');
+        assert.ok(html.indexOf('value="diffuse-height"') >= 0 && html.indexOf('value="purist-510"') >= 0 && html.indexOf('value="native-710-iamf"') >= 0,
+            'UI must expose diffuse-height, purist-510, and native-710-iamf options');
+        assert.ok(html.indexOf('NOT recommended for 7.1') >= 0, 'UI must clearly warn that direct mode is NOT recommended for 7.1');
+        assert.ok(html.indexOf('value="phase2c"') >= 0 && html.indexOf('value="full"') >= 0,
+            'UI must offer Phase 2c default and Phase 2b full fallback');
+        assert.ok(html.indexOf('id="stAlsaWm"') >= 0, 'UI must render ALSA Watermark Guard status chip');
+
+        // 2. helper-manager.js forwards --plain71-mode and --system-wide-profile phase2c / full cleanly
+        var cmds = [];
+        var hm = helperLib.createHelperManager({
+            pluginDir: __dirname,
+            execute: function (cmd) {
+                cmds.push(cmd);
+                if (cmd.indexOf('EXTRACTED_BYTES=') >= 0) {
+                    return Promise.resolve({ exit_code: 0, stdout: 'EXTRACTED_BYTES=440000 XLL_BYTES=46000\n' });
+                }
+                return Promise.resolve({ exit_code: 0, stdout: 'UNIT_STOPPED=inactive\n' });
+            },
+            probeHealth: function () {
+                return Promise.resolve({ ok: true, statusCode: 200, body: { ok: true } });
+            }
+        });
+
+        return hm.startSystemWideHelper({ helperPort: 47623, upmixMode: 'diffuse-height', plain71Mode: 'native-710-iamf', systemWidePatchProfile: 'phase2c' }).then(function () {
+            assert.ok(cmds.some(function (c) {
+                return c.indexOf('--upmix diffuse-height') >= 0 &&
+                    c.indexOf('--plain71-mode native-710-iamf') >= 0 &&
+                    c.indexOf('--system-wide-profile phase2c') >= 0;
+            }), 'startSystemWideHelper must pass --upmix, --plain71-mode, and --system-wide-profile phase2c');
+            cmds = [];
+            return hm.startSystemWideHelper({ helperPort: 47623, systemWidePatchProfile: 'full', plain71Mode: 'purist-510' });
+        }).then(function () {
+            assert.ok(cmds.some(function (c) {
+                return c.indexOf('--plain71-mode purist-510') >= 0 &&
+                    c.indexOf('--system-wide-profile full') >= 0;
+            }), 'startSystemWideHelper must support Phase 2b full fallback profile & purist-510');
+
+            // 3. FFmpeg 9.0.1 verification of C# --generate-test-710 (IAMF 7.1.0, layout=5, ss=[0,8])
+            var dotnetBin = process.env.DOTNET_BIN || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.dotnet', 'dotnet.exe') : 'dotnet');
+            var dllPath = path.join(__dirname, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'spatial-bridge.dll');
+            if (fs.existsSync(dllPath)) {
+                var tmp710 = path.join(os.tmpdir(), 'vsb_test_710_' + Date.now() + '.mp4');
+                try {
+                    var g = childProcess.spawnSync(dotnetBin, [dllPath, '--generate-test-710', tmp710, '--duration', '2', '--offline-stub'], { encoding: 'utf8' });
+                    assert.strictEqual(g.status, 0, '--generate-test-710 failed: ' + (g.stderr || g.stdout));
+                    var gj = JSON.parse(String(g.stdout || '').trim());
+                    assert.strictEqual(gj.ok, true, '7.1.0 fMP4 validation must pass');
+                    assert.strictEqual(gj.layout, '7.1.0', 'Must report layout 7.1.0');
+                    assert.deepStrictEqual(gj.mixSoundSystems, [0, 8], '7.1.0 mixSoundSystems must be [0, 8]');
+
+                    var fp = childProcess.spawnSync('ffprobe', ['-hide_banner', '-v', 'error', '-show_stream_groups', '-show_streams', tmp710], { encoding: 'utf8' });
+                    if (!fp.error) {
+                        assert.strictEqual(fp.status, 0, 'ffprobe 7.1.0 fMP4 failed: ' + fp.stderr);
+                        assert.ok(fp.stdout.indexOf('7.1') >= 0 && fp.stdout.indexOf('IAMF') >= 0, 'ffprobe must recognize IAMF 7.1 stream group');
+                        var fd = childProcess.spawnSync('ffmpeg', ['-hide_banner', '-v', 'error', '-i', tmp710, '-f', 'null', '-'], { encoding: 'utf8' });
+                        assert.strictEqual(fd.status, 0, 'ffmpeg decode 7.1.0 fMP4 failed: ' + fd.stderr);
+                        assert.strictEqual(String(fd.stderr || '').trim(), '', 'ffmpeg decode 7.1.0 must have 0 errors');
+                    }
+                } finally {
+                    try { if (fs.existsSync(tmp710)) fs.unlinkSync(tmp710); } catch (e) {}
+                }
+            }
         });
     });
 });

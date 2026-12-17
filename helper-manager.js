@@ -421,6 +421,8 @@ function createHelperManager(opts) {
                 '--test-duration', String(norm.testDurationSec),
                 '--video', norm.includeTestVideo ? '1' : '0',
                 '--upmix', norm.upmixMode,
+                '--plain71-mode', norm.plain71Mode,
+                '--system-wide-profile', norm.systemWidePatchProfile,
                 '--status-file', STATUS_PATH,
                 '--log-file', LOG_PATH
             ];
@@ -429,9 +431,6 @@ function createHelperManager(opts) {
             }
             if (norm.systemWideAllSw) {
                 args.push('--system-wide-all-sw');
-            }
-            if (norm.systemWidePatchProfile && norm.systemWidePatchProfile !== 'full') {
-                args.push('--system-wide-profile', norm.systemWidePatchProfile);
             }
             var parts = [];
             for (var i = 0; i < args.length; i++) {
@@ -485,6 +484,7 @@ function createHelperManager(opts) {
                     '--test-duration', String(norm.testDurationSec),
                     '--video', norm.includeTestVideo ? '1' : '0',
                     '--upmix', norm.upmixMode,
+                    '--plain71-mode', norm.plain71Mode,
                     '--status-file', STATUS_PATH
                 ];
                 if (norm.enableDtsXObjects) {

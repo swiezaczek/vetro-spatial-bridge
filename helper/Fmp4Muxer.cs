@@ -83,6 +83,7 @@ namespace SpatialBridge
         private readonly Fmp4VideoTrackConfig? _video;
         private readonly ushort _preSkipSamples;
         private readonly uint _audioBitrateBps;
+        private readonly Iamf512Builder.IamfLayoutKind _iamfLayout;
         private readonly uint _videoTrackId;
         private readonly uint _audioTrackId;
         private uint _seqNum;
@@ -92,11 +93,13 @@ namespace SpatialBridge
         public Fmp4Muxer(
             Fmp4VideoTrackConfig? videoConfig = null,
             ushort preSkipSamples = 312,
-            uint audioBitrateBps = 640000)
+            uint audioBitrateBps = 640000,
+            Iamf512Builder.IamfLayoutKind iamfLayout = Iamf512Builder.IamfLayoutKind.Layout512)
         {
             _video = videoConfig;
             _preSkipSamples = preSkipSamples;
             _audioBitrateBps = audioBitrateBps;
+            _iamfLayout = iamfLayout;
             _videoTrackId = videoConfig != null ? 1u : 0u;
             _audioTrackId = videoConfig != null ? 2u : 1u;
             _seqNum = 0;
@@ -140,7 +143,7 @@ namespace SpatialBridge
                     WriteVideoTrak(moov, _videoTrackId, _video, movieDurMs, vidDurTicks);
                 }
                 ulong audDurTicks = movieDurMs > 0 ? (ulong)Math.Round(durationSec * AudioTimescale) : 0UL;
-                WriteIamfAudioTrak(moov, _audioTrackId, _preSkipSamples, _audioBitrateBps, mixLabel, elementLabel, movieDurMs, audDurTicks);
+                WriteIamfAudioTrak(moov, _audioTrackId, _preSkipSamples, _audioBitrateBps, _iamfLayout, mixLabel, elementLabel, movieDurMs, audDurTicks);
                 WriteBox(moov, "mvex", mvex =>
                 {
                     if (movieDurMs > 0)
@@ -483,12 +486,13 @@ namespace SpatialBridge
             uint trackId,
             ushort preSkipSamples,
             uint audioBitrateBps,
+            Iamf512Builder.IamfLayoutKind iamfLayout,
             string mixLabel,
             string elementLabel,
             ulong movieDurMs,
             ulong audDurTicks)
         {
-            byte[] iacbPayload = Iamf512Builder.BuildIacbPayload(preSkipSamples, mixLabel, elementLabel);
+            byte[] iacbPayload = Iamf512Builder.BuildIacbPayload(iamfLayout, preSkipSamples, mixLabel, elementLabel);
 
             WriteBox(s, "trak", trak =>
             {

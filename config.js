@@ -9,17 +9,19 @@ var DEFAULTS = {
     includeTestVideo: true,
     testDurationSec: 18,
     layoutMode: 'dual-512-stereo',
-    upmixMode: 'elevate-surrounds',
+    upmixMode: 'diffuse-height',
+    plain71Mode: 'diffuse-height',
     enableDtsXObjects: false,
     systemWideMode: false,
     systemWideAllSw: false,
     systemWidePpWhitelist: true,
-    systemWidePatchProfile: 'full'
+    systemWidePatchProfile: 'phase2c'
 };
 
 var VALID_LAYOUT_MODES = ['dual-512-stereo'];
-var VALID_UPMIX_MODES = ['elevate-surrounds', 'rear-to-height', 'direct'];
-var VALID_PATCH_PROFILES = ['full', 'mmf-only', 'ff-only', 'mmf-no-autoplug'];
+var VALID_UPMIX_MODES = ['diffuse-height', 'purist-510', 'elevate-surrounds', 'rear-to-height', 'direct'];
+var VALID_PLAIN71_MODES = ['diffuse-height', 'purist-510', 'native-710-iamf'];
+var VALID_PATCH_PROFILES = ['phase2c', 'full', 'mmf-only', 'ff-only', 'mmf-no-autoplug'];
 
 function clampInt(val, min, max, fallback) {
     var n = typeof val === 'number' ? val : parseInt(val, 10);
@@ -64,7 +66,11 @@ function normalize(raw) {
     var upmixMode = String(raw.upmixMode || DEFAULTS.upmixMode).toLowerCase();
     if (VALID_UPMIX_MODES.indexOf(upmixMode) < 0) upmixMode = DEFAULTS.upmixMode;
 
+    var plain71Mode = String(raw.plain71Mode || DEFAULTS.plain71Mode).toLowerCase();
+    if (VALID_PLAIN71_MODES.indexOf(plain71Mode) < 0) plain71Mode = DEFAULTS.plain71Mode;
+
     var patchProfile = String(raw.systemWidePatchProfile || DEFAULTS.systemWidePatchProfile).toLowerCase();
+    if (patchProfile === 'phase2b') patchProfile = 'full';
     if (VALID_PATCH_PROFILES.indexOf(patchProfile) < 0) patchProfile = DEFAULTS.systemWidePatchProfile;
 
     return {
@@ -77,6 +83,7 @@ function normalize(raw) {
         testDurationSec: testDurationSec,
         layoutMode: layoutMode,
         upmixMode: upmixMode,
+        plain71Mode: plain71Mode,
         enableDtsXObjects: raw.enableDtsXObjects === true,
         systemWideMode: raw.systemWideMode === true,
         systemWideAllSw: raw.systemWideAllSw === true,
@@ -89,6 +96,7 @@ module.exports = {
     DEFAULTS: DEFAULTS,
     VALID_LAYOUT_MODES: VALID_LAYOUT_MODES,
     VALID_UPMIX_MODES: VALID_UPMIX_MODES,
+    VALID_PLAIN71_MODES: VALID_PLAIN71_MODES,
     VALID_PATCH_PROFILES: VALID_PATCH_PROFILES,
     normalize: normalize
 };

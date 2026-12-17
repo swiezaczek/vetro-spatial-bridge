@@ -36,6 +36,12 @@ namespace SpatialBridge
         }
 
         public void RecordF0Gate() => F0RecoveryGatedFrames++;
+
+        public void Reset()
+        {
+            ActiveMode = SpatialModes.BedUpmix;
+            Detail = null;
+        }
     }
 
     internal static class Spatial512PanMath

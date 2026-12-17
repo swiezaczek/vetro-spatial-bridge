@@ -22,9 +22,17 @@ namespace SpatialBridge
         public const byte ObuAudioFrameBase = 6; // ID0..ID4 -> OBU types 6..10 (headers 0x30, 0x38, 0x40, 0x48, 0x50)
         public const byte ObuSequenceHeader = 31;
 
+        public enum IamfLayoutKind
+        {
+            Layout512 = 0,
+            Layout710 = 1
+        }
+
         public const int LoudspeakerLayout512 = 3; // IAMF 1.0: 3 = 5.1.2 (FL,FR,SL,SR,TFL,TFR,FC,LFE)
+        public const int LoudspeakerLayout710 = 5; // IAMF 1.0: 5 = 7.1.0 (FL,FR,SL,SR,BL,BR,FC,LFE)
         public const int SoundSystemStereo = 0;    // ITU-R BS.2051-3 Sound System A (Stereo)
         public const int SoundSystem512 = 2;       // ITU-R BS.2051-3 Sound System C (5.1.2)
+        public const int SoundSystem710 = 8;       // ITU-R BS.2051-3 Sound System I (7.1.0)
 
         public static byte[] EncodeLeb128(uint value)
         {
@@ -96,8 +104,30 @@ namespace SpatialBridge
         public static byte[] BuildDualLayout512DescriptorObus(
             ushort preSkipSamples = 312,
             string mixLabel = "Main",
-            string elementLabel = "5.1.2_Spatial_Bridge")
+            string elementLabel = "5.1.2_Spatial_Bridge") =>
+            BuildDualLayoutDescriptorObus(IamfLayoutKind.Layout512, preSkipSamples, mixLabel, elementLabel);
+
+        /// <summary>
+        /// Builds the 4 IAMF v1.0.0 descriptor OBUs for native discrete 7.1.0 (V1: loudspeaker_layout=5,
+        /// sound_system=8, dual-layout stereo + 7.1.0, 113 B raw OBUs / 115 B iacb verified in FFmpeg 9.0.1).
+        /// </summary>
+        public static byte[] BuildDualLayout710DescriptorObus(
+            ushort preSkipSamples = 312,
+            string mixLabel = "Main",
+            string elementLabel = "7.1_Bed") =>
+            BuildDualLayoutDescriptorObus(IamfLayoutKind.Layout710, preSkipSamples, mixLabel, elementLabel);
+
+        public static byte[] BuildDualLayoutDescriptorObus(
+            IamfLayoutKind layout,
+            ushort preSkipSamples = 312,
+            string mixLabel = "Main",
+            string? elementLabel = null)
         {
+            bool is710 = layout == IamfLayoutKind.Layout710;
+            int lsLayout = is710 ? LoudspeakerLayout710 : LoudspeakerLayout512;
+            int soundSys = is710 ? SoundSystem710 : SoundSystem512;
+            string effLabel = elementLabel ?? (is710 ? "7.1_Bed" : "5.1.2_Spatial_Bridge");
+
             var all = new List<byte>(160);
 
             // 1) OBU_IA_SEQUENCE_HEADER (type 31): "iamf", primary=0 (Simple), additional=0 (Simple)
@@ -118,8 +148,9 @@ namespace SpatialBridge
             cc.Add(0);
             all.AddRange(WrapObu(ObuCodecConfig, cc.ToArray()));
 
-            // 3) OBU_IA_AUDIO_ELEMENT (type 1): id=1, CHANNEL_BASED, 5 substreams (3 coupled + 2 mono = 5.1.2)
-            // Includes default Demixing parameter definition matching FFmpeg 9.0.1 S95H-verified clip.
+            // 3) OBU_IA_AUDIO_ELEMENT (type 1): id=1, CHANNEL_BASED, 5 substreams (3 coupled + 2 mono)
+            //    5.1.2 (layout=3): FL+FR, SL+SR, TFL+TFR, FC, LFE
+            //    7.1.0 (layout=5): FL+FR, SL+SR, BL+BR,   FC, LFE
             var ae = new List<byte>(32);
             ae.AddRange(EncodeLeb128(1)); // audio_element_id = 1
             ae.Add(0x00);                 // audio_element_type = 0 (CHANNEL_BASED)
@@ -139,13 +170,13 @@ namespace SpatialBridge
             ae.Add(0x00);                 // default_w(4b)=0 | reserved(4b)=0
             // scalable_channel_layout_config: num_layers=1 (bits 7..5)
             ae.Add(1 << 5);
-            // layer 0: loudspeaker_layout=3 (5.1.2, bits 7..4), output_gain=0, recon_gain=0
-            ae.Add(LoudspeakerLayout512 << 4);
+            // layer 0: loudspeaker_layout (3=5.1.2 or 5=7.1.0, bits 7..4), output_gain=0, recon_gain=0
+            ae.Add((byte)(lsLayout << 4));
             ae.Add(SubstreamCount);
             ae.Add(CoupledSubstreamCount);
             all.AddRange(WrapObu(ObuAudioElement, ae.ToArray()));
 
-            // 4) OBU_IA_MIX_PRESENTATION (type 2): dual-layout (Sound System A stereo + Sound System C 5.1.2)
+            // 4) OBU_IA_MIX_PRESENTATION (type 2): dual-layout (Sound System A stereo + Sound System C 5.1.2 / I 7.1.0)
             var mp = new List<byte>(96);
             mp.AddRange(EncodeLeb128(2)); // mix_presentation_id = 2
             mp.AddRange(EncodeLeb128(1)); // count_label = 1
@@ -154,7 +185,7 @@ namespace SpatialBridge
             mp.AddRange(EncodeLeb128(1)); // num_sub_mixes = 1
             mp.AddRange(EncodeLeb128(1)); // num_audio_elements = 1
             mp.AddRange(EncodeLeb128(1)); // audio_element_id = 1
-            WriteCString(mp, elementLabel);
+            WriteCString(mp, effLabel);
             // rendering_config: headphones_rendering_mode=0, reserved=0, ext_size=0
             mp.Add(0x00);
             mp.AddRange(EncodeLeb128(0));
@@ -168,15 +199,15 @@ namespace SpatialBridge
             mp.AddRange(EncodeLeb128(SampleRate));
             mp.Add(0x80);
             WriteI16BE(mp, 0);
-            // Dual loudspeaker layouts: [0] Stereo (0x80), [1] 5.1.2 (0x88)
+            // Dual loudspeaker layouts: [0] Stereo (0x80), [1] 5.1.2 (0x88) or 7.1.0 (0xA0)
             mp.AddRange(EncodeLeb128(2));
             // Layout 0: Stereo (layout_type=2, sound_system=0)
             mp.Add((byte)((2 << 6) | (SoundSystemStereo << 2)));
             mp.Add(0x00); // info_type = 0
             WriteI16BE(mp, -23 * 256); // integrated_loudness = -23 LKFS
             WriteI16BE(mp, -1 * 256);  // digital_peak = -1 dBFS
-            // Layout 1: 5.1.2 (layout_type=2, sound_system=2)
-            mp.Add((byte)((2 << 6) | (SoundSystem512 << 2)));
+            // Layout 1: 5.1.2 (sound_system=2 -> 0x88) or 7.1.0 (sound_system=8 -> 0xA0)
+            mp.Add((byte)((2 << 6) | (soundSys << 2)));
             mp.Add(0x00); // info_type = 0
             WriteI16BE(mp, -23 * 256);
             WriteI16BE(mp, -1 * 256);
@@ -192,9 +223,22 @@ namespace SpatialBridge
         public static byte[] BuildIacbPayload(
             ushort preSkipSamples = 312,
             string mixLabel = "Main",
-            string elementLabel = "5.1.2_Spatial_Bridge")
+            string elementLabel = "5.1.2_Spatial_Bridge") =>
+            BuildIacbPayload(IamfLayoutKind.Layout512, preSkipSamples, mixLabel, elementLabel);
+
+        public static byte[] BuildIacbPayload710(
+            ushort preSkipSamples = 312,
+            string mixLabel = "Main",
+            string elementLabel = "7.1_Bed") =>
+            BuildIacbPayload(IamfLayoutKind.Layout710, preSkipSamples, mixLabel, elementLabel);
+
+        public static byte[] BuildIacbPayload(
+            IamfLayoutKind layout,
+            ushort preSkipSamples = 312,
+            string mixLabel = "Main",
+            string? elementLabel = null)
         {
-            byte[] obus = BuildDualLayout512DescriptorObus(preSkipSamples, mixLabel, elementLabel);
+            byte[] obus = BuildDualLayoutDescriptorObus(layout, preSkipSamples, mixLabel, elementLabel);
             byte[] sizeLeb = EncodeLeb128((uint)obus.Length);
             byte[] payload = new byte[1 + sizeLeb.Length + obus.Length];
             payload[0] = 1; // configurationVersion = 1
@@ -434,17 +478,23 @@ namespace SpatialBridge
                 }
             }
 
+            bool layoutMatch512 = lsLayout == LoudspeakerLayout512
+                && soundSystems.Count == 2
+                && soundSystems[0] == SoundSystemStereo
+                && soundSystems[1] == SoundSystem512;
+            bool layoutMatch710 = lsLayout == LoudspeakerLayout710
+                && soundSystems.Count == 2
+                && soundSystems[0] == SoundSystemStereo
+                && soundSystems[1] == SoundSystem710;
+
             bool ok = cfgVer == 1
                 && iaCode == "iamf"
                 && codecId == "Opus"
                 && samplesPerFrame == SamplesPerFrame
                 && sampleRate == SampleRate
-                && lsLayout == LoudspeakerLayout512
                 && subCnt == SubstreamCount
                 && cplCnt == CoupledSubstreamCount
-                && soundSystems.Count == 2
-                && soundSystems[0] == SoundSystemStereo
-                && soundSystems[1] == SoundSystem512;
+                && (layoutMatch512 || layoutMatch710);
 
             return new IacbValidationResult(
                 ok,

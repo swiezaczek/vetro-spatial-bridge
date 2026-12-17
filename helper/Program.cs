@@ -37,7 +37,7 @@ namespace SpatialBridge
             if (HasFlag(args, "--serve"))
                 return await RunServeAsync(args);
 
-            if (HasFlag(args, "--generate-test-512"))
+            if (HasFlag(args, "--generate-test-512") || HasFlag(args, "--generate-test-710"))
                 return RunGenerateTest512(args);
 
             if (HasFlag(args, "--remux"))
@@ -188,7 +188,8 @@ namespace SpatialBridge
                 BitrateKbps = GetIntArg(args, "--bitrate", 640),
                 TestDurationSec = GetIntArg(args, "--test-duration", 18),
                 IncludeTestVideo = GetIntArg(args, "--video", 1) != 0,
-                UpmixMode = GetStringArg(args, "--upmix") ?? "elevate-surrounds",
+                UpmixMode = GetStringArg(args, "--upmix") ?? "diffuse-height",
+                Plain71Mode = GetStringArg(args, "--plain71-mode") ?? "diffuse-height",
                 StatusFilePath = GetStringArg(args, "--status-file"),
                 LogFilePath = GetStringArg(args, "--log-file"),
                 AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
@@ -196,21 +197,40 @@ namespace SpatialBridge
                 EnableDtsXObjects = HasFlag(args, "--dtsx-objects"),
                 SystemWideMode = HasFlag(args, "--system-wide"),
                 SystemWideAllSw = HasFlag(args, "--system-wide-all-sw"),
-                SystemWidePatchProfile = SystemWidePatcher.NormalizePatchProfile(GetStringArg(args, "--system-wide-profile"))
+                SystemWidePatchProfile = SystemWidePatcher.NormalizePatchProfile(GetStringArg(args, "--system-wide-profile") ?? "phase2c")
             };
 
             using var cts = new CancellationTokenSource();
-            Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { cts.Cancel(); } catch { } };
+            Console.CancelKeyPress += (_, e) =>
+            {
+                e.Cancel = true;
+                try { AlsaWatermarkManager.Default.RestoreOriginalIfModified(); } catch { }
+                cts.Cancel();
+            };
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                try { AlsaWatermarkManager.Default.RestoreOriginalIfModified(); } catch { }
+                try { cts.Cancel(); } catch { }
+            };
 
             using var server = new LocalHttpServer(opts);
-            await server.RunAsync(cts.Token);
+            try
+            {
+                await server.RunAsync(cts.Token);
+            }
+            finally
+            {
+                try { AlsaWatermarkManager.Default.RestoreOriginalIfModified(); } catch { }
+            }
             return 0;
         }
 
         private static int RunGenerateTest512(string[] args)
         {
-            string? outPath = GetStringArg(args, "--generate-test-512");
+            bool explicit710 = HasFlag(args, "--generate-test-710");
+            string? outPath = explicit710
+                ? GetStringArg(args, "--generate-test-710")
+                : GetStringArg(args, "--generate-test-512");
             if (string.IsNullOrWhiteSpace(outPath))
             {
                 PrintJson(new { ok = false, error = "missing-output-path" });
@@ -220,19 +240,25 @@ namespace SpatialBridge
             int bitrate = GetIntArg(args, "--bitrate", 640);
             bool includeVideo = GetIntArg(args, "--video", 1) != 0;
             bool allowStub = HasFlag(args, "--offline-stub");
+            string layoutArg = (GetStringArg(args, "--layout") ?? (explicit710 ? "7.1.0" : "5.1.2")).Trim();
+            Iamf512Builder.IamfLayoutKind layout = (explicit710 || layoutArg == "7.1.0" || layoutArg == "710")
+                ? Iamf512Builder.IamfLayoutKind.Layout710
+                : Iamf512Builder.IamfLayoutKind.Layout512;
 
             using IOpus512Encoder enc = CreateCliEncoder(bitrate, allowStub);
-            byte[] fmp4 = LocalHttpServer.GenerateFiniteTest512Fmp4(enc, dur, includeVideo);
+            byte[] fmp4 = LocalHttpServer.GenerateFiniteTest512Fmp4(enc, dur, includeVideo, layout);
             File.WriteAllBytes(outPath!, fmp4);
             var val = Fmp4Muxer.ValidateFmp4(fmp4);
             PrintJson(new
             {
                 ok = val.Ok,
                 outPath,
+                layout = layout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0" : "5.1.2",
                 bytes = fmp4.Length,
                 backend = enc.BackendName,
                 temporalUnits = val.AudioTemporalUnits,
                 moofCount = val.MoofCount,
+                mixSoundSystems = val.Iacb?.MixSoundSystems,
                 error = val.Error
             });
             return val.Ok ? 0 : 1;
@@ -248,27 +274,37 @@ namespace SpatialBridge
                 return 2;
             }
             int bitrate = GetIntArg(args, "--bitrate", 640);
-            string upmix = GetStringArg(args, "--upmix") ?? "elevate-surrounds";
+            string upmix = GetStringArg(args, "--upmix") ?? "diffuse-height";
+            string plain71 = GetStringArg(args, "--plain71-mode") ?? "diffuse-height";
             double startSec = GetDoubleArg(args, "--start", 0.0);
             int? audioTrack = int.TryParse(GetStringArg(args, "--audio-track"), out int at) ? at : (int?)null;
             bool allowStub = HasFlag(args, "--offline-stub");
             bool allowCli = HasFlag(args, "--allow-ffmpeg-cli");
             bool enableDtsXObj = HasFlag(args, "--dtsx-objects");
 
-            using IOpus512Encoder enc = CreateCliEncoder(bitrate, allowStub);
-            using var fsIn = File.OpenRead(inPath!);
-            using var src = new StreamRangeSource(fsIn);
-            using var fsOut = File.Create(outPath!);
-            var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, fsOut, enc, new RemuxOptions
+            try
             {
-                UpmixMode = upmix,
-                StartSec = startSec,
-                AudioTrackNumber = audioTrack,
-                AllowFfmpegCli = allowCli,
-                EnableDtsXObjects = enableDtsXObj
-            });
-            PrintJson(summary);
-            return summary.Ok ? 0 : 1;
+                using IOpus512Encoder enc = CreateCliEncoder(bitrate, allowStub);
+                using var fsIn = File.OpenRead(inPath!);
+                using var src = new StreamRangeSource(fsIn);
+                using var fsOut = File.Create(outPath!);
+                var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, fsOut, enc, new RemuxOptions
+                {
+                    UpmixMode = upmix,
+                    Plain71Mode = plain71,
+                    StartSec = startSec,
+                    AudioTrackNumber = audioTrack,
+                    AllowFfmpegCli = allowCli,
+                    EnableDtsXObjects = enableDtsXObj,
+                    WatermarkManager = AlsaWatermarkManager.Default
+                });
+                PrintJson(summary);
+                return summary.Ok ? 0 : 1;
+            }
+            finally
+            {
+                try { AlsaWatermarkManager.Default.RestoreOriginalIfModified(); } catch { }
+            }
         }
 
         private static int RunVerifyFmp4(string[] args)
@@ -289,21 +325,24 @@ namespace SpatialBridge
         {
             string? mmfPath = GetStringArg(args, "--mmf");
             string? ffPath = GetStringArg(args, "--ff");
-            if (!string.IsNullOrWhiteSpace(mmfPath) && !string.IsNullOrWhiteSpace(ffPath))
+            string arch = SystemWidePatcher.NormalizeArch(GetStringArg(args, "--arch") ?? SystemWidePatcher.ARCH_PHASE2C);
+            if (!string.IsNullOrWhiteSpace(mmfPath))
             {
-                if (!File.Exists(mmfPath) || !File.Exists(ffPath))
+                bool needFf = arch != SystemWidePatcher.ARCH_PHASE2C;
+                if (!File.Exists(mmfPath) || (needFf && (string.IsNullOrWhiteSpace(ffPath) || !File.Exists(ffPath))))
                 {
                     PrintJson(new { ok = false, error = "file-not-found" });
                     return 1;
                 }
                 byte[] mmf = File.ReadAllBytes(mmfPath);
-                byte[] ff = File.ReadAllBytes(ffPath);
-                var plan = SystemWidePatcher.DiscoverFromBuffers(mmf, ff, mmfPath, ffPath);
+                byte[] ff = (!string.IsNullOrWhiteSpace(ffPath) && File.Exists(ffPath)) ? File.ReadAllBytes(ffPath) : Array.Empty<byte>();
+                var plan = SystemWidePatcher.DiscoverFromBuffers(mmf, ff, mmfPath, ffPath ?? SystemWidePatcher.LIB_FF, arch);
                 PrintJson(new
                 {
                     ok = plan.Ok,
                     otaBlocked = plan.OtaBlocked,
                     error = plan.Error,
+                    arch = plan.Arch,
                     firmwareId = plan.FirmwareId,
                     discoveryMode = plan.DiscoveryMode,
                     mmfSha256 = plan.MmfSha256,
@@ -322,9 +361,16 @@ namespace SpatialBridge
 
         private static int RunRestoreSystemWide()
         {
-            var r = SystemWidePatcher.RestoreLiveToStock();
-            PrintJson(r);
-            return r.Ok ? 0 : 1;
+            try
+            {
+                var r = SystemWidePatcher.RestoreLiveToStock();
+                PrintJson(r);
+                return r.Ok ? 0 : 1;
+            }
+            finally
+            {
+                try { AlsaWatermarkManager.Default.RestoreOriginalIfModified(); } catch { }
+            }
         }
 
         private static IOpus512Encoder CreateCliEncoder(int bitrateKbps, bool allowStub)

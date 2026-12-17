@@ -49,6 +49,10 @@ namespace SpatialBridge.Tests
             Run("Krok 2 Phase 1.5: AudioBitstreamInspector (>4096 B, 0x02000850/D0-D4), real TrueHD Atmos OAMD & real DTS:X MKV remux + F0 gate", DtsXAndOamdTests.TestPhase15InspectorTrueHdOamdAndDtsXRemux);
             Run("Hardening: Real Blu-ray/IMAX D0/D1/D3 corpus vectors, FastBitReader null guard, DtsSyncFramer split-EXSS & delay=2 sync_off=0", DtsXAndOamdTests.TestRealCorpusD0D1D3AndEdgeGuards);
             Run("Hardening: PBR mid-stream seek (frame 8082 sync=false F0 gate), 0-leak Q15 unfold, corrupt-pkt lock, desync guard & 0 B Pipeline GC", DtsXAndOamdTests.TestPbrMidStreamSeekF0GateCorruptPacketAndPipelineZeroGc);
+            Run("V5a/V5b 7.1->5.1.2 DSP: dialogue <-50dB, rear transient <-14dB, comb <0.1dB, alloc=0 B & GC=[0,0,0]", Dts71Phase2cTests.TestV5aAndV5bPsychoacousticMetricsAndZeroGc);
+            Run("V1 IAMF 7.1.0 (115B iacb, layout=5, ss=8) + FFmpeg 9.0.1 -f iamf & fMP4 validation for BOTH 5.1.2 and 7.1.0", Dts71Phase2cTests.TestV1Iamf710AndFfmpeg901Validation);
+            Run("V9 ALSA Watermark Guard: 0 writes by default, reversible 1->0->1 on native-710-iamf, exception & nested lease safety", Dts71Phase2cTests.TestV9AlsaWatermarkGuardReversibility);
+            Run("V6 Phase 2c (Arch C2): 3 MMF/0 FFmpeg @0x0c5e50, slimmed cave, TrueHD Atmos OAMD & DTS:X 7.1.4 & Plain 7.1 sidecar unification", Dts71Phase2cTests.TestV6Phase2cArchC2AndSidecarUnification);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
@@ -1143,7 +1147,7 @@ namespace SpatialBridge.Tests
 
             byte[] mmfStock = File.ReadAllBytes(mmfPath);
             byte[] ffStock  = File.ReadAllBytes(ffPath);
-            var plan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, ffStock, mmfPath, ffPath);
+            var plan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, ffStock, mmfPath, ffPath, SystemWidePatcher.ARCH_PHASE2B);
             Assert(plan.Ok && !plan.OtaBlocked, $"DiscoverFromBuffers failed: {plan.Error}");
             Assert(plan.FirmwareId == "s95h-tizen9-0090", $"FirmwareId={plan.FirmwareId}");
             Assert(plan.DiscoveryMode == "verified-baseline", $"DiscoveryMode={plan.DiscoveryMode}");
@@ -1183,9 +1187,9 @@ namespace SpatialBridge.Tests
             Assert(cave.TotalBytes > 800 && cave.TotalBytes <= (int)plan.CaveMaxBytes, $"Cave size out of expected bounds: {cave.TotalBytes} / {plan.CaveMaxBytes}");
             // Verify entire cave stays strictly inside single 4 KiB page 0x139000..0x139fff!
             Assert((cave.CaveFileOffset >> 12) == ((cave.CaveFileOffset + (uint)cave.TotalBytes - 1u) >> 12), "Cave must fit inside a single 4 KiB r-xp page");
-            // Verify HDR_FN_GET_RESOURCE & HDR_OMX_SRC_PROBE_FN_VA + zero-overlap tightly packed string table
+            // Verify HDR_FN_GET_RESOURCE & HDR_SRC_PROBE_FN_VA + zero-overlap tightly packed string table
             Assert(BitConverter.ToUInt32(cave.CaveBytes, SystemWidePatcher.HDR_FN_GET_RESOURCE) == ((0xA0000000u + 0x08956Cu) | 1u), "HDR_FN_GET_RESOURCE VA mismatch");
-            Assert(BitConverter.ToUInt32(cave.CaveBytes, SystemWidePatcher.HDR_OMX_SRC_PROBE_FN_VA) == ((0xA0000000u + cave.OmxSrcProbeOffset) | 1u), "HDR_OMX_SRC_PROBE_FN_VA mismatch");
+            Assert(BitConverter.ToUInt32(cave.CaveBytes, SystemWidePatcher.HDR_SRC_PROBE_FN_VA) == ((0xA0000000u + cave.SrcProbeOffset) | 1u), "HDR_SRC_PROBE_FN_VA mismatch");
             string ReadCaveStr(int off)
             {
                 int end = Array.IndexOf(cave.CaveBytes, (byte)0, off);
@@ -1208,18 +1212,22 @@ namespace SpatialBridge.Tests
             Assert(ReadCaveStr(SystemWidePatcher.STR_IAMF_CODEC_ID) == "iamf-codec-id", "STR_IAMF_CODEC_ID");
             Assert(ReadCaveStr(SystemWidePatcher.STR_OPUS) == "opus", "STR_OPUS");
 
-            // Optional dump for Capstone instruction-by-instruction verification of cave + ALL 10 patch sites!
+            // Optional dump for Capstone instruction-by-instruction verification of cave + ALL 10 Phase 2b patch sites!
             if (Environment.GetEnvironmentVariable("SPATIAL_DUMP_CAVE") == "1")
             {
+                Directory.CreateDirectory(@"E:\tmp\s95h-phase2");
                 var apPatch = plan.MmfPatches.First(p => p.Label == "mmf_autoplug_truehd_noini");
                 string json = System.Text.Json.JsonSerializer.Serialize(new
                 {
+                    arch = "phase2b",
                     caveBaseVa = 0xA0000000u + cave.CaveFileOffset,
+                    codeStartVa = 0xA0000000u + cave.CaveFileOffset + cave.CodeStartRel,
                     hookVa = 0xA0000000u + cave.HookOffset,
                     destroyVa = 0xA0000000u + cave.DestroyOffset,
                     probeVa = 0xA0000000u + cave.ProbeOffset,
-                    omxSrcProbeVa = 0xA0000000u + cave.OmxSrcProbeOffset,
+                    srcProbeVa = 0xA0000000u + cave.SrcProbeOffset,
                     caveTotalBytes = cave.TotalBytes,
+                    caveMaxBytes = plan.CaveMaxBytes,
                     caveHex = Compat.ToHexLower(cave.CaveBytes),
                     apOff = apPatch.FileOffset,
                     apHex = Compat.ToHexLower(apPatch.Replacement),
@@ -1262,7 +1270,7 @@ namespace SpatialBridge.Tests
             // OTA Fail-Closed Test: corrupt anchor -> MUST refuse to patch!
             byte[] badFf = (byte[])ffStock.Clone();
             badFf[plan.FfPatches[0].FileOffset - 2] ^= 0xFF;
-            var badPlan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, badFf);
+            var badPlan = SystemWidePatcher.DiscoverFromBuffers(mmfStock, badFf, arch: SystemWidePatcher.ARCH_PHASE2B);
             Assert(!badPlan.Ok && badPlan.OtaBlocked, "Corrupted binary MUST fail closed with OtaBlocked=true");
         }
 
@@ -1382,9 +1390,10 @@ namespace SpatialBridge.Tests
                     out var ifunc30,
                     out var diag30,
                     out var first4_30);
-                Assert(miss30.Count == 0, "Missing symbols in full 30/30 S95H check: " + string.Join(",", miss30));
-                Assert(ifunc30.Count == 0, "Unexpected IFUNCs in full 30/30 check: " + string.Join(",", ifunc30));
-                Assert(all30.Count == 30 && first4_30.Count == 30, $"Expected 30/30 symbols + first4 bytes, got {all30.Count}/{first4_30.Count}");
+                Assert(miss30.Count == 0, "Missing symbols in full 31/31 S95H check: " + string.Join(",", miss30));
+                Assert(ifunc30.Count == 0, "Unexpected IFUNCs in full 31/31 check: " + string.Join(",", ifunc30));
+                Assert(all30.Count == 31 && first4_30.Count == 31, $"Expected 31/31 symbols + first4 bytes, got {all30.Count}/{first4_30.Count}");
+                Assert(all30.ContainsKey("gst_structure_get_name"), "gst_structure_get_name must be resolved from S95H libgstreamer");
                 Assert(diag30.Any(n => n.Contains("libgstreamer-1.0.so.0.2208.0") && n.Contains("rxp_vaddr=0x47450000")), "Missing prelinked libgstreamer diag");
                 Assert(diag30.Any(n => n.Contains("libglib-2.0.so.0.8000.5") && n.Contains("rxp_vaddr=0x43480000")), "Missing prelinked libglib diag");
                 Assert(diag30.Any(n => n.Contains("libc-2.30.so") && n.Contains("rxp_vaddr=0x42e10000")), "Missing prelinked libc diag");

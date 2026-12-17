@@ -178,7 +178,27 @@ namespace SpatialBridge
             else if (aud.Timescale > 0 && aud.Duration > 0) totalDurSec = (double)aud.Duration / aud.Timescale;
             double remDurSec = totalDurSec > 0.0 ? Math.Max(0.0, totalDurSec - actualStartSec) : 0.0;
 
-            var muxer = new Fmp4Muxer(vidCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps);
+            bool optInNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
+            bool isTrue3dTrack = false;
+            if (optInNative710 && aud.Channels == 8 && (canonicalAudio == "truehd" || canonicalAudio == "dts") && audSamples.Count > 0)
+            {
+                try
+                {
+                    int peekLen = (int)Math.Min(audSamples[0].Size, 4096u);
+                    byte[] peek = new byte[peekLen];
+                    if (source.ReadAt(audSamples[0].FileOffset, peek, peekLen) >= 4)
+                    {
+                        var bs = AudioBitstreamInspector.Inspect(canonicalAudio, peek);
+                        isTrue3dTrack = bs.AtmosDetected || bs.DtsXDetected;
+                    }
+                }
+                catch { }
+            }
+            bool useNative710 = optInNative710 && aud.Channels == 8 && !isTrue3dTrack;
+            var iamfLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
+            string effUpmix = opts.ResolveEffectiveBedUpmix(useNative710);
+
+            var muxer = new Fmp4Muxer(vidCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps, iamfLayout);
             if (opts.PreserveSeekTimestamps && actualStartSec > 0.0)
             {
                 ulong vInit = vidCfg != null ? (ulong)Math.Round(actualStartSec * vidCfg.Timescale) : 0UL;
@@ -212,7 +232,11 @@ namespace SpatialBridge
                 aud.SampleRate > 0 ? aud.SampleRate : 48000,
                 Math.Clamp(aud.Channels, 1, 8),
                 0,
-                opts.UpmixMode);
+                effUpmix);
+
+            IDisposable? wmLease = optInNative710
+                ? (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1)
+                : null;
 
             var pcmScratch = new List<short>(16384);
             var fragVideo = new List<Fmp4VideoSample>(64);
@@ -226,7 +250,7 @@ namespace SpatialBridge
 
             try
             {
-                byte[] init = muxer.BuildInitSegment("Main", "5.1.2_MP4_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remDurSec);
+                byte[] init = muxer.BuildInitSegment("Main", useNative710 ? "7.1_Bed" : "5.1.2_MP4_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remDurSec);
                 output.Write(init, 0, init.Length);
                 outBytes += init.Length;
                 if (opts.MaxOutputBytes > 0 && outBytes >= opts.MaxOutputBytes)
@@ -371,6 +395,7 @@ namespace SpatialBridge
             }
             finally
             {
+                wmLease?.Dispose();
                 thdPipeline?.Dispose();
                 dtsPipeline?.Dispose();
                 decoder?.Dispose();
