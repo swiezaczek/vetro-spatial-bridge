@@ -693,12 +693,17 @@ namespace SpatialBridge
                     await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", probe, ct);
                     return;
                 }
+                bool headIs710 = RemuxOptions.NormalizePlain71Mode(plain71) == "native-710-iamf"
+                    && probe.SelectedAudioChannels == 8
+                    && !probe.AtmosDetected
+                    && !probe.DtsXDetected;
+                string headLayoutHdr = headIs710 ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)";
                 string h = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: video/mp4\r\n" +
                     "Accept-Ranges: bytes\r\n" +
                     "Cache-Control: no-store\r\n" +
                     "X-Spatial-Codec: IAMF_OPUS\r\n" +
-                    "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
+                    $"X-Spatial-Layout: {headLayoutHdr}\r\n" +
                     $"X-Spatial-Mode: {probe.ExpectedSpatialMode}\r\n" +
                     $"X-Spatial-Source-Audio: {probe.SelectedAudioCanonical ?? "unknown"}({probe.SelectedAudioChannels}ch)\r\n" +
                     "Connection: close\r\n\r\n";
@@ -767,12 +772,13 @@ namespace SpatialBridge
                 int sendLen = (int)(actualEnd - probeStart + 1);
                 long estTotal = src.Length > actualEnd + 1 ? src.Length : (buf.Length < wantTotalBytes ? buf.Length : 0);
                 string totalStr = estTotal > 0 ? estTotal.ToString(CultureInfo.InvariantCulture) : "*";
+                string probeLayoutHdr = probeTelemetry.ActiveLayout == "7.1.0" ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)";
                 string pHdr = "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Type: video/mp4\r\n" +
                     "Accept-Ranges: bytes\r\n" +
                     "Cache-Control: no-store\r\n" +
                     "X-Spatial-Codec: IAMF_OPUS\r\n" +
-                    "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
+                    $"X-Spatial-Layout: {probeLayoutHdr}\r\n" +
                     $"X-Spatial-Mode: {probeTelemetry.ActiveMode}\r\n" +
                     $"Content-Range: bytes {probeStart}-{actualEnd}/{totalStr}\r\n" +
                     $"Content-Length: {sendLen}\r\n" +
@@ -795,7 +801,7 @@ namespace SpatialBridge
                     _lastBedArch = streamTelemetry.BedDecoderArch;
                     WriteStatusFile("streaming");
                 }
-            }, () => streamTelemetry.ActiveMode);
+            }, () => streamTelemetry.ActiveMode, () => streamTelemetry.ActiveLayout);
             try
             {
                 var remuxOpts = new RemuxOptions
@@ -967,15 +973,17 @@ namespace SpatialBridge
             private readonly CancellationToken _ct;
             private readonly Action _onProgress;
             private readonly Func<string>? _getSpatialMode;
+            private readonly Func<string>? _getSpatialLayout;
             private byte[]? _pendingInitChunk;
             public bool HeadersSent { get; private set; }
 
-            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct, Action onProgress, Func<string>? getSpatialMode = null)
+            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct, Action onProgress, Func<string>? getSpatialMode = null, Func<string>? getSpatialLayout = null)
             {
                 _net = net;
                 _ct = ct;
                 _onProgress = onProgress;
                 _getSpatialMode = getSpatialMode;
+                _getSpatialLayout = getSpatialLayout;
             }
 
             public override bool CanRead => false;
@@ -1023,8 +1031,9 @@ namespace SpatialBridge
                 {
                     HeadersSent = true;
                     string mode = _getSpatialMode?.Invoke() ?? SpatialModes.BedUpmix;
+                    string layout = (_getSpatialLayout?.Invoke() == "7.1.0") ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)";
                     byte[] hdr = Encoding.ASCII.GetBytes(
-                        $"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nX-Spatial-Mode: {mode}\r\nConnection: close\r\n\r\n");
+                        $"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: {layout}\r\nX-Spatial-Mode: {mode}\r\nConnection: close\r\n\r\n");
                     _net.Write(hdr, 0, hdr.Length);
                 }
                 if (_pendingInitChunk != null)

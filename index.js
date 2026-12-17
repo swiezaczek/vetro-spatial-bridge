@@ -338,6 +338,8 @@ module.exports = function (ctx) {
             var qs = '?url=' + encodeURIComponent(check.url);
             if (parsed.query && parsed.query.upmix) {
                 qs += '&upmix=' + encodeURIComponent(String(parsed.query.upmix));
+            } else if (cfg.upmixMode) {
+                qs += '&upmix=' + encodeURIComponent(String(cfg.upmixMode));
             }
             if (parsed.query && parsed.query.plain71) {
                 qs += '&plain71=' + encodeURIComponent(String(parsed.query.plain71));
@@ -774,6 +776,7 @@ module.exports = function (ctx) {
                     if (body && typeof body.systemWidePpWhitelist === 'boolean') patch.systemWidePpWhitelist = body.systemWidePpWhitelist;
                     if (body && typeof body.systemWidePatchProfile === 'string') patch.systemWidePatchProfile = body.systemWidePatchProfile;
                     if (body && typeof body.plain71Mode === 'string') patch.plain71Mode = body.plain71Mode;
+                    if (body && typeof body.upmixMode === 'string') patch.upmixMode = body.upmixMode;
                     var next = saveConfig(patch);
                     return enableSystemWide(next).catch(function (err) {
                         saveConfig({ systemWideMode: false });

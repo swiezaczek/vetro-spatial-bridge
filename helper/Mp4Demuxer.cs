@@ -184,12 +184,18 @@ namespace SpatialBridge
             {
                 try
                 {
-                    int peekLen = (int)Math.Min(audSamples[0].Size, 4096u);
-                    byte[] peek = new byte[peekLen];
-                    if (source.ReadAt(audSamples[0].FileOffset, peek, peekLen) >= 4)
+                    int maxPeekSamples = Math.Min(audSamples.Count, 8);
+                    for (int p = 0; p < maxPeekSamples && !isTrue3dTrack; p++)
                     {
-                        var bs = AudioBitstreamInspector.Inspect(canonicalAudio, peek);
-                        isTrue3dTrack = bs.AtmosDetected || bs.DtsXDetected;
+                        int peekLen = (int)Math.Min(audSamples[p].Size, 65536u);
+                        if (peekLen < 4) continue;
+                        byte[] peek = new byte[peekLen];
+                        if (source.ReadAt(audSamples[p].FileOffset, peek, peekLen) >= 4)
+                        {
+                            var bs = AudioBitstreamInspector.Inspect(canonicalAudio, peek);
+                            if (bs.AtmosDetected || bs.DtsXDetected)
+                                isTrue3dTrack = true;
+                        }
                     }
                 }
                 catch { }
@@ -207,6 +213,7 @@ namespace SpatialBridge
             }
             bool isRawPcm = canonicalAudio == "pcm";
             var telemetry = opts.Telemetry ?? new SpatialTelemetryState();
+            telemetry.SetLayout(useNative710 ? "7.1.0" : "5.1.2");
             TrueHdOamd512Pipeline? thdPipeline = null;
             DtsX512Pipeline? dtsPipeline = null;
             IAudioFrameDecoder? decoder = null;
@@ -234,9 +241,7 @@ namespace SpatialBridge
                 0,
                 effUpmix);
 
-            IDisposable? wmLease = optInNative710
-                ? (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1)
-                : null;
+            IDisposable? wmLease = null;
 
             var pcmScratch = new List<short>(16384);
             var fragVideo = new List<Fmp4VideoSample>(64);
@@ -250,6 +255,8 @@ namespace SpatialBridge
 
             try
             {
+                if (optInNative710)
+                    wmLease = (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1);
                 byte[] init = muxer.BuildInitSegment("Main", useNative710 ? "7.1_Bed" : "5.1.2_MP4_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remDurSec);
                 output.Write(init, 0, init.Length);
                 outBytes += init.Length;

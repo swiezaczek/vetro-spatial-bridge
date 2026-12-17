@@ -17,6 +17,7 @@ namespace SpatialBridge
     internal sealed class SpatialTelemetryState
     {
         public string ActiveMode { get; private set; } = SpatialModes.BedUpmix;
+        public string ActiveLayout { get; private set; } = "5.1.2";
         public string? Detail { get; private set; }
         public long DtsX714Frames { get; private set; }
         public long DtsXObjFrames { get; private set; }
@@ -37,9 +38,15 @@ namespace SpatialBridge
 
         public void RecordF0Gate() => F0RecoveryGatedFrames++;
 
+        public void SetLayout(string layout)
+        {
+            ActiveLayout = layout == "7.1.0" ? "7.1.0" : "5.1.2";
+        }
+
         public void Reset()
         {
             ActiveMode = SpatialModes.BedUpmix;
+            ActiveLayout = "5.1.2";
             Detail = null;
         }
     }
@@ -211,6 +218,8 @@ namespace SpatialBridge
         public string BackendName => "managed-truehd-oamd";
         public int SampleRate { get; private set; } = 48000;
         public int Channels { get; private set; } = 8;
+        public bool HasDecodedHeader => _lastChCount > 0;
+        public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
 
         public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry)
         {
@@ -287,11 +296,13 @@ namespace SpatialBridge
 
                 if (_hasOamd)
                 {
+                    OnBeforeEmitPcm?.Invoke(true, chCnt, sr);
                     RenderOamdFrame(nsamp, chCnt, sr, resampler, onFrame960);
                     _telemetry.RecordFrame(SpatialModes.TrueHdOamd, _cachedDetail);
                 }
                 else
                 {
+                    OnBeforeEmitPcm?.Invoke(false, chCnt, sr);
                     EmitBedFallbackFrame(nsamp, chCnt, sr, resampler, onFrame960);
                     _telemetry.RecordFrame(SpatialModes.BedUpmix, _cachedDetail);
                 }
@@ -683,6 +694,10 @@ namespace SpatialBridge
         private int _cachedDetailSr;
 
         public string BackendName { get; }
+        public int BedChannels => _bedChannels;
+        public int BedSampleRate => _bedSampleRate;
+        public bool HasDecodedBed => _bedFrameIndex > 0;
+        public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
         internal bool PhaseDesyncTripped => _phaseDesyncTripped;
 
         public DtsX512Pipeline(
@@ -985,11 +1000,13 @@ namespace SpatialBridge
                 if (matched != null && matched.Valid && !f0Blocked && !_phaseDesyncTripped && bedLayoutOk &&
                     matched.FrameSamples == frameLen && !matched.FoldPlan.HasUnknown)
                 {
+                    OnBeforeEmitPcm?.Invoke(true, _bedChannels, _bedSampleRate);
                     RenderUnfoldedDtsXFrame(matched, frameLen, resampler, onFrame960);
                 }
                 else
                 {
                     if (f0Blocked) _telemetry.RecordF0Gate();
+                    OnBeforeEmitPcm?.Invoke(false, _bedChannels, _bedSampleRate);
                     EmitBedFifoChunkFallback(frameLen, resampler, onFrame960);
                     string detail = f0Blocked
                         ? "F0 XLL recovery gate (bed-upmix)"

@@ -593,16 +593,17 @@ namespace SpatialBridge
             bool useNative710 = optInNative710 && channels == 8 && channelMask != 0x0000503Fu;
             var iamfLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
             string effUpmix = opts.ResolveEffectiveBedUpmix(useNative710);
+            opts.Telemetry?.SetLayout(useNative710 ? "7.1.0" : "5.1.2");
 
-            IDisposable? wmLease = optInNative710
-                ? (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1)
-                : null;
-            var muxer = new Fmp4Muxer(videoConfig: null, preSkipSamples: (ushort)encoder.PreSkipSamples, audioBitrateBps: (uint)encoder.BitrateBps, iamfLayout: iamfLayout);
+            IDisposable? wmLease = null;
             long outBytes = 0;
             int totalTus = 0;
             byte[] readBuf = ArrayPool<byte>.Shared.Rent(16384);
             try
             {
+                if (optInNative710)
+                    wmLease = (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1);
+                var muxer = new Fmp4Muxer(videoConfig: null, preSkipSamples: (ushort)encoder.PreSkipSamples, audioBitrateBps: (uint)encoder.BitrateBps, iamfLayout: iamfLayout);
                 byte[] init = muxer.BuildInitSegment("Main", useNative710 ? "7.1_Bed" : "5.1.2_WAV_Bridge", remDurationSec);
                 output.Write(init, 0, init.Length);
                 outBytes += init.Length;
@@ -931,19 +932,37 @@ namespace SpatialBridge
                         using var peekStream = source.OpenStreamAt(scan.FirstClusterFileOffset);
                         if (TryReadElementHeader(peekStream, out uint pcid, out _) && pcid == 0x1F43B675)
                         {
-                            int peekRead = 0;
-                            while (peekRead < 24 && TryReadElementHeader(peekStream, out uint cid, out ulong csz))
+                            int elemRead = 0;
+                            int audioFramesChecked = 0;
+                            while (elemRead < 256 && audioFramesChecked < 8 && !isTrue3dTrack && TryReadElementHeader(peekStream, out uint cid, out ulong csz))
                             {
+                                elemRead++;
                                 if (cid == 0x1F43B675) break;
                                 if (cid == 0xA3 && csz < 4 * 1024 * 1024)
                                 {
                                     byte[] blk = ReadElementPayload(peekStream, csz, 4 * 1024 * 1024);
-                                    peekRead++;
                                     if (TryUnpackFirstFrameForTrack(blk, audioTrack, out byte[]? frame) && frame != null)
                                     {
+                                        audioFramesChecked++;
                                         var bs = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
-                                        isTrue3dTrack = bs.AtmosDetected || bs.DtsXDetected;
-                                        break;
+                                        if (bs.AtmosDetected || bs.DtsXDetected) isTrue3dTrack = true;
+                                    }
+                                }
+                                else if (cid == 0xA0 && csz < 4 * 1024 * 1024)
+                                {
+                                    byte[] grp = ReadElementPayload(peekStream, csz, 4 * 1024 * 1024);
+                                    int gp = 0;
+                                    while (gp < grp.Length && !isTrue3dTrack && audioFramesChecked < 8)
+                                    {
+                                        if (!TryReadElementHeaderSpan(grp, ref gp, out uint gid, out ulong gsz)) break;
+                                        if (gid == 0xA1 && gp + (int)gsz <= grp.Length &&
+                                            TryUnpackFirstFrameForTrack(grp.AsSpan(gp, (int)gsz), audioTrack, out byte[]? frame) && frame != null)
+                                        {
+                                            audioFramesChecked++;
+                                            var bs = AudioBitstreamInspector.Inspect(canonicalAudio, frame);
+                                            if (bs.AtmosDetected || bs.DtsXDetected) isTrue3dTrack = true;
+                                        }
+                                        gp += (int)gsz;
                                     }
                                 }
                                 else if (csz == ulong.MaxValue) break;
@@ -956,6 +975,7 @@ namespace SpatialBridge
                 bool useNative710 = optInNative710 && audioTrack.Channels == 8 && !isTrue3dTrack;
                 var iamfLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
                 string effUpmix = opts.ResolveEffectiveBedUpmix(useNative710);
+                telemetry.SetLayout(useNative710 ? "7.1.0" : "5.1.2");
 
                 var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps, iamfLayout);
                 if (opts.PreserveSeekTimestamps && opts.StartSec > 0.0)
@@ -971,9 +991,7 @@ namespace SpatialBridge
                     0,
                     effUpmix);
 
-                IDisposable? wmLease = optInNative710
-                    ? (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1)
-                    : null;
+                IDisposable? wmLease = null;
 
                 var pcmScratch = new List<short>(16384);
                 var fragVideo = new List<Fmp4VideoSample>(64);
@@ -994,6 +1012,8 @@ namespace SpatialBridge
 
                 try
                 {
+                    if (optInNative710)
+                        wmLease = (opts.WatermarkManager ?? AlsaWatermarkManager.Default).AcquireLease(useNative710 ? 0 : 1);
                     byte[] init = muxer.BuildInitSegment("Main", useNative710 ? "7.1_Bed" : "5.1.2_MKV_Bridge", opts.PreserveSeekTimestamps ? totalDurSec : remainingDurSec);
                     output.Write(init, 0, init.Length);
                     outBytes += init.Length;
@@ -1654,10 +1674,11 @@ namespace SpatialBridge
 
             private void RunBlockDspAndEmit(Frame960Callback onFrame960)
             {
+                bool foldRears = _srcChannels == 8;
                 if (_upmixMode == "purist-510")
-                    _v5a.Process960(_dspIn71, _outFrame);
+                    _v5a.Process960(_dspIn71, _outFrame, foldRears);
                 else
-                    _v5b.Process960(_dspIn71, _outFrame);
+                    _v5b.Process960(_dspIn71, _outFrame, foldRears);
                 onFrame960(_outFrame);
             }
 

@@ -359,6 +359,8 @@ namespace SpatialBridge
         {
             lock (_sync)
             {
+                for (int i = 0; i < _activeLeases.Count; i++)
+                    _activeLeases[i].Disposed = true;
                 _activeLeases.Clear();
                 return RestoreOriginalLocked();
             }

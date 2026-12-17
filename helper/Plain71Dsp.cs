@@ -141,26 +141,37 @@ namespace SpatialBridge
             _hR.Reset();
         }
 
-        public void Process960(ReadOnlySpan<short> src71, Span<short> dst512)
+        public void Process960(ReadOnlySpan<short> src71, Span<short> dst512, bool foldRears = true)
         {
             fixed (short* pSrc = src71)
             fixed (short* pDst = dst512)
             {
-                Process960(pSrc, pDst);
+                Process960(pSrc, pDst, foldRears);
             }
         }
 
-        public void Process960(short* src, short* dst)
+        public void Process960(short* src, short* dst, bool foldRears = true)
         {
             for (int i = 0; i < 960; i++)
             {
                 int s = i * 8;
                 dst[s + 0] = src[s + 0]; // FL
                 dst[s + 1] = src[s + 1]; // FR
-                int sl = (int)_hL.FoldQuadrature(src[s + 6], src[s + 4]);
-                int sr = (int)_hR.FoldQuadrature(src[s + 7], src[s + 5]);
-                dst[s + 2] = (short)(sl > 32767 ? 32767 : (sl < -32768 ? -32768 : sl));
-                dst[s + 3] = (short)(sr > 32767 ? 32767 : (sr < -32768 ? -32768 : sr));
+                if (foldRears)
+                {
+                    float fsl = _hL.FoldQuadrature(src[s + 6], src[s + 4]);
+                    float fsr = _hR.FoldQuadrature(src[s + 7], src[s + 5]);
+                    int sl = (int)(fsl >= 0f ? fsl + 0.5f : fsl - 0.5f);
+                    int sr = (int)(fsr >= 0f ? fsr + 0.5f : fsr - 0.5f);
+                    dst[s + 2] = (short)(sl > 32767 ? 32767 : (sl < -32768 ? -32768 : sl));
+                    dst[s + 3] = (short)(sr > 32767 ? 32767 : (sr < -32768 ? -32768 : sr));
+                }
+                else
+                {
+                    // 5.1 input (no BL/BR): preserve exact unity 0.00 dB surround level
+                    dst[s + 2] = src[s + 6];
+                    dst[s + 3] = src[s + 7];
+                }
                 dst[s + 4] = 0;          // TFL: absolute digital silence
                 dst[s + 5] = 0;          // TFR: absolute digital silence
                 dst[s + 6] = src[s + 2]; // FC
@@ -236,16 +247,16 @@ namespace SpatialBridge
             _eSlow = 1e-6f;
         }
 
-        public void Process960(ReadOnlySpan<short> src71, Span<short> dst512)
+        public void Process960(ReadOnlySpan<short> src71, Span<short> dst512, bool foldRears = true)
         {
             fixed (short* pSrc = src71)
             fixed (short* pDst = dst512)
             {
-                Process960(pSrc, pDst);
+                Process960(pSrc, pDst, foldRears);
             }
         }
 
-        public void Process960(short* src, short* dst)
+        public void Process960(short* src, short* dst, bool foldRears = true)
         {
             fixed (float* rL = _ringL, rR = _ringR, gL = _tapGainL, gR = _tapGainR)
             fixed (int* pL = _tapPosL, pR = _tapPosR)
@@ -295,10 +306,21 @@ namespace SpatialBridge
                         dst[s + 6] = src[s + 2];
                         dst[s + 7] = src[s + 3];
 
-                        int slOut = (int)_hL.FoldQuadrature(sl, bl);
-                        int srOut = (int)_hR.FoldQuadrature(sr, br);
-                        dst[s + 2] = (short)(slOut > 32767 ? 32767 : (slOut < -32768 ? -32768 : slOut));
-                        dst[s + 3] = (short)(srOut > 32767 ? 32767 : (srOut < -32768 ? -32768 : srOut));
+                        if (foldRears)
+                        {
+                            float fsl = _hL.FoldQuadrature(sl, bl);
+                            float fsr = _hR.FoldQuadrature(sr, br);
+                            int slOut = (int)(fsl >= 0f ? fsl + 0.5f : fsl - 0.5f);
+                            int srOut = (int)(fsr >= 0f ? fsr + 0.5f : fsr - 0.5f);
+                            dst[s + 2] = (short)(slOut > 32767 ? 32767 : (slOut < -32768 ? -32768 : slOut));
+                            dst[s + 3] = (short)(srOut > 32767 ? 32767 : (srOut < -32768 ? -32768 : srOut));
+                        }
+                        else
+                        {
+                            // 5.1 input (no BL/BR): preserve exact unity 0.00 dB surround level
+                            dst[s + 2] = src[s + 6];
+                            dst[s + 3] = src[s + 7];
+                        }
 
                         float fSide = 0.5f * (fl - fr);
                         float rl = _hpfL.Step(0.25f * fSide + 0.55f * (sl - 0.35f * sr) + 0.45f * (bl - 0.35f * br)) * curG;
@@ -316,8 +338,8 @@ namespace SpatialBridge
                         }
                         _wr = (w + 1) & RingMask;
 
-                        int tl = (int)accL;
-                        int trI = (int)accR;
+                        int tl = (int)(accL >= 0f ? accL + 0.5f : accL - 0.5f);
+                        int trI = (int)(accR >= 0f ? accR + 0.5f : accR - 0.5f);
                         dst[s + 4] = (short)(tl > 32767 ? 32767 : (tl < -32768 ? -32768 : tl));
                         dst[s + 5] = (short)(trI > 32767 ? 32767 : (trI < -32768 ? -32768 : trI));
                     }

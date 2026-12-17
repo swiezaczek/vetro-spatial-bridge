@@ -890,15 +890,15 @@ namespace SpatialBridge
 
                 em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
                 em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_TRUEHD_MIME);
-                em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRCMP);
+                em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRSTR);
                 em.CmpImm(Thumb2Emitter.R0, 0);
-                em.Bcc16(Thumb2Emitter.COND_EQ, "hook_match_thd");
+                em.Bcc16(Thumb2Emitter.COND_NE, "hook_match_thd");
 
                 em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
                 em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_DTS_MIME);
-                em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRCMP);
+                em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_STRSTR);
                 em.CmpImm(Thumb2Emitter.R0, 0);
-                em.BccW(Thumb2Emitter.COND_NE, "hook_fallback");
+                em.BccW(Thumb2Emitter.COND_EQ, "hook_fallback");
 
                 em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.CODEC_DTS_ES);
                 em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x10);
@@ -1576,7 +1576,7 @@ namespace SpatialBridge
             em.Mov(Thumb2Emitter.R8, Thumb2Emitter.R11);
             em.Label("buf_chunk_capped");
 
-            // memcpy(shm + 0x100, pcm_ptr, chunk)
+            // memcpy(shm + 0x200, pcm_ptr, chunk)
             em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_REQ_BUF);
             em.Mov(Thumb2Emitter.R1, Thumb2Emitter.R10);
             em.Mov(Thumb2Emitter.R2, Thumb2Emitter.R8);

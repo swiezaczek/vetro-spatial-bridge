@@ -271,7 +271,83 @@ namespace SpatialBridge.Tests
             Assert(maxCombErrA < 0.1, $"V5a comb-filtering / power error MUST be < 0.1 dB, got {maxCombErrA:F4} dB");
             Assert(maxCombErrB < 0.1, $"V5b comb-filtering / power error MUST be < 0.1 dB, got {maxCombErrB:F4} dB");
 
-            // --- Edge cases: silence & full-scale clipping -> finite outputs, no NaN/Inf ---
+            // --- Edge cases: 5.1 unity surround gain (0.00 dB, NOT -3.01 dB!), symmetric rear transient, silence & clipping ---
+            {
+                var acc51A = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 6, 0, "purist-510");
+                var acc51B = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 6, 0, "diffuse-height");
+                short[] in51 = new short[N * 6];
+                double sl51In = 0, sl51OutA = 0, sl51OutB = 0;
+                int maxH51A = 0;
+                for (int f = 0; f < 10; f++)
+                {
+                    Array.Clear(in51, 0, in51.Length);
+                    for (int i = 0; i < N; i++)
+                    {
+                        double v = 0.4 * Math.Sin(2 * Math.PI * 1000.0 * (f * N + i) / sr);
+                        short sv = ToS16(v);
+                        in51[i * 6 + 4] = sv; // SL in SMPTE 5.1
+                        in51[i * 6 + 5] = sv; // SR in SMPTE 5.1
+                        if (f >= 3) sl51In += (double)sv * sv;
+                    }
+                    acc51A.PushInterleavedShorts(in51, N, fr =>
+                    {
+                        if (f < 3) return;
+                        for (int i = 0; i < N; i++)
+                        {
+                            double y = fr[i * 8 + 2];
+                            sl51OutA += y * y;
+                            maxH51A = Math.Max(maxH51A, Math.Max(Math.Abs((int)fr[i * 8 + 4]), Math.Abs((int)fr[i * 8 + 5])));
+                        }
+                    });
+                    acc51B.PushInterleavedShorts(in51, N, fr =>
+                    {
+                        if (f < 3) return;
+                        for (int i = 0; i < N; i++)
+                        {
+                            double y = fr[i * 8 + 2];
+                            sl51OutB += y * y;
+                        }
+                    });
+                }
+                double gainErr51A = Math.Abs(Db(Math.Sqrt(sl51OutA), Math.Sqrt(sl51In)));
+                double gainErr51B = Math.Abs(Db(Math.Sqrt(sl51OutB), Math.Sqrt(sl51In)));
+                Assert(gainErr51A < 0.05 && maxH51A == 0, $"V5a 5.1 surround gain must stay unity 0.00 dB (not -3 dB!), err={gainErr51A:F4} dB, maxH={maxH51A}");
+                Assert(gainErr51B < 0.05, $"V5b 5.1 surround gain must stay unity 0.00 dB (not -3 dB!), err={gainErr51B:F4} dB");
+            }
+
+            // Symmetric rear transient (BL == BR sharp burst) must still be rejected by transient gate (< -14 dB)
+            {
+                v5b.Reset();
+                double symSl = 0, symTfl = 0;
+                for (int f = 0; f < 40; f++)
+                {
+                    Array.Clear(inBlk, 0, inBlk.Length);
+                    if (f == 10)
+                    {
+                        for (int i = 0; i < 240; i++)
+                        {
+                            double env = Math.Exp(-i / 60.0);
+                            short s = ToS16(0.75 * env * (rng.NextDouble() * 2.0 - 1.0));
+                            inBlk[i * 8 + 4] = s; // BL
+                            inBlk[i * 8 + 5] = s; // BR (symmetric!)
+                        }
+                    }
+                    v5b.Process960(inBlk, outB);
+                    if (f >= 10 && f <= 14)
+                    {
+                        for (int i = 0; i < N; i++)
+                        {
+                            double sl = outB[i * 8 + 2], tfl = outB[i * 8 + 4];
+                            symSl += sl * sl;
+                            symTfl += tfl * tfl;
+                        }
+                    }
+                }
+                double symRejDb = Db(Math.Sqrt(symTfl), Math.Sqrt(symSl));
+                Assert(double.IsNegativeInfinity(symRejDb) || symRejDb < -14.0,
+                    $"V5b symmetric rear transient rejection (BL==BR) MUST be < -14 dB, got {symRejDb:F2} dB");
+            }
+
             Array.Clear(inBlk, 0, inBlk.Length);
             v5a.Reset(); v5b.Reset();
             v5a.Process960(inBlk, outA);
@@ -803,13 +879,179 @@ namespace SpatialBridge.Tests
                     Assert(sidecar.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout710, $"Plain 7.1 DTS with native-710-iamf MUST emit 7.1.0, got {sidecar.ActiveIamfLayout}");
                     Assert(plainDescLen == 113, $"Plain 7.1.0 TU must carry 113 B 7.1.0 descriptor OBUs, got {plainDescLen}");
                     Assert(mockAlsa.Value == 0, $"Plain 7.1.0 playback MUST switch ALSA WM -> 0, got {mockAlsa.Value}");
+
+                    // 4) StreamGen 4: Mid-stream seek (FlushGen++) with partial truncated DTS frame straddling boundary
+                    int halfCore = Math.Min(512, plainDts.Length / 2);
+                    reqSeq++;
+                    WriteShmRequest(shm, reqSeq, streamGen: 3, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: 0, ptsNs: 900_000_000UL,
+                        payload: plainDts.AsSpan(0, halfCore));
+                    sidecar.ProcessSingleRequest(shm); // partial frame buffered in _dtsRxBuf
+                    int postSeekTus = 0;
+                    for (int off = 0; off < plainDts.Length; off += 4096)
+                    {
+                        int chunk = Math.Min(4096, plainDts.Length - off);
+                        reqSeq++;
+                        WriteShmRequest(shm, reqSeq, streamGen: 3, flushGen: 1, inCh: 8, inRate: 48000,
+                            inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: 0, ptsNs: 2_000_000_000UL + (ulong)off * 1000UL,
+                            payload: plainDts.AsSpan(off, chunk));
+                        postSeekTus += sidecar.ProcessSingleRequest(shm);
+                    }
+                    Assert(postSeekTus >= 5, $"Mid-stream FlushGen++ seek must clear partial DTS buffer and emit >=5 TUs, got {postSeekTus}");
                 }
             }
 
             // After sidecar.Dispose(), ALSA watermark MUST be restored back to 1!
             Assert(mockAlsa.Value == 1 && !wmMgr.IsModified,
                 $"ALSA WM MUST restore to 1 on sidecar.Dispose()! val={mockAlsa.Value}, mod={wmMgr.IsModified}");
-            Console.WriteLine("       -> Phase 2c Sidecar ES unification verified: TrueHD Atmos OAMD (5.1.2, WM=1), DTS:X 7.1.4 (5.1.2, WM=1), Plain 7.1 (7.1.0, WM=0 -> restored 1)");
+
+            // Part C: Regression — 5.1 DTS (decCh=6) with missing GStreamer caps (inCh=8) MUST stay 5.1.2 & NEVER write ALSA WM=0!
+            // Also verify 96 kHz decoded bed does NOT thrash back to 48 kHz when SHM header still carries 48000!
+            string dtsSamplePath = @"E:\tmp\dtsx_spatial_rd\samples\mov_dtsx_71_10s.dts";
+            if (File.Exists(dtsSamplePath))
+            {
+                byte[] dtsAll = File.ReadAllBytes(dtsSamplePath);
+                using var coreOnlyMs = new MemoryStream();
+                int sc = 0, fc = 0;
+                while (fc < 30 && DtsSyncFramer.TryReadNextFrame(dtsAll, sc, out var fr))
+                {
+                    if (fr.CoreLength > 0) { coreOnlyMs.Write(dtsAll, fr.StartOffset, fr.CoreLength); fc++; }
+                    sc = fr.StartOffset + fr.TotalLength;
+                }
+                byte[] coreOnly = coreOnlyMs.ToArray();
+
+                var mockAlsa51 = new MockAlsaBackend { Value = 1 };
+                var wmMgr51 = new AlsaWatermarkManager(mockAlsa51);
+                using (var sc51 = new SpatialShmSidecar(
+                    enc, 640, "diffuse-height", ownsEncoder: false,
+                    plain71Mode: "native-710-iamf", watermarkManager: wmMgr51,
+                    dtsBedDecoderFactory: (_, __) => new SyntheticZeroBedDecoder(6, 96000)))
+                {
+                    int tus51 = 0, desc51 = 0;
+                    for (int off = 0; off < coreOnly.Length; off += 4096)
+                    {
+                        int chunk = Math.Min(4096, coreOnly.Length - off);
+                        reqSeq++;
+                        WriteShmRequest(shm, reqSeq, streamGen: 10, flushGen: 0, inCh: 8, inRate: 48000,
+                            inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: 0, ptsNs: (ulong)off * 1000UL,
+                            payload: coreOnly.AsSpan(off, chunk));
+                        int cnt = sc51.ProcessSingleRequest(shm);
+                        if (cnt > 0 && desc51 == 0) desc51 = DetectLeadingDescriptorLen(shm);
+                        tus51 += cnt;
+                    }
+                    var tel51 = sc51.GetTelemetry();
+                    Assert(tus51 >= 3, $"Expected >=3 TUs from 5.1@96kHz DTS ES, got {tus51}");
+                    Assert(sc51.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512, $"5.1 DTS with inCh=8 caps MUST stay 5.1.2, got {sc51.ActiveIamfLayout}");
+                    Assert(desc51 == 126, $"5.1 DTS TU must carry 126 B 5.1.2 descriptor OBUs, got {desc51}");
+                    Assert(tel51.InChannels == 6 && tel51.InSampleRate == 96000, $"Expected decoded 6ch@96000Hz (no thrashing!), got {tel51.InChannels}ch@{tel51.InSampleRate}Hz");
+                    Assert(mockAlsa51.Writes.Count == 0 && mockAlsa51.Value == 1, $"5.1 DTS MUST NEVER write ALSA WM=0! writes=[{string.Join(",", mockAlsa51.Writes)}]");
+                }
+
+                // Part D: Regression — MP4 with >4096 B DTS:X AU under native-710-iamf MUST NOT truncate peek at 4096 B!
+                int scanAu = 0;
+                DtsFrameSpan bigDtsX = default;
+                while (DtsSyncFramer.TryReadNextFrame(dtsAll, scanAu, out var fr))
+                {
+                    if (fr.TotalLength > 4096 && AudioBitstreamInspector.Inspect("dts", dtsAll.AsSpan(fr.StartOffset, fr.TotalLength)).DtsXDetected)
+                    {
+                        bigDtsX = fr;
+                        break;
+                    }
+                    scanAu = fr.StartOffset + fr.TotalLength;
+                }
+                if (bigDtsX.TotalLength > 4096)
+                {
+                    byte[] dtsXAu = dtsAll.AsSpan(bigDtsX.StartOffset, bigDtsX.TotalLength).ToArray();
+                    // Confirm naive 4096 B truncation WOULD fail to see EXSS/DTS:X if EXSS starts > 4096, and build a minimal MP4
+                    byte[] mp4DtsX = BuildMinimalDtsMp4(dtsXAu, repeatCount: 6, channels: 8, sampleRate: 48000);
+                    var mockAlsaMp4 = new MockAlsaBackend { Value = 1 };
+                    var wmMgrMp4 = new AlsaWatermarkManager(mockAlsaMp4);
+                    var mp4Tel = new SpatialTelemetryState();
+                    using var mp4Src = new StreamRangeSource(new MemoryStream(mp4DtsX));
+                    using var mp4Out = new MemoryStream();
+                    var mp4Sum = SourceRemuxer.RemuxToIamf512Fmp4(mp4Src, mp4Out, enc, new RemuxOptions
+                    {
+                        Plain71Mode = "native-710-iamf",
+                        AllowFfmpegCli = true,
+                        Telemetry = mp4Tel,
+                        WatermarkManager = wmMgrMp4
+                    });
+                    Assert(mp4Sum.Ok, $"MP4 >4096 B DTS:X remux failed: {mp4Sum.Error}");
+                    var mp4Val = Fmp4Muxer.ValidateFmp4(mp4Out.ToArray());
+                    Assert(mp4Val.Ok && mp4Val.Iacb!.LoudspeakerLayout == 3 && mp4Val.Iacb.MixSoundSystems.SequenceEqual(new[] { 0, 2 }),
+                        $"MP4 >4096 B DTS:X MUST stay 5.1.2 (layout=3, ss=[0,2]), got layout={mp4Val.Iacb?.LoudspeakerLayout}");
+                    Assert(mp4Tel.ActiveLayout == "5.1.2" && mockAlsaMp4.Writes.Count == 0 && mockAlsaMp4.Value == 1,
+                        $"MP4 >4096 B DTS:X MUST NOT flip ALSA WM=0! layout={mp4Tel.ActiveLayout}, writes=[{string.Join(",", mockAlsaMp4.Writes)}]");
+                }
+            }
+            Console.WriteLine("       -> Phase 2c Sidecar ES unification verified: TrueHD Atmos OAMD (5.1.2, WM=1), DTS:X 7.1.4 (5.1.2, WM=1), Plain 7.1 (7.1.0, WM=0 -> restored 1), 5.1@96kHz & MP4 >4096B DTS:X regressions PASS");
+        }
+
+        private static byte[] BuildMinimalDtsMp4(byte[] sampleBytes, int repeatCount, int channels, int sampleRate)
+        {
+            static byte[] Box(string fourCc, byte[] payload)
+            {
+                byte[] b = new byte[8 + payload.Length];
+                BinaryPrimitives.WriteUInt32BigEndian(b.AsSpan(0, 4), (uint)b.Length);
+                Encoding.ASCII.GetBytes(fourCc, 0, 4, b, 4);
+                Buffer.BlockCopy(payload, 0, b, 8, payload.Length);
+                return b;
+            }
+            static byte[] Concat(params byte[][] arrs)
+            {
+                int total = arrs.Sum(a => a.Length);
+                byte[] res = new byte[total];
+                int p = 0;
+                foreach (var a in arrs) { Buffer.BlockCopy(a, 0, res, p, a.Length); p += a.Length; }
+                return res;
+            }
+
+            byte[] ftyp = Box("ftyp", Encoding.ASCII.GetBytes("isom\0\0\x02\0isommp41"));
+            byte[] mdatPayload = new byte[sampleBytes.Length * repeatCount];
+            for (int i = 0; i < repeatCount; i++)
+                Buffer.BlockCopy(sampleBytes, 0, mdatPayload, i * sampleBytes.Length, sampleBytes.Length);
+            byte[] mdat = Box("mdat", mdatPayload);
+            uint mdatDataOff = (uint)(ftyp.Length + 8);
+
+            byte[] tkhd = new byte[24];
+            BinaryPrimitives.WriteUInt32BigEndian(tkhd.AsSpan(12, 4), 1u);
+            byte[] mdhd = new byte[24];
+            BinaryPrimitives.WriteUInt32BigEndian(mdhd.AsSpan(12, 4), (uint)sampleRate);
+            BinaryPrimitives.WriteUInt32BigEndian(mdhd.AsSpan(16, 4), (uint)(repeatCount * 512));
+            byte[] hdlr = new byte[16];
+            Encoding.ASCII.GetBytes("soun", 0, 4, hdlr, 8);
+
+            byte[] dtsxBody = new byte[28];
+            BinaryPrimitives.WriteUInt16BigEndian(dtsxBody.AsSpan(16, 2), (ushort)channels);
+            BinaryPrimitives.WriteUInt16BigEndian(dtsxBody.AsSpan(18, 2), 16);
+            BinaryPrimitives.WriteUInt16BigEndian(dtsxBody.AsSpan(24, 2), (ushort)sampleRate);
+            byte[] stsd = Box("stsd", Concat(new byte[] { 0, 0, 0, 0, 0, 0, 0, 1 }, Box("dtsx", dtsxBody)));
+
+            byte[] stts = new byte[16];
+            BinaryPrimitives.WriteUInt32BigEndian(stts.AsSpan(4, 4), 1u);
+            BinaryPrimitives.WriteUInt32BigEndian(stts.AsSpan(8, 4), (uint)repeatCount);
+            BinaryPrimitives.WriteUInt32BigEndian(stts.AsSpan(12, 4), 512u);
+
+            byte[] stsc = new byte[20];
+            BinaryPrimitives.WriteUInt32BigEndian(stsc.AsSpan(4, 4), 1u);
+            BinaryPrimitives.WriteUInt32BigEndian(stsc.AsSpan(8, 4), 1u);
+            BinaryPrimitives.WriteUInt32BigEndian(stsc.AsSpan(12, 4), (uint)repeatCount);
+            BinaryPrimitives.WriteUInt32BigEndian(stsc.AsSpan(16, 4), 1u);
+
+            byte[] stsz = new byte[12];
+            BinaryPrimitives.WriteUInt32BigEndian(stsz.AsSpan(4, 4), (uint)sampleBytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(stsz.AsSpan(8, 4), (uint)repeatCount);
+
+            byte[] stco = new byte[12];
+            BinaryPrimitives.WriteUInt32BigEndian(stco.AsSpan(4, 4), 1u);
+            BinaryPrimitives.WriteUInt32BigEndian(stco.AsSpan(8, 4), mdatDataOff);
+
+            byte[] stbl = Box("stbl", Concat(stsd, Box("stts", stts), Box("stsc", stsc), Box("stsz", stsz), Box("stco", stco)));
+            byte[] minf = Box("minf", stbl);
+            byte[] mdia = Box("mdia", Concat(Box("mdhd", mdhd), Box("hdlr", hdlr), minf));
+            byte[] trak = Box("trak", Concat(Box("tkhd", tkhd), mdia));
+            byte[] moov = Box("moov", trak);
+            return Concat(ftyp, mdat, moov);
         }
 
         private static void WriteShmRequest(

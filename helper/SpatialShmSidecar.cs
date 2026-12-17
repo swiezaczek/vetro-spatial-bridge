@@ -79,6 +79,7 @@ namespace SpatialBridge
         private readonly SourceRemuxer.PcmTo512FrameAccumulator _accum;
         private readonly SpatialTelemetryState _spatialTelemetry = new SpatialTelemetryState();
         private readonly byte[] _dtsRxBuf = new byte[128 * 1024];
+        private readonly Action<bool, int, int> _onEsFormatReady;
 
         private TrueHdOamd512Pipeline? _trueHdPipeline;
         private DtsX512Pipeline? _dtsPipeline;
@@ -136,6 +137,7 @@ namespace SpatialBridge
             _descriptorObus512 = Iamf512Builder.BuildDualLayout512DescriptorObus(preSkip);
             _descriptorObus710 = Iamf512Builder.BuildDualLayout710DescriptorObus(preSkip);
             _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _optInNative710 ? "native-710-iamf" : _effective512Upmix);
+            _onEsFormatReady = HandleEsFormatReady;
         }
 
         public byte[] IacbBytes => (byte[])_iacbBytes.Clone();
@@ -224,6 +226,7 @@ namespace SpatialBridge
         private void SyncLayoutAndWatermark(bool useNative710)
         {
             _activeLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
+            _spatialTelemetry.SetLayout(useNative710 ? "7.1.0" : "5.1.2");
             _accum.SetUpmixMode(useNative710 ? "native-710-iamf" : _effective512Upmix);
             if (_optInNative710)
             {
@@ -233,6 +236,22 @@ namespace SpatialBridge
                 else
                     _watermarkManager.UpdateLeaseValue(_wmLease, desiredWm);
             }
+        }
+
+        private void HandleEsFormatReady(bool isTrue3d, int decodedChannels, int decodedSampleRate)
+        {
+            if (isTrue3d) _esDetectedTrue3d = true;
+            int ch = Math.Clamp(decodedChannels, 1, 8);
+            int sr = Math.Max(8000, decodedSampleRate);
+            _curChannels = (uint)ch;
+            _curRate = (uint)sr;
+            bool eff3d = _esDetectedTrue3d
+                || isTrue3d
+                || _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd
+                || _spatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714
+                || _spatialTelemetry.ActiveMode == SpatialModes.DtsXMdaObj;
+            bool use710 = !eff3d && _optInNative710 && ch == 8;
+            SyncLayoutAndWatermark(use710);
         }
 
         /// <summary>
@@ -271,7 +290,7 @@ namespace SpatialBridge
                 HelperLogger.Info($"sidecar stream/flush transition streamGen={streamGen} flushGen={flushGen} codec={SpatialShmProtocol.CodecCodeToName(inCodec)} in={inCh}ch@{inRate}Hz");
             }
 
-            if (inRate != _curRate || inCh != _curChannels)
+            if (inCodec == SpatialShmProtocol.CODEC_PCM_S16LE && (inRate != _curRate || inCh != _curChannels))
             {
                 _curRate = inRate;
                 _curChannels = inCh;
@@ -352,21 +371,20 @@ namespace SpatialBridge
                             var bs = AudioBitstreamInspector.Inspect("truehd", es);
                             if (bs.AtmosDetected) _esDetectedTrue3d = true;
                         }
-                        _trueHdPipeline ??= new TrueHdOamd512Pipeline(_spatialTelemetry);
-                        bool is3dPre = _esDetectedTrue3d || _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd;
-                        bool use710Pre = !is3dPre && _optInNative710 && (_trueHdPipeline.Channels == 8 || inCh == 8);
-                        SyncLayoutAndWatermark(use710Pre);
-
-                        _trueHdPipeline.PushPacket(es, _accum, frame960 =>
+                        if (_trueHdPipeline == null)
                         {
-                            bool is3dNow = _esDetectedTrue3d || _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd;
-                            if (is3dNow) _esDetectedTrue3d = true;
-                            bool use710Now = !is3dNow && _optInNative710 && _trueHdPipeline.Channels == 8;
-                            SyncLayoutAndWatermark(use710Now);
-                            EmitEncodedFrame(frame960);
-                        });
-                        _curRate = (uint)_trueHdPipeline.SampleRate;
-                        _curChannels = (uint)Math.Clamp(_trueHdPipeline.Channels, 1, 8);
+                            _trueHdPipeline = new TrueHdOamd512Pipeline(_spatialTelemetry)
+                            {
+                                OnBeforeEmitPcm = _onEsFormatReady
+                            };
+                        }
+
+                        _trueHdPipeline.PushPacket(es, _accum, EmitEncodedFrame);
+                        if (_trueHdPipeline.HasDecodedHeader)
+                        {
+                            _curRate = (uint)_trueHdPipeline.SampleRate;
+                            _curChannels = (uint)Math.Clamp(_trueHdPipeline.Channels, 1, 8);
+                        }
                         framesInThisReq = safeBytes;
                         Interlocked.Add(ref _totalFramesIn, framesInThisReq);
                     }
@@ -407,24 +425,18 @@ namespace SpatialBridge
                                 IAudioFrameDecoder bedDec = _dtsBedDecoderFactory != null
                                     ? _dtsBedDecoderFactory((int)inCh, (int)inRate)
                                     : AudioDecoderFactory.CreateForDtsBed((int)inCh, (int)inRate, null, _allowFfmpegCli);
-                                _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry);
+                                _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry)
+                                {
+                                    OnBeforeEmitPcm = _onEsFormatReady
+                                };
                             }
 
-                            bool is3d = _esDetectedTrue3d
-                                || _spatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714
-                                || _spatialTelemetry.ActiveMode == SpatialModes.DtsXMdaObj;
-                            bool use710 = !is3d && _optInNative710 && inCh == 8;
-                            SyncLayoutAndWatermark(use710);
-
-                            _dtsPipeline.PushPacket(au, _accum, frame960 =>
+                            _dtsPipeline.PushPacket(au, _accum, EmitEncodedFrame);
+                            if (_dtsPipeline.HasDecodedBed)
                             {
-                                bool is3dNow = _esDetectedTrue3d
-                                    || _spatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714
-                                    || _spatialTelemetry.ActiveMode == SpatialModes.DtsXMdaObj;
-                                if (is3dNow) _esDetectedTrue3d = true;
-                                SyncLayoutAndWatermark(!is3dNow && _optInNative710 && _curChannels == 8);
-                                EmitEncodedFrame(frame960);
-                            });
+                                _curRate = (uint)_dtsPipeline.BedSampleRate;
+                                _curChannels = (uint)Math.Clamp(_dtsPipeline.BedChannels, 1, 8);
+                            }
 
                             int nextOff = slice.StartOffset + slice.TotalLength;
                             scanPos = nextOff;
