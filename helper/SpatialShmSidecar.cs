@@ -56,6 +56,7 @@ namespace SpatialBridge
         private readonly string _upmixMode;
         private readonly int _bitrateKbps;
         private readonly byte[] _iacbBytes;
+        private readonly byte[] _descriptorObus;
         private readonly SourceRemuxer.PcmTo512FrameAccumulator _accum;
 
         private uint _lastStreamGen;
@@ -63,6 +64,7 @@ namespace SpatialBridge
         private uint _curRate = 48000;
         private uint _curChannels = 8;
         private bool _hasBasePts;
+        private bool _needDescriptorObus = true;
         private ulong _nextOutPtsNs;
         private long _totalFramesIn;
         private long _totalTusOut;
@@ -81,11 +83,14 @@ namespace SpatialBridge
             _ownsEncoder = ownsEncoder;
             _bitrateKbps = Math.Clamp(bitrateKbps, 192, 1024);
             _upmixMode = string.IsNullOrWhiteSpace(upmixMode) ? "elevate-surrounds" : upmixMode.Trim().ToLowerInvariant();
-            _iacbBytes = Iamf512Builder.BuildIacbPayload((ushort)Math.Max(0, encoder.PreSkipSamples));
+            ushort preSkip = (ushort)Math.Max(0, encoder.PreSkipSamples);
+            _iacbBytes = Iamf512Builder.BuildIacbPayload(preSkip);
+            _descriptorObus = Iamf512Builder.BuildDualLayout512DescriptorObus(preSkip);
             _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _upmixMode);
         }
 
         public byte[] IacbBytes => (byte[])_iacbBytes.Clone();
+        public byte[] DescriptorObusBytes => (byte[])_descriptorObus.Clone();
         public bool IsRunning => _running;
 
         public SpatialSidecarTelemetry GetTelemetry()
@@ -159,6 +164,7 @@ namespace SpatialBridge
             {
                 _accum.Reset();
                 _hasBasePts = false;
+                _needDescriptorObus = true;
                 _nextOutPtsNs = 0;
                 _lastStreamGen = streamGen;
                 _lastFlushGen = flushGen;
@@ -201,7 +207,11 @@ namespace SpatialBridge
                 {
                     if (respCount >= SpatialShmProtocol.MAX_RESP_RECORDS) return;
                     byte[][] subs = _encoder.EncodeFrame512(pcm512);
-                    byte[] tu = Iamf512Builder.PackTemporalUnitForIsobmff(subs);
+                    bool sendDesc = _needDescriptorObus;
+                    byte[] tu = Iamf512Builder.PackTemporalUnitForElementaryStream(
+                        subs,
+                        sendDesc ? _descriptorObus : null,
+                        includeTemporalDelimiter: true);
                     int alignedPayload = SpatialShmProtocol.Align4(tu.Length);
                     if (respOffset + SpatialShmProtocol.REC_HDR_SIZE + alignedPayload > SpatialShmProtocol.TotalSize)
                         return;
@@ -216,6 +226,12 @@ namespace SpatialBridge
                     int pad = alignedPayload - tu.Length;
                     if (pad > 0)
                         new Span<byte>(shmPtr + respOffset + SpatialShmProtocol.REC_HDR_SIZE + tu.Length, pad).Clear();
+
+                    if (sendDesc)
+                    {
+                        _needDescriptorObus = false;
+                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} inBandDesc={_descriptorObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
+                    }
 
                     respOffset += SpatialShmProtocol.REC_HDR_SIZE + alignedPayload;
                     respCount++;
@@ -270,7 +286,7 @@ namespace SpatialBridge
                 Priority = ThreadPriority.AboveNormal
             };
             _workerThread.Start();
-            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} iacb={_iacbBytes.Length}B");
+            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} iacb={_iacbBytes.Length}B descObus={_descriptorObus.Length}B");
         }
 
         private void WorkerLoop()

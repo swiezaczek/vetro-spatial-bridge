@@ -235,6 +235,56 @@ namespace SpatialBridge
             return sample;
         }
 
+        /// <summary>
+        /// Packs 5 standard RFC 6716 Opus substream packets into a standalone IAMF Elementary Stream
+        /// Temporal Unit: optional raw Descriptor OBUs prefix (without the 2-byte ISOBMFF iacb header)
+        /// + optional OBU_IA_TEMPORAL_DELIMITER (0x20 0x00) + OBU_IA_AUDIO_FRAME_ID0..4 (0x30..0x50).
+        /// Required by Samsung S95H omx_audiodec / sdp_alsa IAMF DSP, which does not ingest out-of-band
+        /// ISOBMFF codec_data (iacb) and expects raw Descriptor OBUs in-band on the first feed.
+        /// </summary>
+        public static byte[] PackTemporalUnitForElementaryStream(
+            byte[][] substreamPackets,
+            byte[]? descriptorObusPrefix = null,
+            bool includeTemporalDelimiter = true)
+        {
+            if (substreamPackets == null || substreamPackets.Length != SubstreamCount)
+                throw new ArgumentException($"Expected exactly {SubstreamCount} substream packets.", nameof(substreamPackets));
+
+            int descLen = descriptorObusPrefix != null ? descriptorObusPrefix.Length : 0;
+            int tdLen = includeTemporalDelimiter ? 2 : 0;
+            int totalSize = descLen + tdLen;
+            byte[][] sizeLebs = new byte[SubstreamCount][];
+            for (int i = 0; i < SubstreamCount; i++)
+            {
+                if (substreamPackets[i] == null || substreamPackets[i].Length == 0)
+                    throw new ArgumentException($"Substream packet {i} is empty.");
+                sizeLebs[i] = EncodeLeb128((uint)substreamPackets[i].Length);
+                totalSize += 1 + sizeLebs[i].Length + substreamPackets[i].Length;
+            }
+
+            byte[] sample = new byte[totalSize];
+            int pos = 0;
+            if (descLen > 0)
+            {
+                Buffer.BlockCopy(descriptorObusPrefix!, 0, sample, pos, descLen);
+                pos += descLen;
+            }
+            if (includeTemporalDelimiter)
+            {
+                sample[pos++] = (byte)(ObuTemporalDelimiter << 3); // 0x20
+                sample[pos++] = 0x00;                              // size = 0
+            }
+            for (int i = 0; i < SubstreamCount; i++)
+            {
+                sample[pos++] = (byte)((ObuAudioFrameBase + i) << 3); // 0x30, 0x38, 0x40, 0x48, 0x50
+                Buffer.BlockCopy(sizeLebs[i], 0, sample, pos, sizeLebs[i].Length);
+                pos += sizeLebs[i].Length;
+                Buffer.BlockCopy(substreamPackets[i], 0, sample, pos, substreamPackets[i].Length);
+                pos += substreamPackets[i].Length;
+            }
+            return sample;
+        }
+
         public sealed record IacbValidationResult(
             bool Ok,
             string? Error,

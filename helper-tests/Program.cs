@@ -35,6 +35,7 @@ namespace SpatialBridge.Tests
             await RunAsync("LocalHttpServer answers Range: bytes=0-65535 & mid-file early-window Range on /stream.mp4 with HTTP 206", TestStreamPrefixRange206);
             await RunAsync("v0.2.2 Pause/Resume survives pause > idleTimeoutSec + mid-stream upstream origin drop via Range reconnect", TestPauseResumeOverIdleTimeoutAndUpstreamDrop);
             Run("v0.3.0 Phase 2b SpatialShmSidecar handles 40/512/1024-sample PCM chunks, monotonic 20ms PTS, and FlushGen/StreamGen seek reset", TestSpatialShmSidecarProtocol);
+            Run("v0.3.5 Phase 2b IAMF Elementary Stream in-band Descriptor OBUs (126B, no iacb hdr, TD 0x20 0x00, ID0..4) + FFmpeg -f iamf validation", TestIamfElementaryStreamInBandDescriptors);
             Run("v0.3.0 Phase 2b Thumb2Emitter branch/call encoders round-trip cleanly", TestThumb2EmitterRoundTrip);
             Run("v0.3.0 Phase 2b SystemWidePatcher verifies S95H real binaries, applies + restores byte-for-byte, and fails closed on OTA mismatch", TestS95hSystemWidePatchAndRestoreOffline);
             Run("v0.3.1 Phase 2b SystemWidePatcher resolves prelinked S95H libc-2.30.so (vaddr=0x42e10000) from real muse-server-maps.txt with exact VAs", TestS95hRealMuseMapsAndPrelinkedLibc230);
@@ -903,9 +904,25 @@ namespace SpatialBridge.Tests
                         uint rLen = BitConverter.ToUInt32(shm, off + SpatialShmProtocol.REC_OFF_LEN);
                         Assert(rDur == SpatialShmProtocol.IAMF_FRAME_DUR_NS, $"Expected 20ms dur, got {rDur}");
                         Assert(rLen >= 10, $"TU too small: {rLen}");
-                        // First byte must be OBU_IA_AUDIO_FRAME_ID0 (type 6 -> 6<<3 = 0x30)
-                        byte firstObu = shm[off + SpatialShmProtocol.REC_HDR_SIZE];
-                        Assert((firstObu & 0xF8) == 0x30, $"Expected ID0 OBU 0x30, got 0x{firstObu:x2}");
+                        ReadOnlySpan<byte> tuSpan = shm.AsSpan(off + SpatialShmProtocol.REC_HDR_SIZE, (int)rLen);
+                        byte[] descObus = sidecar.DescriptorObusBytes;
+                        Assert(descObus.Length == 126, $"Expected 126B raw Descriptor OBUs, got {descObus.Length}");
+                        if (totalTus == 0)
+                        {
+                            // TU #0 MUST prepend the 4 raw Descriptor OBUs (starting with OBU_IA_SEQUENCE_HEADER 0xF8, NO 0x01 0x7E iacb prefix)
+                            // followed by OBU_IA_TEMPORAL_DELIMITER (0x20 0x00) + OBU_IA_AUDIO_FRAME_ID0 (0x30)
+                            Assert(tuSpan.Length > descObus.Length + 2, $"TU #0 too short for in-band descriptors: {tuSpan.Length}");
+                            Assert(tuSpan[0] == 0xF8 && tuSpan[1] == 0x06, $"TU #0 must start with raw OBU_IA_SEQUENCE_HEADER (0xF8 0x06), got 0x{tuSpan[0]:x2} 0x{tuSpan[1]:x2}");
+                            Assert(tuSpan.Slice(0, descObus.Length).SequenceEqual(descObus), "TU #0 prefix must match raw Descriptor OBUs verbatim");
+                            Assert(tuSpan[descObus.Length] == 0x20 && tuSpan[descObus.Length + 1] == 0x00, "TU #0 must emit OBU_IA_TEMPORAL_DELIMITER (0x20 0x00) after descriptors");
+                            Assert((tuSpan[descObus.Length + 2] & 0xF8) == 0x30, $"TU #0 must emit ID0 OBU 0x30 after TD, got 0x{tuSpan[descObus.Length + 2]:x2}");
+                        }
+                        else
+                        {
+                            // TU #1..N within the same streamGen/flushGen MUST NOT repeat Descriptor OBUs: start with TD 0x20 0x00 + ID0 0x30
+                            Assert(tuSpan[0] == 0x20 && tuSpan[1] == 0x00, $"TU #{totalTus} must start with OBU_IA_TEMPORAL_DELIMITER (0x20 0x00), got 0x{tuSpan[0]:x2} 0x{tuSpan[1]:x2}");
+                            Assert((tuSpan[2] & 0xF8) == 0x30, $"TU #{totalTus} must emit ID0 OBU 0x30 after TD, got 0x{tuSpan[2]:x2}");
+                        }
                         if (lastPts != ulong.MaxValue)
                             Assert(rPts == lastPts + SpatialShmProtocol.IAMF_FRAME_DUR_NS, $"Monotonic 20ms PTS broken: {lastPts} -> {rPts}");
                         else
@@ -929,6 +946,159 @@ namespace SpatialBridge.Tests
             Assert(afterSeek == 1, $"1024-sample DTS frame after seek should emit 1 TU, got {afterSeek}");
             ulong seekPts = BitConverter.ToUInt64(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_PTS_NS);
             Assert(seekPts == 120_000_000_000UL, $"Post-seek PTS mismatch: {seekPts}");
+            uint seekLen = BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_LEN);
+            ReadOnlySpan<byte> seekTu = shm.AsSpan(SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_HDR_SIZE, (int)seekLen);
+            Assert(seekTu.Slice(0, 126).SequenceEqual(sidecar.DescriptorObusBytes), "Post-FlushGen seek TU #0 MUST re-emit 126B raw Descriptor OBUs");
+            Assert(seekTu[126] == 0x20 && seekTu[127] == 0x00 && (seekTu[128] & 0xF8) == 0x30, "Post-FlushGen seek TU #0 must follow descriptors with TD + ID0");
+
+            // Next TU in same FlushGen=1 MUST NOT repeat Descriptor OBUs
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PTS_NS, 8), 120_021_333_333UL);
+            int afterSeek2 = sidecar.ProcessSingleRequest(shm);
+            Assert(afterSeek2 == 1, $"Second 1024-sample DTS frame should emit 1 TU, got {afterSeek2}");
+            uint seekLen2 = BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_LEN);
+            ReadOnlySpan<byte> seekTu2 = shm.AsSpan(SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_HDR_SIZE, (int)seekLen2);
+            Assert(seekTu2[0] == 0x20 && seekTu2[1] == 0x00 && (seekTu2[2] & 0xF8) == 0x30, "Second TU after FlushGen must NOT repeat descriptors");
+
+            // Simulate new stream (StreamGen++ -> MUST re-emit 126B raw Descriptor OBUs on first TU only)
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_STREAM_GEN, 4), 1u);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PTS_NS, 8), 0UL);
+            int afterStream = sidecar.ProcessSingleRequest(shm);
+            Assert(afterStream == 1, $"First frame after StreamGen++ should emit 1 TU, got {afterStream}");
+            uint streamLen = BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_LEN);
+            ReadOnlySpan<byte> streamTu = shm.AsSpan(SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_HDR_SIZE, (int)streamLen);
+            Assert(streamTu.Slice(0, 126).SequenceEqual(sidecar.DescriptorObusBytes), "Post-StreamGen TU #0 MUST re-emit 126B raw Descriptor OBUs");
+            Assert(streamTu[126] == 0x20 && streamTu[127] == 0x00 && (streamTu[128] & 0xF8) == 0x30, "Post-StreamGen TU #0 must follow descriptors with TD + ID0");
+        }
+
+        private static void TestIamfElementaryStreamInBandDescriptors()
+        {
+            using var enc = new OfflineSilenceOpus512Encoder(640000);
+            short[] pcm = new short[Iamf512Builder.SamplesPerFrame * 8];
+            byte[][] subs = enc.EncodeFrame512(pcm);
+            byte[] desc = Iamf512Builder.BuildDualLayout512DescriptorObus((ushort)enc.PreSkipSamples);
+            byte[] iacb = Iamf512Builder.BuildIacbPayload((ushort)enc.PreSkipSamples);
+
+            // 1. Verify raw Descriptor OBUs vs ISOBMFF iacb (exact 2-byte 0x01 0x7E difference)
+            Assert(desc.Length == 126, $"Expected 126B Descriptor OBUs, got {desc.Length}");
+            Assert(iacb.Length == 128 && iacb[0] == 0x01 && iacb[1] == 0x7E, $"Expected 128B iacb starting with 0x01 0x7E, got len={iacb.Length} [0]=0x{iacb[0]:x2} [1]=0x{iacb[1]:x2}");
+            Assert(iacb.AsSpan(2).SequenceEqual(desc), "Raw Descriptor OBUs must equal iacb[2..]");
+
+            // 2. Parse every OBU in PackTemporalUnitForElementaryStream(subs, desc, includeTemporalDelimiter: true)
+            byte[] tuWithDesc = Iamf512Builder.PackTemporalUnitForElementaryStream(subs, desc, includeTemporalDelimiter: true);
+            byte[] tuIso = Iamf512Builder.PackTemporalUnitForIsobmff(subs);
+            Assert(tuWithDesc.Length == desc.Length + 2 + tuIso.Length, $"Expected exact length desc+2+iso ({desc.Length + 2 + tuIso.Length}), got {tuWithDesc.Length}");
+
+            var obuTypes = new List<byte>();
+            int pos = 0;
+            while (pos < tuWithDesc.Length)
+            {
+                byte hdr = tuWithDesc[pos++];
+                byte type = (byte)((hdr >> 3) & 0x1F);
+                Assert((hdr & 0x07) == 0, $"Unexpected OBU flag bits in hdr 0x{hdr:x2}");
+                Assert(Iamf512Builder.TryDecodeLeb128(tuWithDesc, ref pos, out uint sz), $"Bad LEB128 at pos {pos}");
+                Assert(pos + (int)sz <= tuWithDesc.Length, $"Truncated OBU type={type} sz={sz}");
+                obuTypes.Add(type);
+                pos += (int)sz;
+            }
+            Assert(pos == tuWithDesc.Length, "Must consume exact TU length");
+            byte[] expectedTypes = { 31, 0, 1, 2, 4, 6, 7, 8, 9, 10 };
+            Assert(obuTypes.SequenceEqual(expectedTypes), $"Expected OBU sequence [31,0,1,2,4,6,7,8,9,10], got [{string.Join(",", obuTypes)}]");
+
+            // 3. Edge cases: null prefix, empty prefix, includeTemporalDelimiter=false, invalid substreams
+            byte[] tuNoDesc = Iamf512Builder.PackTemporalUnitForElementaryStream(subs, null, includeTemporalDelimiter: true);
+            byte[] tuEmptyDesc = Iamf512Builder.PackTemporalUnitForElementaryStream(subs, Array.Empty<byte>(), includeTemporalDelimiter: true);
+            Assert(tuNoDesc.SequenceEqual(tuEmptyDesc), "null and empty descriptor prefix must produce identical output");
+            Assert(tuNoDesc.Length == 2 + tuIso.Length && tuNoDesc[0] == 0x20 && tuNoDesc[1] == 0x00, "No-descriptor TU must start with 0x20 0x00");
+            Assert(tuNoDesc.AsSpan(2).SequenceEqual(tuIso), "No-descriptor TU audio frame OBUs must match PackTemporalUnitForIsobmff");
+
+            byte[] tuNoTd = Iamf512Builder.PackTemporalUnitForElementaryStream(subs, null, includeTemporalDelimiter: false);
+            Assert(tuNoTd.SequenceEqual(tuIso), "No-descriptor + no-TD must match PackTemporalUnitForIsobmff verbatim");
+
+            bool threwBadCount = false;
+            try { Iamf512Builder.PackTemporalUnitForElementaryStream(new byte[4][], desc); } catch (ArgumentException) { threwBadCount = true; }
+            Assert(threwBadCount, "Wrong substream count must throw ArgumentException");
+
+            bool threwEmptySub = false;
+            try { Iamf512Builder.PackTemporalUnitForElementaryStream(new[] { subs[0], Array.Empty<byte>(), subs[2], subs[3], subs[4] }, desc); } catch (ArgumentException) { threwEmptySub = true; }
+            Assert(threwEmptySub, "Empty substream must throw ArgumentException");
+
+            // 4. End-to-end SpatialShmSidecar -> concatenated .iamf elementary stream validated by FFmpeg -f iamf (if ffmpeg/ffprobe present)
+            // Use realistic 640 kbps (320 B/substream) RFC 6716 padded Opus packets matching S95H libopus TU sizes (~1747 B TU #0, ~1617 B TU #1..N).
+            using var realSizeEnc = new RealisticSizeOpus512StubEncoder();
+            using var sidecar = new SpatialShmSidecar(realSizeEnc, 640, "direct");
+            byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+            SpatialShmProtocol.InitializeHeader(shm, 4321, 640, "direct", realSizeEnc.PreSkipSamples, sidecar.IacbBytes);
+            using var iamfMs = new MemoryStream();
+            int emittedTus = 0;
+            uint firstTuLen = 0, secondTuLen = 0;
+            int oneFrameBytes = 960 * 8 * 2;
+            Array.Clear(shm, SpatialShmProtocol.OFF_REQ_BUF, oneFrameBytes);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_STREAM_GEN, 4), 1u);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_IN_RATE, 4), 48000u);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_IN_CHANNELS, 4), 8u);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PCM_BYTES, 4), (uint)oneFrameBytes);
+            BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_FLAGS, 4), SpatialShmProtocol.FLAG_HAS_PTS);
+            for (int f = 0; f < 10; f++)
+            {
+                BitConverter.TryWriteBytes(shm.AsSpan(SpatialShmProtocol.OFF_REQ_PTS_NS, 8), (ulong)f * SpatialShmProtocol.IAMF_FRAME_DUR_NS);
+                int n = sidecar.ProcessSingleRequest(shm);
+                Assert(n == 1, $"Expected 1 TU for frame {f}, got {n}");
+                uint len = BitConverter.ToUInt32(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_LEN);
+                if (f == 0) firstTuLen = len;
+                if (f == 1) secondTuLen = len;
+                iamfMs.Write(shm, SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_HDR_SIZE, (int)len);
+                emittedTus++;
+            }
+            Assert(emittedTus == 10, "Expected 10 TUs in IAMF ES");
+            Assert(firstTuLen == secondTuLen + 126u, $"TU #0 ({firstTuLen}) must be exactly TU #1 ({secondTuLen}) + 126B raw descriptors");
+            Assert(firstTuLen >= 1700 && firstTuLen <= 1800, $"Expected Run-6-like ~1743 B first TU at 640kbps, got {firstTuLen}");
+
+            string tmpIamf = Path.Combine(Path.GetTempPath(), $"vsb_es_{Guid.NewGuid():N}.iamf");
+            try
+            {
+                File.WriteAllBytes(tmpIamf, iamfMs.ToArray());
+                var probe = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "ffprobe",
+                    Arguments = $"-hide_banner -v error -f iamf -print_format json -show_streams -show_stream_groups \"{tmpIamf}\"",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                using var p1 = System.Diagnostics.Process.Start(probe);
+                if (p1 != null)
+                {
+                    string stdout = p1.StandardOutput.ReadToEnd();
+                    string stderr = p1.StandardError.ReadToEnd();
+                    p1.WaitForExit(10000);
+                    Assert(p1.ExitCode == 0, $"ffprobe -f iamf failed (rc={p1.ExitCode}): {stderr}");
+                    Assert(stdout.Contains("\"codec_name\": \"opus\"") && stdout.Contains("IAMF Mix Presentation") && stdout.Contains("5.1.2") && stdout.Contains("stereo"),
+                        $"ffprobe -f iamf did not detect dual-layout 5.1.2 Opus IAMF ES: {stdout}");
+                }
+                var dec = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "ffmpeg",
+                    Arguments = $"-hide_banner -v error -f iamf -i \"{tmpIamf}\" -filter_complex \"[0:a:0][0:a:1][0:a:2][0:a:3][0:a:4]amerge=inputs=5[a]\" -map \"[a]\" -f null -",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                using var p2 = System.Diagnostics.Process.Start(dec);
+                if (p2 != null)
+                {
+                    string stderr2 = p2.StandardError.ReadToEnd();
+                    p2.WaitForExit(10000);
+                    Assert(p2.ExitCode == 0 && string.IsNullOrWhiteSpace(stderr2), $"ffmpeg -f iamf decode failed (rc={p2.ExitCode}): {stderr2}");
+                }
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine("  (ffmpeg/ffprobe not in PATH, skipped external -f iamf decode check)");
+            }
+            finally
+            {
+                if (File.Exists(tmpIamf)) File.Delete(tmpIamf);
+            }
         }
 
         private static void TestThumb2EmitterRoundTrip()
@@ -1285,6 +1455,42 @@ namespace SpatialBridge.Tests
 
             cts.Cancel();
             await runTask;
+        }
+
+        private sealed class RealisticSizeOpus512StubEncoder : IOpus512Encoder
+        {
+            private static readonly byte[] StereoPkt = BuildPaddedSilence(stereo: true, totalBytes: 320);
+            private static readonly byte[] MonoPkt = BuildPaddedSilence(stereo: false, totalBytes: 320);
+
+            private static byte[] BuildPaddedSilence(bool stereo, int totalBytes)
+            {
+                // RFC 6716 Code 3, CBR, 1 frame (M=1), padded to totalBytes (320 B = 640 kbps / 5 substreams @ 20 ms)
+                // Layout: [TOC] [0x41 (p=1, M=1)] [255] [padRem] [0xFF 0xFE (2B silence frame)] [pad zeros]
+                // Padding encoding: 255 -> +254 bytes, next byte -> +rem bytes, plus 2 overhead bytes for the pad-length fields.
+                int padData = totalBytes - 6; // 1 TOC + 1 count + 2 padLen bytes + 2 frame bytes
+                int padRem = padData - 254;
+                byte[] p = new byte[totalBytes];
+                p[0] = stereo ? (byte)0xFF : (byte)0xFB;
+                p[1] = 0x41;
+                p[2] = 0xFF;
+                p[3] = (byte)padRem;
+                p[4] = 0xFF;
+                p[5] = 0xFE;
+                return p;
+            }
+
+            public int PreSkipSamples => 312;
+            public int BitrateBps => 640_000;
+            public string BackendName => "offline-rfc6716-640k-stub";
+            public byte[][] EncodeFrame512(ReadOnlySpan<short> interleaved512) => new[]
+            {
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])MonoPkt.Clone(),
+                (byte[])MonoPkt.Clone()
+            };
+            public void Dispose() { }
         }
     }
 }

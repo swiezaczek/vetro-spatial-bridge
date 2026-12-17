@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.5-beta.1 (2026-12-17) — Emit In-Band IAMF Descriptor OBUs (126 B) + Temporal Delimiter in Phase 2b Sidecar (`0 B` Cave Change)
+
+- **Root Cause Fix for Run 5 (`getResourceRet=1`, `capsPushRet=1`, `FirstFeed Size[1619]` → `AE STOP` at `PTS=6,000,000 us` / `"audio file not supported"`):**
+  - Run 5 confirmed Resource Manager reservation (`getResourceRet=1`), `audio/x-iamf` caps push (`capsPushRet=1`), `lldAe_SetIAMFParam`, and `sdp_compress_decoder_write First Decoding. Ae Start`, but `dmesg` proved `FirstFeed Size[1619]` (= 1600 B Opus substreams + 19 B `OBU_IA_AUDIO_FRAME_ID0..4` headers = `0` descriptor bytes).
+  - Binary analysis of the S95H OMX/SDP IAMF stack (`libgstomx` → `libSEC_OMX_Adec` → `libOMX.SDP.AUDIO.DECODER.INST` → `libSDP.API` → `sdp_alsa_5.4.261.ko`) showed that for IAMF (`0x3b`), out-of-band ISOBMFF `codec_data` (`iacb`) is **never** forwarded to the DSP (`sdp_compr_set_extra_decoder_info` skips `extra_data_copy()`, and `lldAe_SetIAMFParam` only consumes the 11 integer parameters). Without in-band raw IAMF Descriptor OBUs (`OBU_IA_SEQUENCE_HEADER` / `CODEC_CONFIG("Opus")` / `AUDIO_ELEMENT(5.1.2)` / `MIX_PRESENTATION`), the DSP stayed unconfigured for 301 writes (`0x12d`, ~2 s preroll), triggered `AE STOP` at write #300 (`PTS=6,000,000 us`), returned `-0x60` → `OMX_EventError(0x90000010)` without consuming the buffer, aborted `prepare_async` with `0x80000413` (`"audio file not supported"`), and left `omx_audiodec:src` with `omxSrcCaps=0, omxSrcBuffers=0, omxSrcLastEvent=0x460e (GST_EVENT_SEGMENT), pushErrors=2`.
+  - Added `Iamf512Builder.PackTemporalUnitForElementaryStream(substreamPackets, descriptorObusPrefix, includeTemporalDelimiter)` (keeping `PackTemporalUnitForIsobmff` untouched for Phase 1 / 1.5 fMP4).
+  - Updated `SpatialShmSidecar` to prepend the raw 126 B Descriptor OBUs (`BuildDualLayout512DescriptorObus`, without the 2-byte `0x01 0x7E` ISOBMFF `iacb` prefix) + `OBU_IA_TEMPORAL_DELIMITER` (`0x20 0x00`) + `OBU_IA_AUDIO_FRAME_ID0..4` on TU #0 and after every `streamGen`/`flushGen` transition (emitting only `0x20 0x00` + `ID0..4` on subsequent TUs), logging `inBandDesc=126B tuBytes=...` in `helper.log` (`FirstFeed Size[~1747]` expected on Run 6).
+  - **Zero changes to ARM32 cave** (`SystemWidePatcher.cs` untouched at `2868 / 2888 B`).
+- **Offline Verification:**
+  - Added `TestIamfElementaryStreamInBandDescriptors` verifying exact 10-OBU framing (`[31,0,1,2,4,6,7,8,9,10]`), no `iacb` header leak, `FlushGen`/`StreamGen` re-injection, no redundant descriptors on TU #1..N, and FFmpeg 9.0.1 `-f iamf` demux + decode validation of the concatenated elementary stream.
+
 ## 0.3.4-beta.1 (2026-12-17) — Allocate `RM_CATEGORY_AUDIO_DECODER` (`IAMF_OPUS`) for `omx_audiodec` + `omx_audiodec:src` & Push-Return Breadcrumbs
 
 - **Root Cause Fix for Run 4 (`probePushes=303`, `AVOC co[UNKNOWN:LPCM]`, `"audio file not supported"`):**
