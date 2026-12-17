@@ -61,6 +61,8 @@ namespace SpatialBridge
     /// </summary>
     internal sealed unsafe class SpatialShmSidecar : IDisposable
     {
+        public const long DefaultWatermarkIdleReleaseMs = 3000;
+
         private readonly IOpus512Encoder _encoder;
         private readonly bool _ownsEncoder;
         private readonly string _upmixMode;
@@ -71,6 +73,8 @@ namespace SpatialBridge
         private readonly bool _allowFfmpegCli;
         private readonly Func<int, int, IAudioFrameDecoder>? _dtsBedDecoderFactory;
         private readonly AlsaWatermarkManager _watermarkManager;
+        private readonly long _watermarkIdleReleaseMs;
+        private readonly Func<long> _clockMs;
         private readonly int _bitrateKbps;
         private readonly byte[] _iacbBytes;
         private readonly byte[] _iacbBytes710;
@@ -84,6 +88,7 @@ namespace SpatialBridge
         private TrueHdOamd512Pipeline? _trueHdPipeline;
         private DtsX512Pipeline? _dtsPipeline;
         private IDisposable? _wmLease;
+        private long _lastRequestActivityMs = long.MinValue;
         private int _dtsRxLen;
         private uint _lastStreamGen;
         private uint _lastFlushGen;
@@ -115,7 +120,9 @@ namespace SpatialBridge
             bool enableDtsXObjects = false,
             bool allowFfmpegCli = false,
             Func<int, int, IAudioFrameDecoder>? dtsBedDecoderFactory = null,
-            AlsaWatermarkManager? watermarkManager = null)
+            AlsaWatermarkManager? watermarkManager = null,
+            long watermarkIdleReleaseMs = DefaultWatermarkIdleReleaseMs,
+            Func<long>? clockMs = null)
         {
             _encoder = encoder ?? throw new ArgumentNullException(nameof(encoder));
             _ownsEncoder = ownsEncoder;
@@ -130,6 +137,8 @@ namespace SpatialBridge
             _allowFfmpegCli = allowFfmpegCli;
             _dtsBedDecoderFactory = dtsBedDecoderFactory;
             _watermarkManager = watermarkManager ?? AlsaWatermarkManager.Default;
+            _watermarkIdleReleaseMs = Math.Max(0L, watermarkIdleReleaseMs);
+            _clockMs = clockMs ?? Compat.MonotonicMs;
 
             ushort preSkip = (ushort)Math.Max(0, encoder.PreSkipSamples);
             _iacbBytes = Iamf512Builder.BuildIacbPayload(preSkip);
@@ -215,12 +224,33 @@ namespace SpatialBridge
 
         private void ReleaseWatermarkLease()
         {
-            var lease = _wmLease;
-            _wmLease = null;
+            var lease = Interlocked.Exchange(ref _wmLease, null);
             if (lease != null)
             {
                 try { lease.Dispose(); } catch { }
             }
+        }
+
+        internal bool HasActiveWatermarkLease => Volatile.Read(ref _wmLease) != null;
+
+        internal bool CheckWatermarkIdleRelease() => CheckWatermarkIdleRelease(_clockMs());
+
+        internal bool CheckWatermarkIdleRelease(long nowMs)
+        {
+            if (Volatile.Read(ref _wmLease) == null || _watermarkIdleReleaseMs <= 0)
+                return false;
+
+            long lastMs = Volatile.Read(ref _lastRequestActivityMs);
+            if (lastMs == long.MinValue)
+                return false;
+
+            long idleMs = unchecked(nowMs - lastMs);
+            if (idleMs < _watermarkIdleReleaseMs)
+                return false;
+
+            HelperLogger.Info($"sidecar idle {idleMs}ms >= {_watermarkIdleReleaseMs}ms without SHM requests — releasing ALSA watermark lease");
+            ReleaseWatermarkLease();
+            return true;
         }
 
         private void SyncLayoutAndWatermark(bool useNative710)
@@ -231,10 +261,16 @@ namespace SpatialBridge
             if (_optInNative710)
             {
                 int desiredWm = useNative710 ? 0 : 1;
-                if (_wmLease == null)
-                    _wmLease = _watermarkManager.AcquireLease(desiredWm);
+                var lease = Volatile.Read(ref _wmLease);
+                if (lease == null)
+                {
+                    Volatile.Write(ref _lastRequestActivityMs, _clockMs());
+                    Volatile.Write(ref _wmLease, _watermarkManager.AcquireLease(desiredWm));
+                }
                 else
-                    _watermarkManager.UpdateLeaseValue(_wmLease, desiredWm);
+                {
+                    _watermarkManager.UpdateLeaseValue(lease, desiredWm);
+                }
             }
         }
 
@@ -391,6 +427,7 @@ namespace SpatialBridge
                     if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
                     {
                         _accum.Flush(EmitEncodedFrame);
+                        ReleaseWatermarkLease();
                     }
                 }
                 else if (inCodec == SpatialShmProtocol.CODEC_DTS_ES)
@@ -457,6 +494,7 @@ namespace SpatialBridge
                     {
                         _dtsPipeline?.Flush(_accum, EmitEncodedFrame);
                         _accum.Flush(EmitEncodedFrame);
+                        ReleaseWatermarkLease();
                     }
                 }
                 else
@@ -465,10 +503,10 @@ namespace SpatialBridge
                     int frameStride = (int)inCh * 2;
                     int frames = frameStride > 0 ? safeBytes / frameStride : 0;
                     bool use710 = _optInNative710 && inCh == 8;
-                    SyncLayoutAndWatermark(use710);
 
                     if (frames > 0)
                     {
+                        SyncLayoutAndWatermark(use710);
                         ReadOnlySpan<byte> pcmBytes = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, frames * frameStride);
                         _accum.PushInterleavedBytes(pcmBytes, frames, 16, false, EmitEncodedFrame);
                         framesInThisReq = frames;
@@ -478,6 +516,7 @@ namespace SpatialBridge
                     if ((reqFlags & SpatialShmProtocol.FLAG_FLUSH_DRAIN) != 0)
                     {
                         _accum.Flush(EmitEncodedFrame);
+                        ReleaseWatermarkLease();
                     }
                 }
             }
@@ -489,7 +528,9 @@ namespace SpatialBridge
             BinaryPrimitives.WriteUInt32LittleEndian(shm.Slice(SpatialShmProtocol.OFF_RESP_STATUS, 4), 0u);
             BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_TOTAL_FRAMES_IN, 8), (ulong)Volatile.Read(ref _totalFramesIn));
             BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_TOTAL_TUS_OUT, 8), (ulong)Volatile.Read(ref _totalTusOut));
-            BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_HEARTBEAT_MS, 8), (ulong)Compat.MonotonicMs());
+            long nowMs = _clockMs();
+            Volatile.Write(ref _lastRequestActivityMs, nowMs);
+            BinaryPrimitives.WriteUInt64LittleEndian(shm.Slice(SpatialShmProtocol.OFF_HEARTBEAT_MS, 8), (ulong)Math.Max(0L, nowMs));
             return respCount;
         }
 
@@ -519,6 +560,50 @@ namespace SpatialBridge
             HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} plain71={_plain71Mode} iacb512={_iacbBytes.Length}B iacb710={_iacbBytes710.Length}B");
         }
 
+        internal bool PollWorkerStep(Span<byte> shm, ref uint lastSeenSeq)
+        {
+            if (shm.Length < SpatialShmProtocol.TotalSize)
+                throw new ArgumentException("SHM span too small");
+            fixed (byte* basePtr = shm)
+            {
+                return PollWorkerStep(basePtr, shm.Length, ref lastSeenSeq);
+            }
+        }
+
+        private bool PollWorkerStep(byte* basePtr, int length, ref uint lastSeenSeq)
+        {
+            uint* pReqSeq = (uint*)(basePtr + SpatialShmProtocol.OFF_REQ_SEQ);
+            uint* pRespSeq = (uint*)(basePtr + SpatialShmProtocol.OFF_RESP_SEQ);
+            ulong* pHeartbeat = (ulong*)(basePtr + SpatialShmProtocol.OFF_HEARTBEAT_MS);
+
+            uint curReq = Volatile.Read(ref *pReqSeq);
+            if (curReq == lastSeenSeq)
+            {
+                long nowMs = _clockMs();
+                Volatile.Write(ref *pHeartbeat, (ulong)Math.Max(0L, nowMs));
+                CheckWatermarkIdleRelease(nowMs);
+                return false;
+            }
+
+            Thread.MemoryBarrier();
+            var span = new Span<byte>(basePtr, length);
+            try
+            {
+                ProcessSingleRequest(span);
+            }
+            catch (Exception ex)
+            {
+                _lastError = ex.Message;
+                HelperLogger.Error("sidecar request error: " + ex.Message);
+                BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(SpatialShmProtocol.OFF_RESP_COUNT, 4), 0u);
+                BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(SpatialShmProtocol.OFF_RESP_STATUS, 4), 1u);
+            }
+            Thread.MemoryBarrier();
+            Volatile.Write(ref *pRespSeq, curReq);
+            lastSeenSeq = curReq;
+            return true;
+        }
+
         private void WorkerLoop()
         {
             try
@@ -528,34 +613,15 @@ namespace SpatialBridge
                 byte* basePtr = region.Pointer;
                 uint* pReqSeq = (uint*)(basePtr + SpatialShmProtocol.OFF_REQ_SEQ);
                 uint* pRespSeq = (uint*)(basePtr + SpatialShmProtocol.OFF_RESP_SEQ);
-                ulong* pHeartbeat = (ulong*)(basePtr + SpatialShmProtocol.OFF_HEARTBEAT_MS);
-                uint lastSeenSeq = *pRespSeq;
+                uint lastSeenSeq = Volatile.Read(ref *pRespSeq);
 
                 while (!_stopRequested)
                 {
-                    uint curReq = Volatile.Read(ref *pReqSeq);
-                    if (curReq == lastSeenSeq)
+                    if (!PollWorkerStep(basePtr, region.Size, ref lastSeenSeq))
                     {
-                        Volatile.Write(ref *pHeartbeat, (ulong)Compat.MonotonicMs());
                         SpatialShmProtocol.FutexWait(pReqSeq, lastSeenSeq, timeoutMs: 50);
                         continue;
                     }
-
-                    Thread.MemoryBarrier();
-                    try
-                    {
-                        ProcessSingleRequest(region.AsSpan());
-                    }
-                    catch (Exception ex)
-                    {
-                        _lastError = ex.Message;
-                        HelperLogger.Error("sidecar request error: " + ex.Message);
-                        BinaryPrimitives.WriteUInt32LittleEndian(region.AsSpan().Slice(SpatialShmProtocol.OFF_RESP_COUNT, 4), 0u);
-                        BinaryPrimitives.WriteUInt32LittleEndian(region.AsSpan().Slice(SpatialShmProtocol.OFF_RESP_STATUS, 4), 1u);
-                    }
-                    Thread.MemoryBarrier();
-                    Volatile.Write(ref *pRespSeq, curReq);
-                    lastSeenSeq = curReq;
                     SpatialShmProtocol.FutexWake(pRespSeq, 1u);
                 }
             }

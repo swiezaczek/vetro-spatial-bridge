@@ -987,6 +987,200 @@ namespace SpatialBridge.Tests
             Console.WriteLine("       -> Phase 2c Sidecar ES unification verified: TrueHD Atmos OAMD (5.1.2, WM=1), DTS:X 7.1.4 (5.1.2, WM=1), Plain 7.1 (7.1.0, WM=0 -> restored 1), 5.1@96kHz & MP4 >4096B DTS:X regressions PASS");
         }
 
+        // =========================================================================
+        //  5. System-Wide Sidecar ALSA Watermark Lifecycle:
+        //     - EOS (FLAG_FLUSH_DRAIN) restores ALSA WM after flushing _accum (PCM & DTS ES)
+        //     - Idle-after-stop (no EOS) restores ALSA WM via WorkerLoop/PollWorkerStep (~3 s)
+        //     - Seamless re-acquisition on playback resume (same streamGen/flushGen)
+        //     - Zero spurious ALSA writes on duplicate EOS or repeated idle polls
+        // =========================================================================
+        public static void TestSidecarWatermarkEosAndIdleLifecycle()
+        {
+            var mockAlsa = new MockAlsaBackend { Value = 1 };
+            var wmMgr = new AlsaWatermarkManager(mockAlsa);
+            byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+            SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+
+            long fakeNowMs = 0; // Start at 0 ms intentionally to verify 0-timestamp edge case!
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+            byte[] pcm1000Frames = new byte[1000 * 8 * 2]; // 960 emitted + 40 buffered in _accum
+            for (int f = 0; f < 1000; f++)
+                BinaryPrimitives.WriteInt16LittleEndian(pcm1000Frames.AsSpan(f * 16 + 12, 2), 4000); // SL
+
+            uint reqSeq = 0;
+            uint lastSeenSeq = 0;
+
+            using (var sidecar = new SpatialShmSidecar(
+                enc,
+                640,
+                "diffuse-height",
+                ownsEncoder: false,
+                plain71Mode: "native-710-iamf",
+                watermarkManager: wmMgr,
+                watermarkIdleReleaseMs: 3000,
+                clockMs: () => fakeNowMs))
+            {
+                // --- Case A: Plain 7.1 PCM -> EOS (FLAG_FLUSH_DRAIN) releases _wmLease after flushing _accum ---
+                reqSeq++;
+                WriteShmRequest(shm, reqSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000Frames);
+                Assert(sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Expected PollWorkerStep to process PCM request #1");
+                Assert(lastSeenSeq == reqSeq, $"lastSeenSeq mismatch: {lastSeenSeq}");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_COUNT, 4)) == 1u, "1000 frames must emit 1 full TU");
+                Assert(DetectLeadingDescriptorLen(shm) == 113, "Plain 7.1 PCM must emit 113 B 7.1.0 descriptor OBUs");
+                Assert(sidecar.HasActiveWatermarkLease && mockAlsa.Value == 0 && wmMgr.IsModified,
+                    $"Plain 7.1 PCM must hold WM=0 lease (val={mockAlsa.Value}, mod={wmMgr.IsModified})");
+
+                // EOS arrives (0 payload bytes + FLAG_FLUSH_DRAIN): flushes remaining 40 buffered frames, THEN restores ALSA WM -> 1!
+                fakeNowMs += 20;
+                reqSeq++;
+                WriteShmRequest(shm, reqSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_FLUSH_DRAIN, ptsNs: 20_000_000UL,
+                    payload: ReadOnlySpan<byte>.Empty);
+                Assert(sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Expected PollWorkerStep to process EOS request");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_COUNT, 4)) == 1u,
+                    "EOS must flush the remaining 40 buffered PCM frames into 1 final TU");
+                Assert(DetectLeadingDescriptorLen(shm) == 113, "Flushed EOS TU must still use 113 B 7.1.0 descriptor OBUs");
+                Assert(!sidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified && wmMgr.ActiveLeaseCount == 0,
+                    $"EOS (FLAG_FLUSH_DRAIN) MUST release _wmLease & restore ALSA WM=1! val={mockAlsa.Value}, mod={wmMgr.IsModified}, leases={wmMgr.ActiveLeaseCount}");
+                Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1 }),
+                    $"Expected ALSA writes [0,1] after PCM->EOS, got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // Duplicate 0-byte EOS MUST NOT bounce ALSA watermark!
+                fakeNowMs += 20;
+                reqSeq++;
+                WriteShmRequest(shm, reqSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_FLUSH_DRAIN, ptsNs: 40_000_000UL,
+                    payload: ReadOnlySpan<byte>.Empty);
+                Assert(sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Duplicate EOS processed");
+                Assert(mockAlsa.Value == 1 && mockAlsa.Writes.SequenceEqual(new[] { 0, 1 }),
+                    $"Duplicate 0-byte EOS must perform 0 extra ALSA writes, got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // --- Case B: Stop WITHOUT EOS (user exits movie / switches to YouTube Eclipsa) -> idle release @ 3000 ms + seamless resume ---
+                mockAlsa.Writes.Clear();
+                fakeNowMs = 0; // Explicitly verify idle timer works when lastRequestActivityMs == 0
+                reqSeq++;
+                WriteShmRequest(shm, reqSeq, streamGen: 2, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000Frames);
+                Assert(sidecar.PollWorkerStep(shm, ref lastSeenSeq), "StreamGen 2 request #1 processed");
+                Assert(sidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "StreamGen 2 must acquire WM=0");
+
+                // Idle for 2999 ms (< 3000 ms threshold) -> lease MUST stay held (no premature flicker during buffering)
+                fakeNowMs = 2999;
+                Assert(!sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Idle poll must return false (no new request)");
+                Assert(sidecar.HasActiveWatermarkLease && mockAlsa.Value == 0 && wmMgr.IsModified,
+                    $"At 2999 ms idle (<3000 ms), WM lease must remain held (val={mockAlsa.Value})");
+
+                // Idle reaches 3000 ms -> WorkerLoop/PollWorkerStep MUST release lease & restore ALSA WM=1!
+                fakeNowMs = 3000;
+                Assert(!sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Idle poll @ 3000 ms returns false");
+                Assert(!sidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified && wmMgr.ActiveLeaseCount == 0,
+                    $"At 3000 ms idle, WM lease MUST be released & ALSA restored to 1! val={mockAlsa.Value}, mod={wmMgr.IsModified}");
+                Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1 }),
+                    $"Expected [0,1] after idle release, got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // Further idle polling must be a clean no-op with 0 extra ALSA writes
+                fakeNowMs = 15000;
+                Assert(!sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Continued idle poll returns false");
+                Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1 }),
+                    $"Continued idle polling must not write ALSA, got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // Playback RESUMES on the SAME streamGen=2, flushGen=0 (e.g. unpause after >3s) -> MUST seamlessly re-acquire WM=0!
+                fakeNowMs = 20000;
+                reqSeq++;
+                WriteShmRequest(shm, reqSeq, streamGen: 2, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 20_000_000UL,
+                    payload: pcm1000Frames);
+                Assert(sidecar.PollWorkerStep(shm, ref lastSeenSeq), "Resumed PCM request processed");
+                Assert(BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_COUNT, 4)) >= 1u, "Resumed PCM must emit TU");
+                Assert(DetectLeadingDescriptorLen(shm) == 113, "Resumed plain 7.1 PCM must still emit 113 B 7.1.0 descriptor OBUs");
+                Assert(sidecar.HasActiveWatermarkLease && mockAlsa.Value == 0 && wmMgr.IsModified,
+                    $"Resumed plain 7.1 playback MUST re-acquire WM=0! val={mockAlsa.Value}, mod={wmMgr.IsModified}");
+                Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1, 0 }),
+                    $"Expected [0,1,0] after resume re-acquisition, got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // Idle 2500 ms after resume -> stays 0; idle 3000 ms after resume -> restores to 1 again!
+                fakeNowMs = 22500;
+                sidecar.PollWorkerStep(shm, ref lastSeenSeq);
+                Assert(mockAlsa.Value == 0, "2500 ms after resume must stay WM=0");
+                fakeNowMs = 23000;
+                sidecar.PollWorkerStep(shm, ref lastSeenSeq);
+                Assert(!sidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                    "3000 ms after resume must restore WM=1 again");
+                Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1, 0, 1 }),
+                    $"Expected [0,1,0,1], got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // --- Case C: Phase 2c DTS ES plain 7.1 idle-release + seamless resume + EOS restoration ---
+                string dtsPath = @"E:\tmp\dtsx_spatial_rd\samples\mov_dtsx_71_10s.dts";
+                if (File.Exists(dtsPath))
+                {
+                    byte[] dtsAll = File.ReadAllBytes(dtsPath);
+                    using var coreMs = new MemoryStream();
+                    int scan = 0, fc = 0;
+                    while (fc < 24 && DtsSyncFramer.TryReadNextFrame(dtsAll, scan, out var fr))
+                    {
+                        if (fr.CoreLength > 0) { coreMs.Write(dtsAll, fr.StartOffset, fr.CoreLength); fc++; }
+                        scan = fr.StartOffset + fr.TotalLength;
+                    }
+                    byte[] plainDts = coreMs.ToArray();
+                    int half = plainDts.Length / 2;
+
+                    mockAlsa.Writes.Clear();
+                    using var dtsSidecar = new SpatialShmSidecar(
+                        enc, 640, "diffuse-height", ownsEncoder: false,
+                        plain71Mode: "native-710-iamf", watermarkManager: wmMgr,
+                        dtsBedDecoderFactory: (ch, rate) => new SyntheticZeroBedDecoder(ch, rate),
+                        watermarkIdleReleaseMs: 3000, clockMs: () => fakeNowMs);
+
+                    uint dtsSeq = 0, dtsSeen = 0;
+                    SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+
+                    // First half of plain 7.1 DTS Core stream -> acquires WM=0
+                    fakeNowMs = 30000;
+                    dtsSeq++;
+                    WriteShmRequest(shm, dtsSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: 0, ptsNs: 0UL,
+                        payload: plainDts.AsSpan(0, half));
+                    Assert(dtsSidecar.PollWorkerStep(shm, ref dtsSeen), "DTS ES chunk 1 processed");
+                    Assert(dtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0, "Plain 7.1 DTS ES must acquire WM=0");
+
+                    // Stop without EOS -> idle 3000 ms restores WM=1
+                    fakeNowMs = 33000;
+                    Assert(!dtsSidecar.PollWorkerStep(shm, ref dtsSeen), "DTS ES idle poll");
+                    Assert(!dtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                        "Plain 7.1 DTS ES idle 3000 ms MUST restore ALSA WM=1");
+
+                    // Resume same streamGen=1, flushGen=0 -> re-acquires WM=0 via OnBeforeEmitPcm
+                    fakeNowMs = 40000;
+                    dtsSeq++;
+                    WriteShmRequest(shm, dtsSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: 0, ptsNs: 500_000_000UL,
+                        payload: plainDts.AsSpan(half, plainDts.Length - half));
+                    Assert(dtsSidecar.PollWorkerStep(shm, ref dtsSeen), "DTS ES resumed chunk processed");
+                    Assert(dtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 0 && dtsSidecar.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout710,
+                        "Resumed plain 7.1 DTS ES MUST re-acquire WM=0 and stay 7.1.0");
+
+                    // EOS (FLAG_FLUSH_DRAIN) -> flushes pipeline + _accum, then restores WM=1
+                    fakeNowMs = 40020;
+                    dtsSeq++;
+                    WriteShmRequest(shm, dtsSeq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_DTS_ES, flags: SpatialShmProtocol.FLAG_FLUSH_DRAIN, ptsNs: 600_000_000UL,
+                        payload: ReadOnlySpan<byte>.Empty);
+                    Assert(dtsSidecar.PollWorkerStep(shm, ref dtsSeen), "DTS ES EOS processed");
+                    Assert(!dtsSidecar.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                        "Plain 7.1 DTS ES EOS (FLAG_FLUSH_DRAIN) MUST restore ALSA WM=1");
+                    Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1, 0, 1 }),
+                        $"Expected DTS ES ALSA writes [0,1,0,1], got [{string.Join(",", mockAlsa.Writes)}]");
+                }
+            }
+
+            Assert(mockAlsa.Value == 1 && !wmMgr.IsModified && wmMgr.ActiveLeaseCount == 0,
+                "Final state must be cleanly restored to WM=1");
+            Console.WriteLine("       -> Sidecar ALSA WM lifecycle verified: EOS restore, 0-bounce duplicate EOS, 3000ms idle restore, seamless PCM & DTS ES resume re-acquisition");
+        }
+
         private static byte[] BuildMinimalDtsMp4(byte[] sampleBytes, int repeatCount, int channels, int sampleRate)
         {
             static byte[] Box(string fourCc, byte[] payload)
