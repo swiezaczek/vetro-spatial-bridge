@@ -64,7 +64,7 @@ namespace SpatialBridge
         private uint _curRate = 48000;
         private uint _curChannels = 8;
         private bool _hasBasePts;
-        private bool _needDescriptorObus = true;
+        private bool _logFirstTu = true;
         private ulong _nextOutPtsNs;
         private long _totalFramesIn;
         private long _totalTusOut;
@@ -164,7 +164,7 @@ namespace SpatialBridge
             {
                 _accum.Reset();
                 _hasBasePts = false;
-                _needDescriptorObus = true;
+                _logFirstTu = true;
                 _nextOutPtsNs = 0;
                 _lastStreamGen = streamGen;
                 _lastFlushGen = flushGen;
@@ -207,10 +207,12 @@ namespace SpatialBridge
                 {
                     if (respCount >= SpatialShmProtocol.MAX_RESP_RECORDS) return;
                     byte[][] subs = _encoder.EncodeFrame512(pcm512);
-                    bool sendDesc = _needDescriptorObus;
+                    // S95H AE DSP wraps each sdp_compress_feed write() in its own PES packet and requires
+                    // the 126 B raw IAMF Descriptor OBUs at the head of EVERY Temporal Unit (Run 6 proved
+                    // 4/4 TUs with descriptors decoded vs 0/1400 without -> OMX_NO_OUTPUT_FRAME_DONE > 600).
                     byte[] tu = Iamf512Builder.PackTemporalUnitForElementaryStream(
                         subs,
-                        sendDesc ? _descriptorObus : null,
+                        _descriptorObus,
                         includeTemporalDelimiter: true);
                     int alignedPayload = SpatialShmProtocol.Align4(tu.Length);
                     if (respOffset + SpatialShmProtocol.REC_HDR_SIZE + alignedPayload > SpatialShmProtocol.TotalSize)
@@ -227,10 +229,10 @@ namespace SpatialBridge
                     if (pad > 0)
                         new Span<byte>(shmPtr + respOffset + SpatialShmProtocol.REC_HDR_SIZE + tu.Length, pad).Clear();
 
-                    if (sendDesc)
+                    if (_logFirstTu)
                     {
-                        _needDescriptorObus = false;
-                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} inBandDesc={_descriptorObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
+                        _logFirstTu = false;
+                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} inBandDescEveryTu={_descriptorObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
                     }
 
                     respOffset += SpatialShmProtocol.REC_HDR_SIZE + alignedPayload;

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.6-beta.1 (2026-12-17) — Emit 126 B In-Band IAMF Descriptor OBUs on EVERY Temporal Unit (`0 B` Cave Change)
+
+- **Root Cause Fix for Run 6 (`omxSrcCaps=2, omxSrcBuffers=4` → `OMX_NO_OUTPUT_FRAME_DONE > 600` → `AE STOP` / E-AC-3 fallback):**
+  - Run 6 proved an exact **4-for-4 vs 0-for-1400** correlation: all 4 IAMF Temporal Units carrying the leading 126 B raw Descriptor OBUs (`FirstFeed` sizes `1745, 1748, 3262, 1746 B` across the 4 stream/flush starts) decoded cleanly (`omxSrcBuffers=4`), opened `sdp_compress_rendering_open++`, switched `avocd` to `MCH PCM (7)` → `8CH_OUTPUT` → `EARC OUT Format[PCM MC] CH[8]`, emitted `1st Rendering PLength[3840]`, and completed `All unMute`.
+  - All 1,400 subsequent TUs without leading 126 B Descriptor OBUs (`[0x20 0x00 TD] + [ID0..ID4]`) produced **0 decoded PCM frames** because `sdp_compress_feed` wraps each `write()` to `comprC2D1` in its own 16-byte PES packet. After 600 consecutive input TUs without output, `libgstomx.so` (`OMX_NO_OUTPUT_FRAME_DONE > 600`) triggered `repair_thread` → `AE STOP` → `main out mute: ON` and handed E-AC-3 fallback a `PTS=12.25 s` offset.
+  - Updated `SpatialShmSidecar.EmitEncodedFrame` to prepend the raw 126 B Descriptor OBUs (`_descriptorObus`) + `OBU_IA_TEMPORAL_DELIMITER` (`0x20 0x00`) + `OBU_IA_AUDIO_FRAME_ID0..4` on **every** IAMF Temporal Unit (`TU #0..N`), logging `inBandDescEveryTu=126B` once per `streamGen`/`flushGen` transition in `helper.log`.
+  - **Zero changes to ARM32 cave** (`SystemWidePatcher.cs` untouched at `2868 / 2888 B`).
+- **Offline Verification:**
+  - Updated `TestSpatialShmSidecarProtocol` and `TestIamfElementaryStreamInBandDescriptors` to assert 126 B raw Descriptor OBUs + `0x20 0x00` TD + `ID0..4` on every TU (including `TU #0..N`, 24×40-sample TrueHD chunks, post-`FlushGen` `TU #0/#1`, and post-`StreamGen` `TU #0/#1`) and verified the concatenated 10-TU stream with FFmpeg 9.0.1 `-f iamf` demux + 5-substream decode (`0` errors).
+
 ## 0.3.5-beta.1 (2026-12-17) — Emit In-Band IAMF Descriptor OBUs (126 B) + Temporal Delimiter in Phase 2b Sidecar (`0 B` Cave Change)
 
 - **Root Cause Fix for Run 5 (`getResourceRet=1`, `capsPushRet=1`, `FirstFeed Size[1619]` → `AE STOP` at `PTS=6,000,000 us` / `"audio file not supported"`):**
