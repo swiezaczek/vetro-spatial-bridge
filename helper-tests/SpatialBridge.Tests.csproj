@@ -11,5 +11,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\helper\SpatialBridge.csproj" />
+    <ProjectReference Include="..\vetro-dca-xll\VetroDcaXll.csproj" />
   </ItemGroup>
 </Project>

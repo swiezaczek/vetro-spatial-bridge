@@ -47,6 +47,7 @@ function renderPage(version) {
         '    <div class="row"><span class="lbl">.NET Helper (On-Demand)</span><span id="stHelper" class="chip">idle (0 MB RAM)</span></div>\n' +
         '    <div class="row"><span class="lbl">System libopus.so.0</span><span id="stOpus" class="chip">not checked</span></div>\n' +
         '    <div class="row"><span class="lbl">Phase 1.5 Movie Decoders</span><span id="stDecoders" class="chip">not checked</span></div>\n' +
+        '    <div class="row"><span class="lbl">Active Spatial 3D Mode</span><span id="stSpatialMode" class="chip">idle</span></div>\n' +
         '    <div class="row"><span class="lbl">CPU Cores (/proc/cpuinfo)</span><span id="stCpu" class="mono">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Audio Bridge Coexistence</span><span id="stAudio" class="chip">-</span></div>\n' +
         '    <div class="row"><span class="lbl">Active Streams / Served</span><span id="stStreams" class="mono">0 / 0</span></div>\n' +
@@ -67,6 +68,7 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">Include Minimal H.264 Video in Test Stream</div><div class="hint">Recommended ON for Samsung AVPlay / PlusPlayer compatibility</div></div><input type="checkbox" tabindex="0" id="cfgVideo"></div>\n' +
         '    <div class="row"><div><div class="lbl">5.1.2 Test Clip Duration (sec)</div><div class="hint">Default 18 s (2 s intro chime + 8 x 2 s FL/FR/FC/LFE/SL/SR/TFL/TFR)</div></div><input type="number" tabindex="0" id="cfgDur" min="6" max="60" step="2"></div>\n' +
         '    <div class="row"><div><div class="lbl">7.1 / 5.1 Spatial Height Mapping</div><div class="hint">How 7.1/5.1 movie beds (TrueHD/DTS-HD MA/E-AC-3) map to 5.1.2 TFL/TFR up-firing speakers</div></div><select tabindex="0" id="cfgUpmix"><option value="elevate-surrounds">Elevate Surrounds (HPF Ambient -> TFL/TFR, Recommended)</option><option value="rear-to-height">Rear-to-Height 1:1 (7.1 BL/BR -> TFL/TFR)</option><option value="direct">Direct (5.1.2 Native / 7.1 Bed Fold)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">Experimental DTS:X D0-D4 Object Profiles <span class="chip warn">Opt-In</span></div><div class="hint">Standard DTS:X 7.1.4 (0x02000850) is always active. Enable opt-in D0/D1/D3/D4 dynamic 3D objects (0xF14000D0..D4, LGPL-2.1 VetroDcaXll.dll)</div></div><input type="checkbox" tabindex="0" id="cfgDtsXObjects"></div>\n' +
         '    <div class="actions"><button type="button" tabindex="0" id="btnSave" class="primary">Apply Settings</button></div>\n' +
         '  </div>\n' +
         '</div>\n' +
@@ -149,6 +151,7 @@ function renderPage(version) {
         '    var startSec = parseInt($("movieStart").value, 10) || 0;\n' +
         '    var upmix = $("cfgUpmix").value || "elevate-surrounds";\n' +
         '    var u = "http://" + host + ":" + lastPort + "/stream.mp4?url=" + encodeURIComponent(raw) + "&upmix=" + encodeURIComponent(upmix);\n' +
+        '    if ($("cfgDtsXObjects") && $("cfgDtsXObjects").checked) u += "&dtsxObjects=1";\n' +
         '    if (startSec > 0) u += "&start=" + String(startSec);\n' +
         '    $("urlMovieBuilt").textContent = u;\n' +
         '  }\n' +
@@ -193,6 +196,13 @@ function renderPage(version) {
         '    var dc = formatDecodersChip(pf);\n' +
         '    $("stDecoders").textContent = dc.text;\n' +
         '    $("stDecoders").className = dc.cls;\n' +
+        '    var smMode = st.spatialMode || "idle";\n' +
+        '    var smChip = $("stSpatialMode");\n' +
+        '    if (smChip){\n' +
+        '      smChip.textContent = smMode + (st.spatialDetail ? (" (" + st.spatialDetail + ")") : "");\n' +
+        '      var is3d = smMode === "dtsx-xllx-714" || smMode === "dtsx-mda-obj" || smMode === "truehd-oamd";\n' +
+        '      smChip.className = "chip " + (is3d ? "ok" : (smMode === "bed-upmix" ? "warn" : ""));\n' +
+        '    }\n' +
         '    $("stCpu").textContent = pf ? (String(pf.cpuCores || "?") + " cores · " + (pf.architecture || "?") + (pf.cpuModel ? " (" + pf.cpuModel + ")" : "")) : "-";\n' +
         '    var abState = st.audioBridgeState || "inactive";\n' +
         '    var abChip = $("stAudio");\n' +
@@ -212,6 +222,7 @@ function renderPage(version) {
         '    $("cfgVideo").checked = cfg.includeTestVideo !== false;\n' +
         '    $("cfgDur").value = cfg.testDurationSec != null ? cfg.testDurationSec : 18;\n' +
         '    $("cfgUpmix").value = cfg.upmixMode || "elevate-surrounds";\n' +
+        '    if ($("cfgDtsXObjects")) $("cfgDtsXObjects").checked = Boolean(cfg.enableDtsXObjects);\n' +
         '    $("cfgSwPp").checked = cfg.systemWidePpWhitelist !== false;\n' +
         '    $("cfgSwAll").checked = Boolean(cfg.systemWideAllSw);\n' +
         '    $("cfgSwProfile").value = cfg.systemWidePatchProfile || "full";\n' +
@@ -258,6 +269,7 @@ function renderPage(version) {
         '      includeTestVideo: $("cfgVideo").checked,\n' +
         '      testDurationSec: Number($("cfgDur").value || 18),\n' +
         '      upmixMode: $("cfgUpmix").value,\n' +
+        '      enableDtsXObjects: Boolean($("cfgDtsXObjects") && $("cfgDtsXObjects").checked),\n' +
         '      systemWidePpWhitelist: $("cfgSwPp").checked,\n' +
         '      systemWideAllSw: $("cfgSwAll").checked,\n' +
         '      systemWidePatchProfile: $("cfgSwProfile").value || "full"\n' +
@@ -328,6 +340,7 @@ function renderPage(version) {
         '  $("movieUrl").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("movieStart").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("cfgUpmix").addEventListener("change", updateBuiltMovieUrl);\n' +
+        '  if ($("cfgDtsXObjects")) $("cfgDtsXObjects").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  loadStatus();\n' +
         '})();\n' +
         '</script>\n' +

@@ -103,6 +103,8 @@ module.exports = function (ctx) {
     var lastPpWhitelist = null;
     var lastDiagnosticReport = '';
     var lastStatus = { unitState: 'inactive', audioBridgeState: 'inactive', staged: false, helper: null };
+    var lastSpatialMode = 'idle';
+    var lastSpatialDetail = null;
     var swMonitorTimer = null;
     var proxyServer = null;
     var proxyListening = false;
@@ -235,7 +237,7 @@ module.exports = function (ctx) {
                 var outHeaders = {};
                 var copyKeys = [
                     'content-type', 'content-length', 'content-range', 'accept-ranges',
-                    'cache-control', 'x-spatial-codec', 'x-spatial-layout',
+                    'cache-control', 'x-spatial-codec', 'x-spatial-layout', 'x-spatial-mode',
                     'x-spatial-source-audio', 'x-spatial-decoder'
                 ];
                 for (var i = 0; i < copyKeys.length; i++) {
@@ -243,6 +245,9 @@ module.exports = function (ctx) {
                     if (upRes.headers && upRes.headers[k] !== undefined) {
                         outHeaders[k] = upRes.headers[k];
                     }
+                }
+                if (outHeaders['x-spatial-mode']) {
+                    lastSpatialMode = String(outHeaders['x-spatial-mode']);
                 }
                 if (!outHeaders['cache-control']) outHeaders['cache-control'] = 'no-store';
                 if (!res.headersSent) {
@@ -343,6 +348,11 @@ module.exports = function (ctx) {
             if (parsed.query && parsed.query.audioTrack !== undefined) {
                 qs += '&audioTrack=' + encodeURIComponent(String(parsed.query.audioTrack));
             }
+            if (parsed.query && parsed.query.dtsxObjects !== undefined) {
+                qs += '&dtsxObjects=' + encodeURIComponent(String(parsed.query.dtsxObjects));
+            } else if (cfg.enableDtsXObjects) {
+                qs += '&dtsxObjects=1';
+            }
             proxyToHelper(req, res, cfg, pathname + qs);
             return;
         }
@@ -414,6 +424,10 @@ module.exports = function (ctx) {
         }
         return helper.readStatus().then(function (st) {
             lastStatus = st;
+            if (st && st.helper && st.helper.spatialMode) {
+                lastSpatialMode = String(st.helper.spatialMode);
+                lastSpatialDetail = st.helper.spatialDetail ? String(st.helper.spatialDetail) : null;
+            }
             if (st.audioBridgeState === 'active' || st.audioBridgeState === 'activating') {
                 throw new Error('audio-bridge-active-conflict: stop vetro-audio-bridge before enabling System-Wide Eclipsa Audio');
             }
@@ -544,6 +558,10 @@ module.exports = function (ctx) {
         var cfg = getConfig();
         return helper.readStatus().then(function (st) {
             lastStatus = st;
+            if (st && st.helper && st.helper.spatialMode) {
+                lastSpatialMode = String(st.helper.spatialMode);
+                lastSpatialDetail = st.helper.spatialDetail ? String(st.helper.spatialDetail) : null;
+            }
             var ppP = helper.readPpWhitelistStatus().catch(function () { return null; });
             var swP = (st.unitState === 'active' && cfg.systemWideMode)
                 ? helper.probeSystemWideHealth(cfg.helperPort).catch(function () { return null; })
@@ -631,6 +649,8 @@ module.exports = function (ctx) {
             helperPort: cfg.helperPort,
             helperUnitState: lastStatus.unitState || 'inactive',
             helperStaged: Boolean(helper.isStaged() || lastStatus.staged),
+            spatialMode: (lastStatus.helper && lastStatus.helper.spatialMode) || lastSpatialMode || 'idle',
+            spatialDetail: (lastStatus.helper && lastStatus.helper.spatialDetail) || lastSpatialDetail || null,
             audioBridgeState: lastStatus.audioBridgeState || 'inactive',
             lanIp: addressLib.primaryLanIpv4(),
             activeStreams: activeStreams,

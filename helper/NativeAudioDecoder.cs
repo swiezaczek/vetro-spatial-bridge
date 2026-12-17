@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
+using VetroDcaXll;
 
 namespace SpatialBridge
 {
@@ -22,30 +23,41 @@ namespace SpatialBridge
         void Flush(List<short> interleavedS16Out, out int outChannels, out int outSampleRate);
     }
 
+    internal interface IAudioFrameDecoder24 : IAudioFrameDecoder
+    {
+        void DecodePacket24(ReadOnlySpan<byte> compressedPacket, List<int> interleavedS24Out, out int outChannels, out int outSampleRate);
+        void Flush24(List<int> interleavedS24Out, out int outChannels, out int outSampleRate);
+    }
+
     internal sealed record AudioDecoderPreflight(
         bool Phase15Available,
         string DecoderBackend,
         Dictionary<string, bool> Decoders,
         string? GStreamerVersion,
         string? LavcLibraryPath,
-        string? Note);
+        string? Note,
+        bool DtsXllXAvailable = true,
+        bool TrueHdOamdAvailable = true,
+        string RecommendedDtsBedArch = "none");
 
     internal sealed record BitstreamMetadata(
         bool AtmosDetected,
         bool DtsHdMaDetected,
         bool DtsXDetected,
-        bool Eac3Detected);
+        bool Eac3Detected,
+        string? DtsXProfile = null);
 
     internal static class AudioBitstreamInspector
     {
         public static BitstreamMetadata Inspect(string canonicalCodec, ReadOnlySpan<byte> packet)
         {
             bool atmos = false, dtsHdMa = false, dtsX = false, eac3 = false;
-            if (packet.Length < 4) return new BitstreamMetadata(false, false, false, false);
+            string? dtsXProfile = null;
+            if (packet.Length < 4) return new BitstreamMetadata(false, false, false, false, null);
 
             if (canonicalCodec == "truehd" || canonicalCodec == "mlp")
             {
-                // TrueHD major sync word: 0xF8 0x72 0x6F 0xBA (at offset 4 in raw AU)
+                // TrueHD major sync word: 0xF8 0x72 0x6F 0xBA (full packet scan, no 4096 B cap)
                 int idx = Find4(packet, 0xF8, 0x72, 0x6F, 0xBA);
                 if (idx >= 0 && idx + 18 < packet.Length)
                 {
@@ -57,24 +69,23 @@ namespace SpatialBridge
             }
             else if (canonicalCodec == "dts")
             {
-                // DTS-HD XLL lossless sync: 0x41 0xA2 0x95 0x47
-                if (Find4(packet, 0x41, 0xA2, 0x95, 0x47) >= 0) dtsHdMa = true;
-                // DTS-HD extension substream sync: 0x64 0x58 0x20 0x25
-                if (Find4(packet, 0x64, 0x58, 0x20, 0x25) >= 0) dtsHdMa = true;
-                // DTS:X XLL_X / UHD object sync: 0x02 0x00 0x08 0x50
-                if (Find4(packet, 0x02, 0x00, 0x08, 0x50) >= 0) { dtsX = true; dtsHdMa = true; }
+                // Full-packet ExssMiniParser + DtsSyncFramer + CRC-verified 0x02000850 / 0xF14000D0..D4 detection (NO 4096 B cap!)
+                var dtsInfo = ExssMiniParser.InspectPacket(packet);
+                dtsHdMa = dtsInfo.DtsHdMaDetected;
+                dtsX = dtsInfo.DtsXDetected;
+                dtsXProfile = ExssMiniParser.ProfileToString(dtsInfo.Profile);
             }
             else if (canonicalCodec == "eac3")
             {
                 if (packet[0] == 0x0B && packet[1] == 0x77) eac3 = true;
             }
 
-            return new BitstreamMetadata(atmos, dtsHdMa, dtsX, eac3);
+            return new BitstreamMetadata(atmos, dtsHdMa, dtsX, eac3, dtsXProfile);
         }
 
         private static int Find4(ReadOnlySpan<byte> buf, byte b0, byte b1, byte b2, byte b3)
         {
-            int limit = Math.Min(buf.Length - 4, 4096);
+            int limit = buf.Length - 4;
             for (int i = 0; i <= limit; i++)
             {
                 if (buf[i] == b0 && buf[i + 1] == b1 && buf[i + 2] == b2 && buf[i + 3] == b3)
@@ -133,22 +144,65 @@ namespace SpatialBridge
                 }
             }
 
-            bool phase15 = decoders["truehd"] || decoders["dts"] || decoders["eac3"] || decoders["ac3"];
-            string backend = gstProbe.Available && (gstProbe.Codecs.TryGetValue("truehd", out bool gt) && gt || gstProbe.Codecs.TryGetValue("dts", out bool gd) && gd)
-                ? "gstreamer-ffdec"
-                : lavcProbe.Available && (lavcProbe.Codecs.TryGetValue("truehd", out bool lt) && lt || lavcProbe.Codecs.TryGetValue("dts", out bool ld) && ld)
-                    ? lavcProbe.BackendLabel
-                    : gstProbe.Available ? "gstreamer-partial"
-                    : lavcProbe.Available ? lavcProbe.BackendLabel
-                    : "none";
+            // Managed zero-GC TrueHD + 4th-substream OAMD Atmos decoder (compiled in, always available!)
+            decoders["truehd"] = true;
+            decoders["mlp"] = true;
 
-            string? note = phase15
+            bool phase15 = decoders["truehd"] || decoders["dts"] || decoders["eac3"] || decoders["ac3"];
+            bool lavcHasDts = lavcProbe.Available && lavcProbe.Codecs.TryGetValue("dts", out bool ld2) && ld2;
+            bool gstHasDts = gstProbe.Available && gstProbe.Codecs.TryGetValue("dts", out bool gd2) && gd2;
+            string recommendedDtsBedArch = lavcHasDts
+                ? "A1-lavc-s32p"
+                : (gstHasDts ? "A2-gst-ffdec" : "none");
+
+            string backend = gstProbe.Available && (gstProbe.Codecs.TryGetValue("truehd", out bool gt) && gt || gstHasDts)
+                ? "gstreamer-ffdec+managed-oamd+xllx"
+                : lavcProbe.Available && (lavcProbe.Codecs.TryGetValue("truehd", out bool lt) && lt || lavcHasDts)
+                    ? lavcProbe.BackendLabel + "+managed-oamd+xllx"
+                    : "managed-truehd-oamd+xllx";
+
+            string? note = (gstHasDts || lavcHasDts)
                 ? null
                 : (Compat.IsLinux()
-                    ? "Neither GStreamer ffdec_* nor libavcodec truehd/dca decoders were found on this host."
-                    : "Native Linux TV decoders unavailable on Windows host (use --allow-ffmpeg-cli for offline dev tests).");
+                    ? "Managed TrueHD+OAMD & VetroDcaXll ready; DTS 7.1 bed decoder (ffdec_dca/libavcodec) not detected."
+                    : "Managed TrueHD+OAMD & VetroDcaXll ready on Windows host (use --allow-ffmpeg-cli for offline DTS/E-AC-3 dev tests).");
 
-            return new AudioDecoderPreflight(phase15, backend, decoders, gstProbe.Version, lavcProbe.LibraryPath, note);
+            return new AudioDecoderPreflight(phase15, backend, decoders, gstProbe.Version, lavcProbe.LibraryPath, note,
+                DtsXllXAvailable: true, TrueHdOamdAvailable: true, RecommendedDtsBedArch: recommendedDtsBedArch);
+        }
+
+        public static IAudioFrameDecoder CreateForDtsBed(
+            int hintedChannels,
+            int hintedSampleRate,
+            byte[]? codecPrivate,
+            bool allowFfmpegCli = false)
+        {
+            string? forceArch = Environment.GetEnvironmentVariable("VETRO_DTS_BED_ARCH");
+            bool preferA2 = string.Equals(forceArch, "A2", StringComparison.OrdinalIgnoreCase);
+
+            // Arch A1 (Preferred when libavcodec exports dca + send_packet/receive_frame): synchronous 24-bit S32P!
+            if (!preferA2 && NativeLavcAudioDecoder.CanDecode("dts"))
+            {
+                return new NativeLavcAudioDecoder("dts", hintedChannels, hintedSampleRate, codecPrivate);
+            }
+
+            // Arch A2 (Safe S95H fallback): proven GStreamer ffdec_dca
+            if (NativeGstAudioDecoder.CanDecode("dts"))
+            {
+                return new NativeGstAudioDecoder("dts", hintedChannels, hintedSampleRate, codecPrivate);
+            }
+
+            // Offline dev/test harness: 24-bit S32LE FFmpeg CLI pipe for exact Q15 unfold verification
+            if (allowFfmpegCli || string.Equals(Environment.GetEnvironmentVariable("VETRO_ALLOW_FFMPEG_CLI"), "1", StringComparison.Ordinal))
+            {
+                return new FfmpegCliAudioDecoder("dts", hintedChannels, hintedSampleRate, codecPrivate, output24Bit: true);
+            }
+
+            throw new UnsupportedAudioCodecException(
+                "stream",
+                "dts",
+                hintedChannels,
+                $"No DTS bed decoder available ({hintedChannels} ch). Checked libavcodec (Arch A1) and GStreamer ffdec_dca (Arch A2).");
         }
 
         public static IAudioFrameDecoder Create(
@@ -602,7 +656,7 @@ namespace SpatialBridge
     /// Tier 2 Phase 1.5 Decoder: Direct P/Invoke to system libavcodec.so.60 + libavutil.so.58
     /// (FFmpeg 6.1.1 public ABI, verified present on S95H alongside libavformat.so.60.16.100).
     /// </summary>
-    internal sealed unsafe class NativeLavcAudioDecoder : IAudioFrameDecoder
+    internal sealed unsafe class NativeLavcAudioDecoder : IAudioFrameDecoder24
     {
         internal const string LavcLib = "lavc";
         internal const string LavuLib = "lavu";
@@ -689,6 +743,18 @@ namespace SpatialBridge
                 {
                     uint ver = avcodec_version();
                     uint maj = (ver >> 16) & 0xFF;
+                    // Verify modern send_packet/receive_frame ABI is exported (guards against older FFmpeg ABI on S95H)
+                    bool hasSendRecv = true;
+                    if (!string.IsNullOrWhiteSpace(_resolvedPath) && NativeLibrary.TryLoad(_resolvedPath!, out IntPtr hCheck))
+                    {
+                        hasSendRecv = NativeLibrary.TryGetExport(hCheck, "avcodec_send_packet", out _) &&
+                                      NativeLibrary.TryGetExport(hCheck, "avcodec_receive_frame", out _);
+                    }
+                    if (!hasSendRecv)
+                    {
+                        _available = false;
+                        return (_available, _backendLabel, _resolvedPath, new Dictionary<string, bool>(CachedCodecs, StringComparer.OrdinalIgnoreCase));
+                    }
                     _backendLabel = $"libavcodec-{maj}";
                     foreach (string c in AudioDecoderFactory.TrackedCodecs)
                     {
@@ -772,6 +838,122 @@ namespace SpatialBridge
             }
             outChannels = Channels;
             outSampleRate = SampleRate;
+        }
+
+        public void DecodePacket24(ReadOnlySpan<byte> compressedPacket, List<int> interleavedS24Out, out int outChannels, out int outSampleRate)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(NativeLavcAudioDecoder));
+            if (compressedPacket.Length > 0)
+            {
+                int rc = av_new_packet(_pkt, compressedPacket.Length);
+                if (rc < 0) throw new InvalidOperationException($"av_new_packet failed ({rc}).");
+                int dataOff = 24;
+                IntPtr dataPtr = Marshal.ReadIntPtr(_pkt, dataOff);
+                fixed (byte* pSrc = compressedPacket)
+                {
+                    Buffer.MemoryCopy(pSrc, (void*)dataPtr, compressedPacket.Length, compressedPacket.Length);
+                }
+                rc = avcodec_send_packet(_ctx, _pkt);
+                av_packet_unref(_pkt);
+                if (rc < 0 && rc != -EAGAIN)
+                    throw new InvalidOperationException($"avcodec_send_packet failed ({rc}).");
+            }
+            ReceiveAllFrames24(interleavedS24Out);
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        public void Flush24(List<int> interleavedS24Out, out int outChannels, out int outSampleRate)
+        {
+            if (!_disposed)
+            {
+                avcodec_send_packet(_ctx, IntPtr.Zero);
+                ReceiveAllFrames24(interleavedS24Out);
+            }
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        private void ReceiveAllFrames24(List<int> dst)
+        {
+            int ptrSize = IntPtr.Size;
+            int dataBase = 0;
+            int linesizeBase = 8 * ptrSize;
+            int extendedDataOff = linesizeBase + 32;
+            int nbSamplesOff = extendedDataOff + ptrSize + 8;
+            int formatOff = nbSamplesOff + 4;
+
+            while (true)
+            {
+                int rc = avcodec_receive_frame(_ctx, _frame);
+                if (rc < 0) break;
+                try
+                {
+                    int nbSamples = Marshal.ReadInt32(_frame, nbSamplesOff);
+                    int fmt = Marshal.ReadInt32(_frame, formatOff);
+                    if (nbSamples <= 0) continue;
+
+                    int ch = Channels;
+                    IntPtr data0 = Marshal.ReadIntPtr(_frame, dataBase);
+                    if (data0 == IntPtr.Zero) continue;
+
+                    switch (fmt)
+                    {
+                        case AV_SAMPLE_FMT_S16:
+                        {
+                            short* p = (short*)data0;
+                            int total = nbSamples * ch;
+                            for (int i = 0; i < total; i++) dst.Add(p[i] << 8);
+                            break;
+                        }
+                        case AV_SAMPLE_FMT_S32:
+                        {
+                            int* p = (int*)data0;
+                            int total = nbSamples * ch;
+                            for (int i = 0; i < total; i++) dst.Add(p[i] >> 8);
+                            break;
+                        }
+                        case AV_SAMPLE_FMT_FLT:
+                        {
+                            float* p = (float*)data0;
+                            int total = nbSamples * ch;
+                            for (int i = 0; i < total; i++) dst.Add(FloatToS24(p[i]));
+                            break;
+                        }
+                        case AV_SAMPLE_FMT_S16P:
+                        {
+                            for (int s = 0; s < nbSamples; s++)
+                                for (int c = 0; c < ch; c++)
+                                    dst.Add(((short*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s] << 8);
+                            break;
+                        }
+                        case AV_SAMPLE_FMT_S32P:
+                        {
+                            for (int s = 0; s < nbSamples; s++)
+                                for (int c = 0; c < ch; c++)
+                                    dst.Add(((int*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s] >> 8);
+                            break;
+                        }
+                        case AV_SAMPLE_FMT_FLTP:
+                        {
+                            for (int s = 0; s < nbSamples; s++)
+                                for (int c = 0; c < ch; c++)
+                                    dst.Add(FloatToS24(((float*)Marshal.ReadIntPtr(_frame, dataBase + c * ptrSize))[s]));
+                            break;
+                        }
+                    }
+                }
+                finally
+                {
+                    av_frame_unref(_frame);
+                }
+            }
+        }
+
+        private static int FloatToS24(float v)
+        {
+            int iv = (int)MathF.Round(Math.Clamp(v, -1.0f, 1.0f) * 8388607.0f);
+            return Math.Clamp(iv, -8388608, 8388607);
         }
 
         private void ReceiveAllFrames(List<short> dst)
@@ -871,21 +1053,23 @@ namespace SpatialBridge
     /// packets through local FFmpeg CLI to S16LE PCM so Windows dev hosts without libgstreamer/libavcodec DLLs
     /// can run 100% real end-to-end movie transcode tests.
     /// </summary>
-    internal sealed class FfmpegCliAudioDecoder : IAudioFrameDecoder
+    internal sealed class FfmpegCliAudioDecoder : IAudioFrameDecoder24
     {
         private readonly Process _proc;
         private readonly ConcurrentQueue<byte[]> _pcmChunks = new ConcurrentQueue<byte[]>();
         private readonly Task _readerTask;
+        private readonly bool _output24Bit;
         private bool _stdinClosed;
         private bool _disposed;
 
-        public string BackendName => "ffmpeg-cli-dev";
+        public string BackendName => _output24Bit ? "ffmpeg-cli-dev-s24" : "ffmpeg-cli-dev";
         public string CodecName { get; }
         public int Channels { get; }
         public int SampleRate { get; }
 
-        public FfmpegCliAudioDecoder(string canonicalCodec, int hintedChannels, int hintedSampleRate, byte[]? codecPrivate)
+        public FfmpegCliAudioDecoder(string canonicalCodec, int hintedChannels, int hintedSampleRate, byte[]? codecPrivate, bool output24Bit = false)
         {
+            _output24Bit = output24Bit;
             CodecName = canonicalCodec;
             Channels = Math.Clamp(hintedChannels, 1, 8);
             SampleRate = Math.Clamp(hintedSampleRate, 8000, 192000);
@@ -902,10 +1086,13 @@ namespace SpatialBridge
                 _ => throw new NotSupportedException($"ffmpeg CLI pipe format not mapped for '{canonicalCodec}'.")
             };
 
+            string outFmt = output24Bit ? "-f s32le -acodec pcm_s32le" : "-f s16le -acodec pcm_s16le";
+            int sampleAlignMask = output24Bit ? ~3 : ~1;
+
             var psi = new ProcessStartInfo
             {
                 FileName = "ffmpeg",
-                Arguments = $"-hide_banner -loglevel error -f {inFmt} -i pipe:0 -f s16le -acodec pcm_s16le -ac {Channels} -ar {SampleRate} pipe:1",
+                Arguments = $"-hide_banner -loglevel error -f {inFmt} -i pipe:0 {outFmt} -ac {Channels} -ar {SampleRate} pipe:1",
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
@@ -924,7 +1111,7 @@ namespace SpatialBridge
                         int n = _proc.StandardOutput.BaseStream.Read(buf, carry, buf.Length - carry);
                         if (n <= 0) break;
                         int avail = carry + n;
-                        int even = avail & ~1;
+                        int even = avail & sampleAlignMask;
                         if (even > 0)
                         {
                             byte[] copy = new byte[even];
@@ -932,7 +1119,7 @@ namespace SpatialBridge
                             _pcmChunks.Enqueue(copy);
                         }
                         carry = avail - even;
-                        if (carry > 0) buf[0] = buf[even];
+                        if (carry > 0) Buffer.BlockCopy(buf, even, buf, 0, carry);
                     }
                 }
                 catch { }
@@ -954,6 +1141,35 @@ namespace SpatialBridge
 
         public void Flush(List<short> interleavedS16Out, out int outChannels, out int outSampleRate)
         {
+            CloseStdinAndWait();
+            DrainAvailable(interleavedS16Out);
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        public void DecodePacket24(ReadOnlySpan<byte> compressedPacket, List<int> interleavedS24Out, out int outChannels, out int outSampleRate)
+        {
+            if (_disposed || _stdinClosed) throw new ObjectDisposedException(nameof(FfmpegCliAudioDecoder));
+            if (compressedPacket.Length > 0)
+            {
+                byte[] tmp = compressedPacket.ToArray();
+                _proc.StandardInput.BaseStream.Write(tmp, 0, tmp.Length);
+            }
+            DrainAvailable24(interleavedS24Out);
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        public void Flush24(List<int> interleavedS24Out, out int outChannels, out int outSampleRate)
+        {
+            CloseStdinAndWait();
+            DrainAvailable24(interleavedS24Out);
+            outChannels = Channels;
+            outSampleRate = SampleRate;
+        }
+
+        private void CloseStdinAndWait()
+        {
             if (!_stdinClosed && !_disposed)
             {
                 _stdinClosed = true;
@@ -961,18 +1177,49 @@ namespace SpatialBridge
                 try { _readerTask.Wait(TimeSpan.FromSeconds(10)); } catch { }
                 try { _proc.WaitForExit(3000); } catch { }
             }
-            DrainAvailable(interleavedS16Out);
-            outChannels = Channels;
-            outSampleRate = SampleRate;
         }
 
         private void DrainAvailable(List<short> dst)
         {
             while (_pcmChunks.TryDequeue(out byte[]? chunk))
             {
-                int shorts = chunk.Length / 2;
-                for (int i = 0; i < shorts; i++)
-                    dst.Add((short)(chunk[i * 2] | (chunk[i * 2 + 1] << 8)));
+                if (_output24Bit)
+                {
+                    int ints = chunk.Length / 4;
+                    for (int i = 0; i < ints; i++)
+                    {
+                        int v32 = chunk[i * 4] | (chunk[i * 4 + 1] << 8) | (chunk[i * 4 + 2] << 16) | (chunk[i * 4 + 3] << 24);
+                        dst.Add((short)(v32 >> 16));
+                    }
+                }
+                else
+                {
+                    int shorts = chunk.Length / 2;
+                    for (int i = 0; i < shorts; i++)
+                        dst.Add((short)(chunk[i * 2] | (chunk[i * 2 + 1] << 8)));
+                }
+            }
+        }
+
+        private void DrainAvailable24(List<int> dst)
+        {
+            while (_pcmChunks.TryDequeue(out byte[]? chunk))
+            {
+                if (_output24Bit)
+                {
+                    int ints = chunk.Length / 4;
+                    for (int i = 0; i < ints; i++)
+                    {
+                        int v32 = chunk[i * 4] | (chunk[i * 4 + 1] << 8) | (chunk[i * 4 + 2] << 16) | (chunk[i * 4 + 3] << 24);
+                        dst.Add(v32 >> 8);
+                    }
+                }
+                else
+                {
+                    int shorts = chunk.Length / 2;
+                    for (int i = 0; i < shorts; i++)
+                        dst.Add(((short)(chunk[i * 2] | (chunk[i * 2 + 1] << 8))) << 8);
+                }
             }
         }
 

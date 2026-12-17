@@ -24,7 +24,8 @@ var PLUGIN_FILES = [
     'helper-manager.js',
     'diagnostics.js',
     'ui.js',
-    'spatial-bridge.dll.gz.b64'
+    'spatial-bridge.dll.gz.b64',
+    'VetroDcaXll.dll.gz.b64'
 ];
 
 function resolveDotnetExe() {
@@ -43,16 +44,31 @@ function buildHelper(rootDir) {
     if (res.status !== 0) {
         throw new Error('dotnet build failed:\n' + (res.stdout || '') + '\n' + (res.stderr || ''));
     }
-    var dllPath = path.join(rootDir, 'helper', 'bin', 'Release', 'netcoreapp3.1', 'spatial-bridge.dll');
+    var binDir = path.join(rootDir, 'helper', 'bin', 'Release', 'netcoreapp3.1');
+    var dllPath = path.join(binDir, 'spatial-bridge.dll');
     var dllBuf = fs.readFileSync(dllPath);
     var gzBuf = zlib.gzipSync(dllBuf, { level: 9 });
     var b64 = gzBuf.toString('base64') + '\n';
     fs.writeFileSync(path.join(rootDir, 'spatial-bridge.dll.gz.b64'), b64, 'utf8');
+
+    var xllPath = path.join(binDir, 'VetroDcaXll.dll');
+    if (!fs.existsSync(xllPath)) {
+        throw new Error('Missing LGPL-2.1 assembly VetroDcaXll.dll at ' + xllPath);
+    }
+    var xllBuf = fs.readFileSync(xllPath);
+    var xllGz = zlib.gzipSync(xllBuf, { level: 9 });
+    var xllB64 = xllGz.toString('base64') + '\n';
+    fs.writeFileSync(path.join(rootDir, 'VetroDcaXll.dll.gz.b64'), xllB64, 'utf8');
+
     return {
         dllPath: dllPath,
         dllBytes: dllBuf.length,
         gzBytes: gzBuf.length,
-        b64Bytes: Buffer.byteLength(b64, 'utf8')
+        b64Bytes: Buffer.byteLength(b64, 'utf8'),
+        xllDllPath: xllPath,
+        xllDllBytes: xllBuf.length,
+        xllGzBytes: xllGz.length,
+        xllB64Bytes: Buffer.byteLength(xllB64, 'utf8')
     };
 }
 
@@ -147,6 +163,7 @@ if (require.main === module) {
     console.log('PACK OK:', res.outFile);
     if (res.helperInfo) {
         console.log('Helper DLL:', res.helperInfo.dllBytes, 'B | gz:', res.helperInfo.gzBytes, 'B | b64:', res.helperInfo.b64Bytes, 'B');
+        console.log('VetroDcaXll.dll (LGPL-2.1):', res.helperInfo.xllDllBytes, 'B | gz:', res.helperInfo.xllGzBytes, 'B | b64:', res.helperInfo.xllB64Bytes, 'B');
     }
     console.log('Files:', res.fileCount, '| Payload bytes:', res.filesBytes, '| Bundle bytes:', res.bundleBytes);
     console.log('SHA-256:', res.sha256);

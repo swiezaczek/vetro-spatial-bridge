@@ -1,0 +1,30 @@
+GNU LESSER GENERAL PUBLIC LICENSE
+Version 2.1, February 1999
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+VetroDcaXll.dll is a separate, dynamically linked, user-replaceable assembly
+implementing a zero-allocation DTS:X XLL-X (Standard 0x02000850 and Alternate
+0xF14000D0/D1/D3/D4) channel-set decoder, EXSS parser, metadata parser, and
+mode-0 VBAP fold renderer.
+
+Derived from:
+- harletty-bridge/dca (https://github.com/harletty/harletty-bridge),
+  src/dcadec/{xll.rs, xmeta.rs, xrender.rs, tables.rs}, licensed under
+  LGPL-2.1-or-later.
+- FFmpeg libavcodec/dca_xll.c & dca_exss.c, licensed under LGPL-2.1-or-later.
+
+This library is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 2.1 of the License, or (at your option)
+any later version.
+
+This library is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public License for more
+details: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+
+Compliance note (LGPL-2.1 Section 4(d)):
+vetro-spatial-bridge (MIT) links dynamically against VetroDcaXll.dll as a
+separate assembly packaged in VetroDcaXll.dll.gz.b64, allowing users to modify
+and replace VetroDcaXll.dll independently.

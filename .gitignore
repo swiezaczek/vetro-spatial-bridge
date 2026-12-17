@@ -1,10 +1,13 @@
 helper/bin/
 helper/obj/
+vetro-dca-xll/bin/
+vetro-dca-xll/obj/
 helper-tests/bin/
 helper-tests/obj/
 __pycache__/
 *.pyc
 spatial-bridge.dll.gz.b64
+VetroDcaXll.dll.gz.b64
 dist/
 *.log
 *.tmp

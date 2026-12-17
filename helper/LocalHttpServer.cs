@@ -25,6 +25,7 @@ namespace SpatialBridge
         public string? LogFilePath { get; set; }
         public bool AllowOfflineSilenceStub { get; set; } = false;
         public bool AllowFfmpegCli { get; set; } = false;
+        public bool EnableDtsXObjects { get; set; } = false;
         public bool SystemWideMode { get; set; } = false;
         public bool SystemWideAllSw { get; set; } = false;
         public string SystemWidePatchProfile { get; set; } = "full";
@@ -135,6 +136,9 @@ namespace SpatialBridge
         private SystemWidePatchResult? _lastPatchResult;
         private int _lastPatchedMusePid;
         private readonly SystemWideCircuitBreaker _circuitBreaker = new SystemWideCircuitBreaker();
+        private volatile string _lastSpatialMode = "idle";
+        private volatile string? _lastSpatialDetail;
+        private volatile string? _lastBedArch;
 
         public int BoundPort => _boundPort;
 
@@ -369,6 +373,10 @@ namespace SpatialBridge
                         activeRequests = Volatile.Read(ref _activeRequests),
                         totalServed = Volatile.Read(ref _totalServed),
                         idleTimeoutSec = _opts.IdleTimeoutSec,
+                        spatialMode = _lastSpatialMode,
+                        spatialDetail = _lastSpatialDetail,
+                        bedDecoderArch = _lastBedArch,
+                        enableDtsXObjects = _opts.EnableDtsXObjects,
                         systemWideMode = _opts.SystemWideMode,
                         systemWide = _opts.SystemWideMode ? new
                         {
@@ -631,6 +639,7 @@ namespace SpatialBridge
             string upmix = req.Query.TryGetValue("upmix", out string? um) && !string.IsNullOrWhiteSpace(um) ? um : _opts.UpmixMode;
             double startSec = ParseQueryDouble(req.Query, "start", 0.0, 0.0, 86400.0);
             int? audioTrack = req.Query.TryGetValue("audioTrack", out string? at) && int.TryParse(at, out int atn) ? atn : (int?)null;
+            bool enableDtsXObjects = ParseQueryBool(req.Query, "dtsxObjects", _opts.EnableDtsXObjects);
 
             // Detect bounded early-window Range probes (e.g. Samsung AVPlay / Nuvio "Range: bytes=0-65535"
             // AND mid-file header probes like "Range: bytes=1048576-2097151" within first 4 MiB)
@@ -665,6 +674,7 @@ namespace SpatialBridge
                     "Cache-Control: no-store\r\n" +
                     "X-Spatial-Codec: IAMF_OPUS\r\n" +
                     "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
+                    $"X-Spatial-Mode: {probe.ExpectedSpatialMode}\r\n" +
                     $"X-Spatial-Source-Audio: {probe.SelectedAudioCanonical ?? "unknown"}({probe.SelectedAudioChannels}ch)\r\n" +
                     "Connection: close\r\n\r\n";
                 byte[] hb = Encoding.ASCII.GetBytes(h);
@@ -681,6 +691,7 @@ namespace SpatialBridge
             {
                 long wantTotalBytes = probeEnd + 1;
                 using var ms = new MemoryStream((int)Math.Min(wantTotalBytes + 65536, 5 * 1024 * 1024));
+                var probeTelemetry = new SpatialTelemetryState();
                 try
                 {
                     SourceRemuxer.RemuxToIamf512Fmp4(src, ms, enc, new RemuxOptions
@@ -689,8 +700,13 @@ namespace SpatialBridge
                         StartSec = startSec,
                         AudioTrackNumber = audioTrack,
                         AllowFfmpegCli = _opts.AllowFfmpegCli,
-                        MaxOutputBytes = wantTotalBytes
+                        EnableDtsXObjects = enableDtsXObjects,
+                        MaxOutputBytes = wantTotalBytes,
+                        Telemetry = probeTelemetry
                     });
+                    _lastSpatialMode = probeTelemetry.ActiveMode;
+                    _lastSpatialDetail = probeTelemetry.Detail;
+                    _lastBedArch = probeTelemetry.BedDecoderArch;
                 }
                 catch (UnsupportedAudioCodecException uex)
                 {
@@ -730,6 +746,7 @@ namespace SpatialBridge
                     "Cache-Control: no-store\r\n" +
                     "X-Spatial-Codec: IAMF_OPUS\r\n" +
                     "X-Spatial-Layout: dual(stereo+5.1.2)\r\n" +
+                    $"X-Spatial-Mode: {probeTelemetry.ActiveMode}\r\n" +
                     $"Content-Range: bytes {probeStart}-{actualEnd}/{totalStr}\r\n" +
                     $"Content-Length: {sendLen}\r\n" +
                     "Connection: close\r\n\r\n";
@@ -740,7 +757,18 @@ namespace SpatialBridge
                 return;
             }
 
-            using var chunkedOut = new ChunkedHttpBridgeStream(stream, ct, TouchActivity);
+            var streamTelemetry = new SpatialTelemetryState();
+            using var chunkedOut = new ChunkedHttpBridgeStream(stream, ct, () =>
+            {
+                TouchActivity();
+                if (_lastSpatialMode != streamTelemetry.ActiveMode)
+                {
+                    _lastSpatialMode = streamTelemetry.ActiveMode;
+                    _lastSpatialDetail = streamTelemetry.Detail;
+                    _lastBedArch = streamTelemetry.BedDecoderArch;
+                    WriteStatusFile("streaming");
+                }
+            }, () => streamTelemetry.ActiveMode);
             try
             {
                 var remuxOpts = new RemuxOptions
@@ -748,9 +776,14 @@ namespace SpatialBridge
                     UpmixMode = upmix,
                     StartSec = startSec,
                     AudioTrackNumber = audioTrack,
-                    AllowFfmpegCli = _opts.AllowFfmpegCli
+                    AllowFfmpegCli = _opts.AllowFfmpegCli,
+                    EnableDtsXObjects = enableDtsXObjects,
+                    Telemetry = streamTelemetry
                 };
-                SourceRemuxer.RemuxToIamf512Fmp4(src, chunkedOut, enc, remuxOpts);
+                var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, chunkedOut, enc, remuxOpts);
+                _lastSpatialMode = summary.SpatialMode;
+                _lastSpatialDetail = summary.SpatialDetail;
+                _lastBedArch = streamTelemetry.BedDecoderArch;
                 await chunkedOut.CompleteAsync();
             }
             catch (UnsupportedAudioCodecException uex) when (!chunkedOut.HeadersSent)
@@ -846,6 +879,10 @@ namespace SpatialBridge
                     bitrateKbps = _opts.BitrateKbps,
                     idleTimeoutSec = _opts.IdleTimeoutSec,
                     upmixMode = _opts.UpmixMode,
+                    spatialMode = _lastSpatialMode,
+                    spatialDetail = _lastSpatialDetail,
+                    bedDecoderArch = _lastBedArch,
+                    enableDtsXObjects = _opts.EnableDtsXObjects,
                     systemWideMode = _opts.SystemWideMode,
                     patchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
                     circuitBreakerTripped = _circuitBreaker.Tripped,
@@ -893,13 +930,15 @@ namespace SpatialBridge
             private readonly NetworkStream _net;
             private readonly CancellationToken _ct;
             private readonly Action _onProgress;
+            private readonly Func<string>? _getSpatialMode;
             public bool HeadersSent { get; private set; }
 
-            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct, Action onProgress)
+            public ChunkedHttpBridgeStream(NetworkStream net, CancellationToken ct, Action onProgress, Func<string>? getSpatialMode = null)
             {
                 _net = net;
                 _ct = ct;
                 _onProgress = onProgress;
+                _getSpatialMode = getSpatialMode;
             }
 
             public override bool CanRead => false;
@@ -930,8 +969,9 @@ namespace SpatialBridge
             {
                 if (HeadersSent) return;
                 HeadersSent = true;
+                string mode = _getSpatialMode?.Invoke() ?? SpatialModes.BedUpmix;
                 byte[] hdr = Encoding.ASCII.GetBytes(
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nConnection: close\r\n\r\n");
+                    $"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: dual(stereo+5.1.2)\r\nX-Spatial-Mode: {mode}\r\nConnection: close\r\n\r\n");
                 _net.Write(hdr, 0, hdr.Length);
             }
 

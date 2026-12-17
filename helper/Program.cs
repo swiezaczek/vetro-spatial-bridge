@@ -76,6 +76,9 @@ namespace SpatialBridge
                 decoders = dec.Decoders,
                 gstreamerVersion = dec.GStreamerVersion,
                 lavcLibraryPath = dec.LavcLibraryPath,
+                dtsXllXAvailable = dec.DtsXllXAvailable,
+                trueHdOamdAvailable = dec.TrueHdOamdAvailable,
+                recommendedDtsBedArch = dec.RecommendedDtsBedArch,
                 decoderNote = dec.Note,
                 cpuCores = cpu.Cores,
                 architecture = cpu.Architecture,
@@ -190,6 +193,7 @@ namespace SpatialBridge
                 LogFilePath = GetStringArg(args, "--log-file"),
                 AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
                 AllowFfmpegCli = HasFlag(args, "--allow-ffmpeg-cli"),
+                EnableDtsXObjects = HasFlag(args, "--dtsx-objects"),
                 SystemWideMode = HasFlag(args, "--system-wide"),
                 SystemWideAllSw = HasFlag(args, "--system-wide-all-sw"),
                 SystemWidePatchProfile = SystemWidePatcher.NormalizePatchProfile(GetStringArg(args, "--system-wide-profile"))
@@ -249,6 +253,7 @@ namespace SpatialBridge
             int? audioTrack = int.TryParse(GetStringArg(args, "--audio-track"), out int at) ? at : (int?)null;
             bool allowStub = HasFlag(args, "--offline-stub");
             bool allowCli = HasFlag(args, "--allow-ffmpeg-cli");
+            bool enableDtsXObj = HasFlag(args, "--dtsx-objects");
 
             using IOpus512Encoder enc = CreateCliEncoder(bitrate, allowStub);
             using var fsIn = File.OpenRead(inPath!);
@@ -259,7 +264,8 @@ namespace SpatialBridge
                 UpmixMode = upmix,
                 StartSec = startSec,
                 AudioTrackNumber = audioTrack,
-                AllowFfmpegCli = allowCli
+                AllowFfmpegCli = allowCli,
+                EnableDtsXObjects = enableDtsXObj
             });
             PrintJson(summary);
             return summary.Ok ? 0 : 1;

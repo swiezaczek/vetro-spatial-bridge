@@ -1,0 +1,891 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using VetroDcaXll;
+using VetroSpatialEngine.Core.TrueHd;
+
+namespace SpatialBridge
+{
+    internal static class SpatialModes
+    {
+        public const string DtsXXllX714 = "dtsx-xllx-714";
+        public const string DtsXMdaObj = "dtsx-mda-obj";
+        public const string TrueHdOamd = "truehd-oamd";
+        public const string BedUpmix = "bed-upmix";
+    }
+
+    internal sealed class SpatialTelemetryState
+    {
+        public string ActiveMode { get; private set; } = SpatialModes.BedUpmix;
+        public string? Detail { get; private set; }
+        public long DtsX714Frames { get; private set; }
+        public long DtsXObjFrames { get; private set; }
+        public long TrueHdOamdFrames { get; private set; }
+        public long BedUpmixFrames { get; private set; }
+        public long F0RecoveryGatedFrames { get; private set; }
+        public string? BedDecoderArch { get; set; }
+
+        public void RecordFrame(string mode, string? detail = null)
+        {
+            ActiveMode = mode;
+            if (detail != null) Detail = detail;
+            if (mode == SpatialModes.DtsXXllX714) DtsX714Frames++;
+            else if (mode == SpatialModes.DtsXMdaObj) DtsXObjFrames++;
+            else if (mode == SpatialModes.TrueHdOamd) TrueHdOamdFrames++;
+            else BedUpmixFrames++;
+        }
+
+        public void RecordF0Gate() => F0RecoveryGatedFrames++;
+    }
+
+    internal static class Spatial512PanMath
+    {
+        private const float InvSqrt2 = 0.70710678f;
+
+        /// <summary>
+        /// Constant-power 3D pan weights for IAMF 5.1.2 order:
+        /// [0]=FL, [1]=FR, [2]=SL, [3]=SR, [4]=TFL, [5]=TFR, [6]=FC, [7]=LFE.
+        /// Inputs: DAMF coordinates X [-1..+1 L->R], Y [-1..+1 Back->Front], Z [-1..+1 Floor->Ceiling].
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ComputeDamfTo512Gains(float x, float y, float z, bool enableElevation, Span<float> g)
+        {
+            g.Clear();
+            float xc = Math.Clamp(x, -1f, 1f);
+            float yc = Math.Clamp(y, -1f, 1f);
+            float zc = enableElevation ? Math.Clamp(z, 0f, 1f) : 0f;
+
+            // Elevation split (constant power sin/cos)
+            float elevRad = zc * (MathF.PI * 0.5f);
+            float wTop = MathF.Sin(elevRad);
+            float wBed = MathF.Cos(elevRad);
+
+            // Left/Right constant power pan
+            float panR = (xc + 1f) * 0.5f;
+            float lrRad = panR * (MathF.PI * 0.5f);
+            float gL = MathF.Cos(lrRad);
+            float gR = MathF.Sin(lrRad);
+
+            // Front/Surround constant power pan
+            float panF = (yc + 1f) * 0.5f;
+            float fbRad = panF * (MathF.PI * 0.5f);
+            float gF = MathF.Sin(fbRad);
+            float gS = MathF.Cos(fbRad);
+
+            // Center focus near X=0, Y>0
+            float cWeight = (1f - MathF.Abs(xc)) * panF;
+            float cRad = Math.Clamp(cWeight, 0f, 1f) * (MathF.PI * 0.5f);
+            float gC = MathF.Sin(cRad);
+            float gLRFront = MathF.Cos(cRad);
+
+            g[0] = wBed * gF * gLRFront * gL; // FL
+            g[1] = wBed * gF * gLRFront * gR; // FR
+            g[6] = wBed * gF * gC;            // FC
+            g[2] = wBed * gS * gL;            // SL
+            g[3] = wBed * gS * gR;            // SR
+            g[4] = wTop * gL;                 // TFL
+            g[5] = wTop * gR;                 // TFR
+        }
+
+        /// <summary>
+        /// Constant-power 3D pan weights from DTS:X spherical coordinates (azimuth deg, elevation deg)
+        /// onto S95H 5.1.2 IAMF speaker layout. Elevation > 15 deg crossfades smoothly into TFL/TFR.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ComputeSphericalTo512Gains(double azimuthDeg, double elevationDeg, Span<float> g)
+        {
+            g.Clear();
+            double azRad = azimuthDeg * (Math.PI / 180.0);
+            float x = (float)Math.Sin(azRad); // -1 left, +1 right
+            float y = (float)Math.Cos(azRad); // +1 front, -1 back
+            float z = (float)Math.Clamp((elevationDeg - 15.0) / 30.0, 0.0, 1.0);
+            ComputeDamfTo512Gains(x, y, z, enableElevation: z > 0f, g);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ComputeOamdBedSpeakerTo512Gains(OamdSpeakerLabel spk, Span<float> g)
+        {
+            g.Clear();
+            switch (spk)
+            {
+                case OamdSpeakerLabel.L: g[0] = 1f; break;
+                case OamdSpeakerLabel.R: g[1] = 1f; break;
+                case OamdSpeakerLabel.C: g[6] = 1f; break;
+                case OamdSpeakerLabel.LFE:
+                case OamdSpeakerLabel.LFE2: g[7] = 1f; break;
+                case OamdSpeakerLabel.Lss: g[2] = 1f; break;
+                case OamdSpeakerLabel.Rss: g[3] = 1f; break;
+                case OamdSpeakerLabel.Lrs: g[2] = InvSqrt2; break;
+                case OamdSpeakerLabel.Rrs: g[3] = InvSqrt2; break;
+                case OamdSpeakerLabel.Lfh:
+                case OamdSpeakerLabel.Lts: g[4] = 1f; break;
+                case OamdSpeakerLabel.Rfh:
+                case OamdSpeakerLabel.Rts: g[5] = 1f; break;
+                case OamdSpeakerLabel.Lrh: g[4] = InvSqrt2; break;
+                case OamdSpeakerLabel.Rrh: g[5] = InvSqrt2; break;
+                case OamdSpeakerLabel.Lw: g[0] = InvSqrt2; g[2] = InvSqrt2; break;
+                case OamdSpeakerLabel.Rw: g[1] = InvSqrt2; g[3] = InvSqrt2; break;
+                default: g[6] = 1f; break;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static short Clamp24ToShort(float v24)
+        {
+            int iv = (int)MathF.Round(v24 * (1f / 256f));
+            if (iv > short.MaxValue) return short.MaxValue;
+            if (iv < short.MinValue) return short.MinValue;
+            return (short)iv;
+        }
+    }
+
+    /// <summary>
+    /// Pure managed C# TrueHD + 4th-substream OAMD Atmos decoder & 5.1.2 renderer.
+    /// Zero native dependencies, zero steady-state GC allocations.
+    /// Produces "truehd-oamd" when 4th-substream OAMD is active, and cleanly falls back to
+    /// "bed-upmix" (through PcmTo512FrameAccumulator) for channel-based TrueHD / MLP tracks.
+    /// </summary>
+    internal sealed class TrueHdOamd512Pipeline : IDisposable
+    {
+        private const int MaxCh = TrueHdConstants.MaxChannels; // 16
+
+        private struct ChannelRenderState
+        {
+            public bool Active;
+            public bool IsBed;
+            public bool EnableElevation;
+            public OamdSpeakerLabel BedLabel;
+            public float Gain;
+            public float TargetGain;
+            public float X, Y, Z;
+            public float TargetX, TargetY, TargetZ;
+            public int RampRemaining;
+        }
+
+        private readonly TrueHdExtractor _extractor = new TrueHdExtractor();
+        private readonly TrueHdParser _parser = new TrueHdParser();
+        private readonly TrueHdAccessUnit _au = new TrueHdAccessUnit();
+        private readonly TrueHdDecoder _decoder = new TrueHdDecoder();
+        private readonly DecodedAccessUnit _decoded = new DecodedAccessUnit();
+        private readonly ChannelRenderState[] _chState = new ChannelRenderState[MaxCh];
+        private readonly float[] _gainsMatrix = new float[MaxCh * 8];
+        private readonly short[] _out512Scratch = new short[TrueHdConstants.MaxSamplesPerAu * 8];
+        private readonly short[] _bedScratch = new short[TrueHdConstants.MaxSamplesPerAu * 8];
+        private readonly SpatialTelemetryState _telemetry;
+
+        private bool _hasOamd;
+        private int _lastChCount;
+
+        public string BackendName => "managed-truehd-oamd";
+        public int SampleRate { get; private set; } = 48000;
+        public int Channels { get; private set; } = 8;
+
+        public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry)
+        {
+            _telemetry = telemetry;
+            _telemetry.BedDecoderArch = "managed-truehd";
+        }
+
+        public void PushPacket(
+            ReadOnlySpan<byte> packet,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            if (packet.IsEmpty) return;
+            _extractor.PushBytes(packet);
+
+            while (true)
+            {
+                var st = _extractor.TryExtractNext(out ReadOnlySpan<byte> frame, out _, out _, out _);
+                if (st == ExtractStatus.NeedMoreData) break;
+                if (st != ExtractStatus.FrameReady)
+                {
+                    _extractor.ForceResync();
+                    continue;
+                }
+
+                try
+                {
+                    _parser.ParseInto(frame, _au);
+                    if (!_au.MajorSyncInfo.Present && _lastChCount == 0)
+                        continue; // wait for first Major Sync
+
+                    _decoder.DecodePresentationInto(_au, requestedPresentation: 3, _decoded);
+                }
+                catch
+                {
+                    // Corrupt AU or pre-sync frame: skip gracefully without killing the stream
+                    continue;
+                }
+
+                int nsamp = _decoded.SampleLength;
+                int chCnt = Math.Min(_decoded.ChannelCount, MaxCh);
+                if (nsamp <= 0 || chCnt <= 0) continue;
+
+                int sr = _decoded.SamplingFrequency > 0 ? (int)_decoded.SamplingFrequency : 48000;
+                SampleRate = sr;
+                Channels = chCnt;
+
+                if (_decoded.OamdCount > 0)
+                {
+                    for (int k = 0; k < _decoded.OamdCount; k++)
+                        ApplyOamd(_decoded.OamdPayloads[k], chCnt);
+                    _lastChCount = chCnt;
+                }
+                else if (_hasOamd && (_decoded.SubstreamInfoChanged || (_decoded.MajorSyncPresent && !_decoded.MajorSyncCarriesObjects) || chCnt != _lastChCount))
+                {
+                    _hasOamd = false;
+                }
+                _lastChCount = chCnt;
+
+                if (_hasOamd)
+                {
+                    RenderOamdFrame(nsamp, chCnt, sr, resampler, onFrame960);
+                    _telemetry.RecordFrame(SpatialModes.TrueHdOamd, $"TrueHD 4th substream OAMD ({chCnt}ch @ {sr}Hz)");
+                }
+                else
+                {
+                    EmitBedFallbackFrame(nsamp, chCnt, sr, resampler, onFrame960);
+                    _telemetry.RecordFrame(SpatialModes.BedUpmix, $"TrueHD channel bed ({chCnt}ch @ {sr}Hz)");
+                }
+            }
+        }
+
+        private void ApplyOamd(OamdPayload oamd, int decodedChannels)
+        {
+            bool first = !_hasOamd;
+            _hasOamd = true;
+            int count = Math.Min(Math.Max(oamd.ObjectCount, decodedChannels), MaxCh);
+            if (!oamd.HasObjectElement || oamd.NumObjInfoBlocks <= 0) return;
+
+            int ramp = first ? 0 : oamd.BlockUpdateInfo[0].RampDuration;
+            for (int i = 0; i < count; i++)
+            {
+                ref var ob = ref oamd.GetObjectBlock(i, 0);
+                ref var st = ref _chState[i];
+                bool active = !ob.NotActive && ob.GainDb != OamdTables.GainMinusInfinity;
+                float targetGain = active ? MathF.Pow(10f, ob.GainDb / 20f) : 0f;
+
+                st.Active = active;
+                st.TargetGain = targetGain;
+                if (ob.InBedOrIsf && i < oamd.TotalBedSpeakerIndices)
+                {
+                    st.IsBed = true;
+                    st.BedLabel = (OamdSpeakerLabel)oamd.BedSpeakerIndices[i];
+                    st.EnableElevation = true;
+                    OamdTables.GetSpeakerDamfPosition(st.BedLabel, out st.TargetX, out st.TargetY, out st.TargetZ);
+                }
+                else
+                {
+                    st.IsBed = false;
+                    st.EnableElevation = ob.EnableElevation;
+                    st.TargetX = (float)ob.DamfX;
+                    st.TargetY = (float)ob.DamfY;
+                    st.TargetZ = (float)ob.DamfZ;
+                }
+
+                if (first || ramp <= 0)
+                {
+                    st.Gain = st.TargetGain;
+                    st.X = st.TargetX; st.Y = st.TargetY; st.Z = st.TargetZ;
+                    st.RampRemaining = 0;
+                }
+                else
+                {
+                    st.RampRemaining = ramp;
+                }
+                UpdateChannelGainsRow(i);
+            }
+            for (int i = count; i < MaxCh; i++)
+            {
+                _chState[i].Active = false;
+                _chState[i].Gain = 0f;
+                _chState[i].TargetGain = 0f;
+                _chState[i].RampRemaining = 0;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void UpdateChannelGainsRow(int ch)
+        {
+            ref var st = ref _chState[ch];
+            var row = _gainsMatrix.AsSpan(ch * 8, 8);
+            if (!st.Active || st.Gain <= 0f)
+            {
+                row.Clear();
+                return;
+            }
+            if (st.IsBed)
+                Spatial512PanMath.ComputeOamdBedSpeakerTo512Gains(st.BedLabel, row);
+            else
+                Spatial512PanMath.ComputeDamfTo512Gains(st.X, st.Y, st.Z, st.EnableElevation, row);
+
+            float gain = st.Gain;
+            for (int k = 0; k < 8; k++) row[k] *= gain;
+        }
+
+        private void RenderOamdFrame(
+            int nsamp,
+            int chCnt,
+            int sr,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            // Advance per-AU ramp cleanly (40 samples = 0.83 ms @ 48 kHz: smooth & fast!)
+            for (int c = 0; c < chCnt; c++)
+            {
+                ref var st = ref _chState[c];
+                if (st.RampRemaining > 0)
+                {
+                    float frac = nsamp >= st.RampRemaining ? 1f : (float)nsamp / st.RampRemaining;
+                    st.Gain += (st.TargetGain - st.Gain) * frac;
+                    st.X += (st.TargetX - st.X) * frac;
+                    st.Y += (st.TargetY - st.Y) * frac;
+                    st.Z += (st.TargetZ - st.Z) * frac;
+                    st.RampRemaining = Math.Max(0, st.RampRemaining - nsamp);
+                    UpdateChannelGainsRow(c);
+                }
+            }
+
+            int[] pcm = _decoded.PcmData;
+            for (int s = 0; s < nsamp; s++)
+            {
+                float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f, o6 = 0f, o7 = 0f;
+                int sBase = s << 4;
+                for (int c = 0; c < chCnt; c++)
+                {
+                    if (!_chState[c].Active) continue;
+                    float v = pcm[sBase + c];
+                    if (v == 0f) continue;
+                    int gBase = c * 8;
+                    o0 += v * _gainsMatrix[gBase + 0];
+                    o1 += v * _gainsMatrix[gBase + 1];
+                    o2 += v * _gainsMatrix[gBase + 2];
+                    o3 += v * _gainsMatrix[gBase + 3];
+                    o4 += v * _gainsMatrix[gBase + 4];
+                    o5 += v * _gainsMatrix[gBase + 5];
+                    o6 += v * _gainsMatrix[gBase + 6];
+                    o7 += v * _gainsMatrix[gBase + 7];
+                }
+                int dst = s * 8;
+                _out512Scratch[dst + 0] = Spatial512PanMath.Clamp24ToShort(o0);
+                _out512Scratch[dst + 1] = Spatial512PanMath.Clamp24ToShort(o1);
+                _out512Scratch[dst + 2] = Spatial512PanMath.Clamp24ToShort(o2);
+                _out512Scratch[dst + 3] = Spatial512PanMath.Clamp24ToShort(o3);
+                _out512Scratch[dst + 4] = Spatial512PanMath.Clamp24ToShort(o4);
+                _out512Scratch[dst + 5] = Spatial512PanMath.Clamp24ToShort(o5);
+                _out512Scratch[dst + 6] = Spatial512PanMath.Clamp24ToShort(o6);
+                _out512Scratch[dst + 7] = Spatial512PanMath.Clamp24ToShort(o7);
+            }
+
+            resampler.ReconfigureIfChanged(sr, 8);
+            resampler.PushNative512Shorts(_out512Scratch.AsSpan(0, nsamp * 8), nsamp, onFrame960);
+        }
+
+        private void EmitBedFallbackFrame(
+            int nsamp,
+            int chCnt,
+            int sr,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            int outCh = chCnt >= 8 ? 8 : (chCnt >= 6 ? 6 : (chCnt >= 2 ? 2 : 1));
+            int[] pcm = _decoded.PcmData;
+            int lblCnt = _decoded.ChannelLabelCount;
+
+            // Map decoded TrueHD channel indices into SMPTE bed order (FL, FR, FC, LFE, BL, BR, SL, SR)
+            Span<int> smpteMap = stackalloc int[8];
+            for (int i = 0; i < 8; i++) smpteMap[i] = -1;
+            if (lblCnt > 0)
+            {
+                for (int c = 0; c < chCnt && c < lblCnt; c++)
+                {
+                    int slot = MapTrueHdLabelToSmpte(_decoded.ChannelLabels[c], outCh);
+                    if (slot >= 0 && slot < outCh && smpteMap[slot] < 0)
+                        smpteMap[slot] = c;
+                }
+            }
+            for (int i = 0; i < outCh; i++)
+            {
+                if (smpteMap[i] < 0 && i < chCnt) smpteMap[i] = i;
+            }
+
+            for (int s = 0; s < nsamp; s++)
+            {
+                int sBase = s << 4;
+                int dBase = s * outCh;
+                for (int c = 0; c < outCh; c++)
+                {
+                    int srcIdx = smpteMap[c];
+                    int v24 = srcIdx >= 0 ? pcm[sBase + srcIdx] : 0;
+                    int v16 = (v24 + 128) >> 8;
+                    _bedScratch[dBase + c] = (short)Math.Clamp(v16, short.MinValue, short.MaxValue);
+                }
+            }
+
+            resampler.ReconfigureIfChanged(sr, outCh);
+            resampler.PushInterleavedShorts(_bedScratch.AsSpan(0, nsamp * outCh), nsamp, onFrame960);
+        }
+
+        private static int MapTrueHdLabelToSmpte(ChannelLabel lbl, int outCh)
+        {
+            return lbl switch
+            {
+                ChannelLabel.L => 0,
+                ChannelLabel.R => 1,
+                ChannelLabel.C => 2,
+                ChannelLabel.LFE => 3,
+                ChannelLabel.Lb => outCh >= 8 ? 4 : 4,
+                ChannelLabel.Rb => outCh >= 8 ? 5 : 5,
+                ChannelLabel.Ls => outCh >= 8 ? 6 : 4,
+                ChannelLabel.Rs => outCh >= 8 ? 7 : 5,
+                ChannelLabel.Lsd => outCh >= 8 ? 6 : 4,
+                ChannelLabel.Rsd => outCh >= 8 ? 7 : 5,
+                _ => -1
+            };
+        }
+
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// Hybrid DTS:X XLL-X / D0-D4 + 7.1 Bed pipeline for Phase 1.5 (/stream.mp4):
+    /// Pairs a synchronous 24-bit libavcodec (Arch A1) or PTS/frame-index-aligned GStreamer ffdec_dca (Arch A2)
+    /// bed decoder with VetroDcaXll.BareXllChannelSetDecoder, enforcing the F0 recovery gate and exact Q15 unfold.
+    /// </summary>
+    internal sealed unsafe class DtsX512Pipeline : IDisposable
+    {
+        private const int RingSize = 512;
+        private const float InvSqrt2 = 0.70710678f;
+
+        // SMPTE 7.1 [FL, FR, FC, LFE, BL, BR, SL, SR] -> DCA speaker index [1, 2, 0, 5, 7, 8, 3, 4]
+        private static readonly int[] Smpte71ToDcaSpeaker = { 1, 2, 0, 5, 7, 8, 3, 4 };
+
+        private sealed class XllRingSlot
+        {
+            public bool Valid;
+            public long TargetBedFrameIdx;
+            public DtsXProfile Profile;
+            public int ChannelCount;
+            public int FrameSamples;
+            public int SampleRate;
+            public readonly int[][] Channels24 = new int[BareXllChannelSetDecoder.MaxChannels][];
+            public readonly XMetadata Metadata = new XMetadata();
+            public readonly FoldPlan FoldPlan = new FoldPlan();
+
+            public XllRingSlot()
+            {
+                for (int c = 0; c < Channels24.Length; c++)
+                    Channels24[c] = new int[1024];
+            }
+        }
+
+        private readonly IAudioFrameDecoder _bedDecoder;
+        private readonly IAudioFrameDecoder24? _bedDecoder24;
+        private readonly BareXllChannelSetDecoder _xll;
+        private readonly XllRingSlot?[] _ring;
+        private readonly SpatialTelemetryState _telemetry;
+        private readonly List<int> _bedS24Scratch = new List<int>(16384);
+        private readonly List<short> _bedS16Scratch = new List<short>(16384);
+        private readonly int[] _bedFifo24 = new int[8 * 16384];
+        private readonly int[][] _bedPlanar = new int[8][];
+        private readonly short[] _out512Scratch = new short[4096 * 8];
+        private readonly short[] _fallbackS16Scratch = new short[4096 * 8];
+
+        private int _bedFifoFrames;
+        private int _bedChannels = 8;
+        private int _bedSampleRate = 48000;
+        private int _ringHead;
+        private int _ringCount;
+        private long _pktIndex;
+        private long _bedFrameIndex;
+        private long _minUnfoldBedFrameIndex = 1; // F0 recovery gate! Never unfold frame 0 after start/seek!
+        private int _frameSamples = 512;
+
+        public string BackendName { get; }
+
+        public DtsX512Pipeline(
+            IAudioFrameDecoder bedDecoder,
+            bool enableDtsXObjects,
+            SpatialTelemetryState telemetry)
+        {
+            _bedDecoder = bedDecoder;
+            _bedDecoder24 = bedDecoder as IAudioFrameDecoder24;
+            _telemetry = telemetry;
+            _xll = new BareXllChannelSetDecoder { EnableAlternateProfiles = enableDtsXObjects };
+            _ring = new XllRingSlot?[RingSize];
+            for (int c = 0; c < 8; c++) _bedPlanar[c] = new int[4096];
+
+            string arch = _bedDecoder24 != null ? $"A1-{bedDecoder.BackendName}-s24" : $"A2-{bedDecoder.BackendName}";
+            BackendName = $"{arch}+VetroDcaXll";
+            _telemetry.BedDecoderArch = arch;
+        }
+
+        public void PushPacket(
+            ReadOnlySpan<byte> dtsPacket,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            if (dtsPacket.IsEmpty) return;
+
+            long thisPkt = _pktIndex++;
+
+            // 1. Feed XLL-X / D0-D4 side decoder
+            bool xllOk = _xll.FeedAccessUnit(dtsPacket);
+            if (_xll.PbrDelayFrames > 0)
+            {
+                long pbrGate = _xll.PbrDelayFrames + 1L;
+                if (pbrGate > _minUnfoldBedFrameIndex) _minUnfoldBedFrameIndex = pbrGate;
+            }
+            if (xllOk && _xll.FrameSamples > 0 && _xll.ChannelCount > 0)
+            {
+                _frameSamples = _xll.FrameSamples;
+                EnqueueXllSnapshot(thisPkt);
+            }
+
+            // 2. Feed 7.1 bed decoder (Arch A1 24-bit S32P or Arch A2 S16)
+            if (_bedDecoder24 != null)
+            {
+                _bedS24Scratch.Clear();
+                _bedDecoder24.DecodePacket24(dtsPacket, _bedS24Scratch, out int decCh, out int decSr);
+                if (_bedS24Scratch.Count > 0)
+                    AppendBed24Samples(_bedS24Scratch, decCh, decSr, resampler, onFrame960);
+            }
+            else
+            {
+                _bedS16Scratch.Clear();
+                _bedDecoder.DecodePacket(dtsPacket, _bedS16Scratch, out int decCh, out int decSr);
+                if (_bedS16Scratch.Count > 0)
+                    AppendBed16Samples(_bedS16Scratch, decCh, decSr, resampler, onFrame960);
+            }
+        }
+
+        public void Flush(
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            if (_bedDecoder24 != null)
+            {
+                _bedS24Scratch.Clear();
+                _bedDecoder24.Flush24(_bedS24Scratch, out int decCh, out int decSr);
+                if (_bedS24Scratch.Count > 0)
+                    AppendBed24Samples(_bedS24Scratch, decCh, decSr, resampler, onFrame960);
+            }
+            else
+            {
+                _bedS16Scratch.Clear();
+                _bedDecoder.Flush(_bedS16Scratch, out int decCh, out int decSr);
+                if (_bedS16Scratch.Count > 0)
+                    AppendBed16Samples(_bedS16Scratch, decCh, decSr, resampler, onFrame960);
+            }
+
+            // Flush any partial residual bed samples as bed-upmix
+            if (_bedFifoFrames > 0)
+            {
+                EmitBedFifoChunkFallback(_bedFifoFrames, resampler, onFrame960);
+                _bedFifoFrames = 0;
+            }
+        }
+
+        private void EnqueueXllSnapshot(long targetBedFrameIdx)
+        {
+            if (_ringCount >= RingSize)
+            {
+                _ringHead = (_ringHead + 1) % RingSize;
+                _ringCount--;
+            }
+            int tail = (_ringHead + _ringCount) % RingSize;
+            var slot = _ring[tail] ?? (_ring[tail] = new XllRingSlot());
+            slot.Valid = true;
+            slot.TargetBedFrameIdx = targetBedFrameIdx;
+            slot.Profile = _xll.ActiveProfile;
+            slot.ChannelCount = _xll.ChannelCount;
+            slot.FrameSamples = _xll.FrameSamples;
+            slot.SampleRate = _xll.SampleRate > 0 ? _xll.SampleRate : 48000;
+
+            int nsamp = _xll.FrameSamples;
+            for (int c = 0; c < _xll.ChannelCount; c++)
+            {
+                if (slot.Channels24[c].Length < nsamp)
+                    slot.Channels24[c] = new int[nsamp];
+                Array.Copy(_xll.GetChannel(c), 0, slot.Channels24[c], 0, nsamp);
+            }
+
+            // Copy metadata & FoldPlan (value-copy into pre-allocated slot, 0 GC!)
+            CopyMetadata(_xll.Metadata, slot.Metadata);
+            CopyFoldPlan(_xll.FoldPlan, slot.FoldPlan);
+            _ringCount++;
+        }
+
+        private static void CopyMetadata(XMetadata src, XMetadata dst)
+        {
+            dst.Profile = src.Profile;
+            dst.SourceCount = src.SourceCount;
+            dst.ReferenceCount = src.ReferenceCount;
+            dst.RenderedMask = src.RenderedMask;
+            dst.DirectMask = src.DirectMask;
+            Array.Copy(src.ReferenceSpeakers, dst.ReferenceSpeakers, XMetadata.ReferenceChannels);
+            Array.Copy(src.Sources, dst.Sources, XMetadata.MaxSources);
+        }
+
+        private static void CopyFoldPlan(FoldPlan src, FoldPlan dst)
+        {
+            dst.SourceCount = src.SourceCount;
+            dst.UnknownMask = src.UnknownMask;
+            Array.Copy(src.Gains, dst.Gains, src.Gains.Length);
+            Array.Copy(src.Q15Steps, dst.Q15Steps, src.Q15Steps.Length);
+            Array.Copy(src.Slope, dst.Slope, src.Slope.Length);
+            Array.Copy(src.Used, dst.Used, src.Used.Length);
+            Array.Copy(src.Q15Mask, dst.Q15Mask, src.Q15Mask.Length);
+        }
+
+        private void AppendBed24Samples(
+            List<int> interleaved24,
+            int ch,
+            int sr,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            if (ch <= 0 || ch > 8) return;
+            if (ch != _bedChannels || sr != _bedSampleRate)
+            {
+                if (_bedFifoFrames > 0)
+                {
+                    EmitBedFifoChunkFallback(_bedFifoFrames, resampler, onFrame960);
+                    _bedFifoFrames = 0;
+                }
+                _bedChannels = ch;
+                _bedSampleRate = sr > 0 ? sr : 48000;
+            }
+
+            int totalFrames = interleaved24.Count / ch;
+            int offset = 0;
+            int maxFifoFrames = _bedFifo24.Length / ch;
+
+            while (offset < totalFrames)
+            {
+                int canCopy = Math.Min(totalFrames - offset, maxFifoFrames - _bedFifoFrames);
+                int dstBase = _bedFifoFrames * ch;
+                int srcBase = offset * ch;
+                for (int i = 0; i < canCopy * ch; i++)
+                    _bedFifo24[dstBase + i] = interleaved24[srcBase + i];
+                _bedFifoFrames += canCopy;
+                offset += canCopy;
+
+                DrainPairedBedFrames(resampler, onFrame960);
+            }
+        }
+
+        private void AppendBed16Samples(
+            List<short> interleaved16,
+            int ch,
+            int sr,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            if (ch <= 0 || ch > 8) return;
+            if (ch != _bedChannels || sr != _bedSampleRate)
+            {
+                if (_bedFifoFrames > 0)
+                {
+                    EmitBedFifoChunkFallback(_bedFifoFrames, resampler, onFrame960);
+                    _bedFifoFrames = 0;
+                }
+                _bedChannels = ch;
+                _bedSampleRate = sr > 0 ? sr : 48000;
+            }
+
+            int totalFrames = interleaved16.Count / ch;
+            int offset = 0;
+            int maxFifoFrames = _bedFifo24.Length / ch;
+
+            while (offset < totalFrames)
+            {
+                int canCopy = Math.Min(totalFrames - offset, maxFifoFrames - _bedFifoFrames);
+                int dstBase = _bedFifoFrames * ch;
+                int srcBase = offset * ch;
+                for (int i = 0; i < canCopy * ch; i++)
+                    _bedFifo24[dstBase + i] = interleaved16[srcBase + i] << 8;
+                _bedFifoFrames += canCopy;
+                offset += canCopy;
+
+                DrainPairedBedFrames(resampler, onFrame960);
+            }
+        }
+
+        private void DrainPairedBedFrames(
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            int frameLen = _frameSamples > 0 ? _frameSamples : 512;
+            while (_bedFifoFrames >= frameLen)
+            {
+                long curIdx = _bedFrameIndex++;
+
+                // Advance ring past any stale slots older than curIdx
+                while (_ringCount > 0 && _ring[_ringHead] != null && _ring[_ringHead]!.TargetBedFrameIdx < curIdx)
+                {
+                    _ring[_ringHead]!.Valid = false;
+                    _ringHead = (_ringHead + 1) % RingSize;
+                    _ringCount--;
+                }
+
+                XllRingSlot? matched = null;
+                if (_ringCount > 0 && _ring[_ringHead] != null && _ring[_ringHead]!.TargetBedFrameIdx == curIdx)
+                {
+                    matched = _ring[_ringHead];
+                    _ringHead = (_ringHead + 1) % RingSize;
+                    _ringCount--;
+                }
+
+                bool f0Blocked = curIdx < _minUnfoldBedFrameIndex;
+                if (matched != null && matched.Valid && !f0Blocked && _bedChannels == 8 &&
+                    matched.FrameSamples == frameLen && !matched.FoldPlan.HasUnknown)
+                {
+                    RenderUnfoldedDtsXFrame(matched, frameLen, resampler, onFrame960);
+                }
+                else
+                {
+                    if (f0Blocked) _telemetry.RecordF0Gate();
+                    EmitBedFifoChunkFallback(frameLen, resampler, onFrame960);
+                    _telemetry.RecordFrame(SpatialModes.BedUpmix,
+                        f0Blocked ? "F0 XLL recovery gate (bed-upmix)" : (_xll.LastError ?? "DTS bed-upmix"));
+                }
+
+                // Shift remaining FIFO frames down
+                int rem = _bedFifoFrames - frameLen;
+                if (rem > 0)
+                    Buffer.BlockCopy(_bedFifo24, frameLen * _bedChannels * sizeof(int), _bedFifo24, 0, rem * _bedChannels * sizeof(int));
+                _bedFifoFrames = rem;
+            }
+        }
+
+        private void RenderUnfoldedDtsXFrame(
+            XllRingSlot slot,
+            int nSamples,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            // 1. De-interleave 8-ch SMPTE 7.1 bed into planar 24-bit buffers
+            for (int s = 0; s < nSamples; s++)
+            {
+                int b = s * 8;
+                _bedPlanar[0][s] = _bedFifo24[b + 0]; // FL
+                _bedPlanar[1][s] = _bedFifo24[b + 1]; // FR
+                _bedPlanar[2][s] = _bedFifo24[b + 2]; // FC
+                _bedPlanar[3][s] = _bedFifo24[b + 3]; // LFE
+                _bedPlanar[4][s] = _bedFifo24[b + 4]; // BL
+                _bedPlanar[5][s] = _bedFifo24[b + 5]; // BR
+                _bedPlanar[6][s] = _bedFifo24[b + 6]; // SL
+                _bedPlanar[7][s] = _bedFifo24[b + 7]; // SR
+            }
+
+            // 2. Exact Q15 (or mode-0 ramped) bed unfold
+            for (int c = 0; c < 8; c++)
+            {
+                int dcaSpk = Smpte71ToDcaSpeaker[c];
+                if (!slot.FoldPlan.Touches(dcaSpk)) continue;
+                fixed (int* bedPtr = _bedPlanar[c])
+                {
+                    slot.FoldPlan.CleanChannel24InPlace(dcaSpk, bedPtr, slot.Channels24, nSamples);
+                }
+            }
+
+            // 3. Precompute per-source 5.1.2 pan weights (fixed heights + D0-D4 3D objects)
+            int srcCount = slot.Metadata.SourceCount;
+            Span<float> srcGains = stackalloc float[XMetadata.MaxSources * 8];
+            srcGains.Clear();
+            bool hasObjects = false;
+            for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
+            {
+                ref SourceMetadata sm = ref slot.Metadata.Sources[f];
+                if (!sm.Present) continue;
+                var row = srcGains.Slice(f * 8, 8);
+                if (!sm.IsObject)
+                {
+                    switch (sm.HeightSpeaker)
+                    {
+                        case DtsXHeightSpeaker.TopFrontLeft: row[4] = 1f; break;
+                        case DtsXHeightSpeaker.TopFrontRight: row[5] = 1f; break;
+                        case DtsXHeightSpeaker.TopBackLeft: row[4] = InvSqrt2; break;
+                        case DtsXHeightSpeaker.TopBackRight: row[5] = InvSqrt2; break;
+                    }
+                }
+                else
+                {
+                    hasObjects = true;
+                    Spatial512PanMath.ComputeSphericalTo512Gains(sm.Position.AzimuthDegrees, sm.Position.ElevationDegrees, row);
+                }
+            }
+
+            // 4. Mix unfolded 7.1 bed + discrete heights/objects into IAMF 5.1.2 [FL, FR, SL, SR, TFL, TFR, FC, LFE]
+            int[] fl = _bedPlanar[0], fr = _bedPlanar[1], fc = _bedPlanar[2], lfe = _bedPlanar[3];
+            int[] bl = _bedPlanar[4], br = _bedPlanar[5], sl = _bedPlanar[6], sr = _bedPlanar[7];
+
+            for (int s = 0; s < nSamples; s++)
+            {
+                float o0 = fl[s];
+                float o1 = fr[s];
+                float o2 = sl[s] + InvSqrt2 * bl[s];
+                float o3 = sr[s] + InvSqrt2 * br[s];
+                float o4 = 0f;
+                float o5 = 0f;
+                float o6 = fc[s];
+                float o7 = lfe[s];
+
+                for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
+                {
+                    float hv = slot.Channels24[f][s];
+                    if (hv == 0f) continue;
+                    int gb = f * 8;
+                    o0 += hv * srcGains[gb + 0];
+                    o1 += hv * srcGains[gb + 1];
+                    o2 += hv * srcGains[gb + 2];
+                    o3 += hv * srcGains[gb + 3];
+                    o4 += hv * srcGains[gb + 4];
+                    o5 += hv * srcGains[gb + 5];
+                    o6 += hv * srcGains[gb + 6];
+                    o7 += hv * srcGains[gb + 7];
+                }
+
+                int d = s * 8;
+                _out512Scratch[d + 0] = Spatial512PanMath.Clamp24ToShort(o0);
+                _out512Scratch[d + 1] = Spatial512PanMath.Clamp24ToShort(o1);
+                _out512Scratch[d + 2] = Spatial512PanMath.Clamp24ToShort(o2);
+                _out512Scratch[d + 3] = Spatial512PanMath.Clamp24ToShort(o3);
+                _out512Scratch[d + 4] = Spatial512PanMath.Clamp24ToShort(o4);
+                _out512Scratch[d + 5] = Spatial512PanMath.Clamp24ToShort(o5);
+                _out512Scratch[d + 6] = Spatial512PanMath.Clamp24ToShort(o6);
+                _out512Scratch[d + 7] = Spatial512PanMath.Clamp24ToShort(o7);
+            }
+
+            resampler.ReconfigureIfChanged(_bedSampleRate, 8);
+            resampler.PushNative512Shorts(_out512Scratch.AsSpan(0, nSamples * 8), nSamples, onFrame960);
+
+            string mode = (slot.Profile == DtsXProfile.Standard714 && !hasObjects)
+                ? SpatialModes.DtsXXllX714
+                : SpatialModes.DtsXMdaObj;
+            _telemetry.RecordFrame(mode, $"DTS:X {ExssMiniParser.ProfileToString(slot.Profile)} ({slot.ChannelCount}ch unfold @ {_bedSampleRate}Hz)");
+        }
+
+        private void EmitBedFifoChunkFallback(
+            int frameCount,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            int total = frameCount * _bedChannels;
+            for (int i = 0; i < total; i++)
+            {
+                int v16 = (_bedFifo24[i] + 128) >> 8;
+                _fallbackS16Scratch[i] = (short)Math.Clamp(v16, short.MinValue, short.MaxValue);
+            }
+            resampler.ReconfigureIfChanged(_bedSampleRate, _bedChannels);
+            resampler.PushInterleavedShorts(_fallbackS16Scratch.AsSpan(0, total), frameCount, onFrame960);
+        }
+
+        public void Dispose()
+        {
+            _bedDecoder.Dispose();
+        }
+    }
+}
