@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.3.2-beta.1');
+        assert.strictEqual(m.version, '0.3.3-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -449,7 +449,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.3.2-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.3.3-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
@@ -592,6 +592,9 @@ chain = chain.then(function () {
         assert.ok(stopPost.indexOf('"') < 0 && stopPost.indexOf("'") < 0 && stopPost.indexOf('\\') < 0,
             'ExecStopPost snippet must be quote-free & backslash-free: ' + stopPost);
         assert.ok(stopPost.indexOf('/etc/multimedia/models') >= 0, 'ExecStopPost must include S95H /etc/multimedia/models');
+        assert.ok(stopPost.indexOf('/proc/self/mountinfo') >= 0, 'ExecStopPost must also unmount stale bind mounts in current mount namespace');
+        var uninst = pp.buildUninstallCommand('');
+        assert.ok(uninst.indexOf('/proc/self/mountinfo') >= 0 && uninst.indexOf('umount -l') >= 0, 'Uninstall must clean both PID 1 and /proc/self/mountinfo');
     });
 });
 

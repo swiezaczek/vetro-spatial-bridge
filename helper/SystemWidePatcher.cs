@@ -126,7 +126,7 @@ namespace SpatialBridge
         public const int HDR_FN_Q_SET_ACCEPT  = 0x58;
         public const int HDR_FN_G_MALLOC0     = 0x5C;
         public const int HDR_FN_G_FREE        = 0x60;
-        public const int HDR_FN_G_USLEEP      = 0x64;
+        public const int HDR_FN_PAD_PUSH_EV   = 0x64;
         public const int HDR_FN_OPEN          = 0x68;
         public const int HDR_FN_CLOSE         = 0x6C;
         public const int HDR_FN_MMAP          = 0x70;
@@ -139,8 +139,9 @@ namespace SpatialBridge
         public const int HDR_TARGET_CONT_VA   = 0x8C;
         public const int HDR_PROBE_FN_VA      = 0x90;
         public const int HDR_DESTROY_FN_VA    = 0x94;
-        public const int HDR_IACB_BYTES       = 0x98; // up to 160 B -> 0x138
-        public const int HDR_IACB_MAX         = 160;
+        public const int HDR_IACB_BYTES       = 0x98; // up to 152 B -> 0x130 (actual dual-layout iacb is ~128 B)
+        public const int HDR_IACB_MAX         = 152;
+        public const int HDR_SRC_PROBE_FN_VA  = 0x138;
 
         // Fixed string table offsets (relative to cave base = 0x140 + ...)
         public const int STR_IDENTITY         = 0x140; // "identity"
@@ -157,10 +158,13 @@ namespace SpatialBridge
         public const int STR_FFDEC_TRUEHD     = 0x1E8; // "ffdec_truehd"
         public const int STR_FFDEC_DCA        = 0x1F8; // "ffdec_dca"
         public const int STR_RAW_CAPS         = 0x204; // "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, channels=(int)[1,8]" (99 B -> 0x267)
-        public const int CODE_START_REL       = 0x270; // 4-byte aligned
+        public const int STR_IAMF_CODEC_ID    = 0x268; // "iamf-codec-id" (14 B -> 0x276)
+        public const int STR_OPUS             = 0x278; // "opus" (5 B -> 0x27D)
+        public const int CODE_START_REL       = 0x280; // 4-byte aligned
 
-        // Verified GStreamer 1.22 ARM32 constants (binary-confirmed on S95H libgstomx.so & libgstopus.so)
+        // Verified GStreamer 1.22 ARM32 constants (binary-confirmed on S95H libgstreamer-1.0.so.0.2208.0)
         private const uint GST_PROBE_MASK       = 0x350u; // BUFFER(0x10) | EVENT_DS(0x40) | EVENT_FLUSH(0x100) | QUERY_DS(0x200)
+        private const uint GST_SRC_PROBE_MASK   = 0x400u; // QUERY_UPSTREAM(0x400) on identity:src for gst_pad_link -> omx_audiodec!
         private const uint GST_QUERY_ACCEPT_CAPS= 0xA003u;
         private const uint GST_QUERY_CAPS       = 0xAA03u;
         private const uint GST_EVENT_FLUSH_START= 0x0A03u;
@@ -817,7 +821,35 @@ namespace SpatialBridge
             em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_SRC);
             em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_GET_STATIC_PAD);
             em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, 8);
+            em.Mov(Thumb2Emitter.R9, Thumb2Emitter.R0); // r9 = srcpad
+            em.CmpImm(Thumb2Emitter.R9, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_add_sink_probe");
 
+            // Attach SpatialSrcProbe (QUERY_UPSTREAM = 0x400) on identity:src so gst_pad_link(identity:src, omx_audiodec:sink)
+            // sees audio/x-iamf instead of upstream audio/x-raw! Uses independent SrcState (g_malloc0(32)) with
+            // [0]=hdr, [12]=owned iamf_caps, [24]=non-owning shm -> safely cleaned up by SpatialProbeDestroy!
+            em.MovS(Thumb2Emitter.R0, 32);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_G_MALLOC0);
+            em.Mov(Thumb2Emitter.R8, Thumb2Emitter.R0); // r8 = srcState (r8 is overwritten in hook_set_hw_sink)
+            em.CmpImm(Thumb2Emitter.R8, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_add_sink_probe");
+
+            em.StrW(Thumb2Emitter.R7, Thumb2Emitter.R8, 0);   // srcState->hdr = hdr
+            em.StrW(Thumb2Emitter.R10, Thumb2Emitter.R8, 24); // srcState->shm = shm (non-owning)
+            em.BL("BuildIamfCaps");
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R8, 12);  // srcState->iamf_caps (owned, unreffed by SpatialProbeDestroy)
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "hook_add_sink_probe");
+
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_DESTROY_FN_VA);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.MovImm32(Thumb2Emitter.R1, GST_SRC_PROBE_MASK);
+            em.LdrW(Thumb2Emitter.R2, Thumb2Emitter.R7, HDR_SRC_PROBE_FN_VA);
+            em.Mov(Thumb2Emitter.R3, Thumb2Emitter.R8);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_PAD_ADD_PROBE);
+
+            em.Label("hook_add_sink_probe");
             // sinkpad = gst_element_get_static_pad(identity, "sink")
             em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R11);
             em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_SINK);
@@ -910,6 +942,135 @@ namespace SpatialBridge
 
             em.Label("destroy_done");
             em.PopW(0x8070); // pop.w {r4, r5, r6, pc}
+
+            // ---------------------------------------------------------------------
+            //  2b. BuildIamfCaps(r7 = hdr) -> r0 = GstCaps* ("audio/x-iamf", rate=48000, channels=8, iamf-codec-id="opus", codec_data=<iacb>)
+            // ---------------------------------------------------------------------
+            em.Align4();
+            em.Label("BuildIamfCaps");
+            em.PushW(0x4070); // push.w {r4, r5, r6, lr} (16 B, 8-byte aligned)
+            em.SubSp(0x30);   // 48 B stack args (8-byte aligned)
+
+            // r4 = iacb_buf = gst_buffer_new_allocate(0, hdr->IacbLen, 0)
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R7, HDR_IACB_LEN);
+            em.MovS(Thumb2Emitter.R2, 0);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_NEW_ALLOC);
+            em.Mov(Thumb2Emitter.R4, Thumb2Emitter.R0);
+            em.CmpImm(Thumb2Emitter.R4, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "build_caps_ret0");
+
+            // gst_buffer_fill(iacb_buf, 0, hdr + HDR_IACB_BYTES, hdr->IacbLen)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R4);
+            em.MovS(Thumb2Emitter.R1, 0);
+            em.AddW(Thumb2Emitter.R2, Thumb2Emitter.R7, HDR_IACB_BYTES);
+            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R7, HDR_IACB_LEN);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_FILL);
+
+            // r5 = gst_buffer_get_type()
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_GET_TYPE);
+            em.Mov(Thumb2Emitter.R5, Thumb2Emitter.R0);
+
+            // gst_caps_new_simple("audio/x-iamf", "rate", 0x18, 48000, "channels", 0x18, 8,
+            //                     "iamf-codec-id", 0x40, "opus", "codec_data", r5, r4, NULL)
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_CHANNELS);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x00);
+            em.MovS(Thumb2Emitter.R0, 0x18); // G_TYPE_INT
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x04);
+            em.MovS(Thumb2Emitter.R0, 8);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x08);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_IAMF_CODEC_ID);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x0C);
+            em.MovS(Thumb2Emitter.R0, 0x40); // G_TYPE_STRING
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x10);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_OPUS);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x14);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_CODEC_DATA);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x18);
+            em.StrW(Thumb2Emitter.R5, Thumb2Emitter.SP, 0x1C);
+            em.StrW(Thumb2Emitter.R4, Thumb2Emitter.SP, 0x20);
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0x24);
+
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_IAMF_MIME);
+            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_RATE);
+            em.MovS(Thumb2Emitter.R2, 0x18);
+            em.MovImm32(Thumb2Emitter.R3, 48000u);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_CAPS_NEW_SIMP);
+            em.Mov(Thumb2Emitter.R6, Thumb2Emitter.R0); // r6 = iamf_caps
+
+            // gst_mini_object_unref(iacb_buf)
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R4);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
+
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
+            em.AddSp(0x30);
+            em.PopW(0x8070);
+
+            em.Label("build_caps_ret0");
+            em.MovS(Thumb2Emitter.R0, 0);
+            em.AddSp(0x30);
+            em.PopW(0x8070);
+
+            // ---------------------------------------------------------------------
+            //  2c. SpatialSrcProbe(GstPad *srcpad, GstPadProbeInfo *info, ProbeState *srcState)
+            //      Answers QUERY_UPSTREAM (0x400) CAPS/ACCEPT_CAPS on identity:src with audio/x-iamf
+            //      so gst_pad_link(identity:src, omx_audiodec:sink) succeeds!
+            // ---------------------------------------------------------------------
+            em.Align4();
+            em.Label("SpatialSrcProbe");
+            em.PushW(0x42F0); // push.w {r4, r5, r6, r7, r9, lr} (24 B, 8-byte aligned)
+            em.Mov(Thumb2Emitter.R4, Thumb2Emitter.R1); // r4 = info
+            em.Mov(Thumb2Emitter.R5, Thumb2Emitter.R2); // r5 = srcState
+            em.CmpImm(Thumb2Emitter.R5, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "srcp_ret_ok");
+
+            em.LdrW(Thumb2Emitter.R7, Thumb2Emitter.R5, 0); // r7 = hdr
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_RETIRED);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_NE, "srcp_ret_ok");
+
+            em.LdrW(Thumb2Emitter.R9, Thumb2Emitter.R4, 8); // r9 = info->data (GstQuery*)
+            em.CmpImm(Thumb2Emitter.R9, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "srcp_ret_ok");
+
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R9, 0x24); // query->type
+            em.MovImm32(Thumb2Emitter.R0, GST_QUERY_CAPS);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_NE, "srcp_check_accept");
+
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R5, 12); // srcState->iamf_caps
+            em.CmpImm(Thumb2Emitter.R1, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "srcp_ret_ok");
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_Q_SET_CAPS);
+
+            // Breadcrumb: BC_STAGE_SRC_QUERY (8) + OFF_BC_SRC_QUERIES++
+            em.LdrW(Thumb2Emitter.R6, Thumb2Emitter.R5, 24); // non-owning shm
+            em.CmpImm(Thumb2Emitter.R6, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "srcp_ret_handled");
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_SRC_QUERY);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_SRC_QUERIES);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_SRC_QUERIES);
+            em.BW("srcp_ret_handled");
+
+            em.Label("srcp_check_accept");
+            em.MovImm32(Thumb2Emitter.R0, GST_QUERY_ACCEPT_CAPS);
+            em.CmpReg(Thumb2Emitter.R1, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_NE, "srcp_ret_ok");
+            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
+            em.MovS(Thumb2Emitter.R1, 1);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_Q_SET_ACCEPT);
+
+            em.Label("srcp_ret_handled");
+            em.MovS(Thumb2Emitter.R0, 4); // GST_PAD_PROBE_HANDLED
+            em.PopW(0x82F0);
+
+            em.Label("srcp_ret_ok");
+            em.MovS(Thumb2Emitter.R0, 1); // GST_PAD_PROBE_OK
+            em.PopW(0x82F0);
 
             // ---------------------------------------------------------------------
             //  3. SpatialPadProbe(GstPad *pad, GstPadProbeInfo *info, ProbeState *state)
@@ -1036,55 +1197,13 @@ namespace SpatialBridge
             em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_STREAM_GEN);
             em.DmbIsh();
 
-            // iacb_buf = gst_buffer_new_allocate(0, hdr->IacbLen, 0)
-            em.MovS(Thumb2Emitter.R0, 0);
-            em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R7, HDR_IACB_LEN);
-            em.MovS(Thumb2Emitter.R2, 0);
-            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_NEW_ALLOC);
-            em.Mov(Thumb2Emitter.R10, Thumb2Emitter.R0); // r10 = iacb_buf
-            em.CmpImm(Thumb2Emitter.R10, 0);
-            em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
-
-            // gst_buffer_fill(iacb_buf, 0, hdr + HDR_IACB_BYTES, hdr->IacbLen)
-            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
-            em.MovS(Thumb2Emitter.R1, 0);
-            em.AddW(Thumb2Emitter.R2, Thumb2Emitter.R7, HDR_IACB_BYTES);
-            em.LdrW(Thumb2Emitter.R3, Thumb2Emitter.R7, HDR_IACB_LEN);
-            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_FILL);
-
-            // buf_gtype = gst_buffer_get_type()
-            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_BUF_GET_TYPE);
-            em.Mov(Thumb2Emitter.R11, Thumb2Emitter.R0); // r11 = GST_TYPE_BUFFER
-
-            // iamf_caps = gst_caps_new_simple("audio/x-iamf", "rate", 0x18, 48000, "channels", 0x18, 8, "codec_data", buf_gtype, iacb_buf, 0)
-            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_CHANNELS);
-            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 0);
-            em.MovS(Thumb2Emitter.R0, 0x18);
-            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 4);
-            em.MovS(Thumb2Emitter.R0, 8);
-            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 8);
-            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_CODEC_DATA);
-            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 12);
-            em.StrW(Thumb2Emitter.R11, Thumb2Emitter.SP, 16);
-            em.StrW(Thumb2Emitter.R10, Thumb2Emitter.SP, 20);
-            em.MovS(Thumb2Emitter.R0, 0);
-            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.SP, 24);
-
-            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_IAMF_MIME);
-            em.AddW(Thumb2Emitter.R1, Thumb2Emitter.R7, STR_RATE);
-            em.MovS(Thumb2Emitter.R2, 0x18);
-            em.MovImm32(Thumb2Emitter.R3, 48000u);
-            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_CAPS_NEW_SIMP);
+            // Build iamf_caps via shared BuildIamfCaps helper and push GST_EVENT_CAPS(iamf_caps)
+            // directly onto state->srcpad (omx_audiodec:sink), bypassing identity's GstBaseTransform setcaps!
+            em.BL("BuildIamfCaps");
             em.Mov(Thumb2Emitter.R11, Thumb2Emitter.R0); // r11 = iamf_caps
-
-            // gst_mini_object_unref(iacb_buf)
-            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R10);
-            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
-
             em.CmpImm(Thumb2Emitter.R11, 0);
             em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
 
-            // new_ev = gst_event_new_caps(iamf_caps); unref(iamf_caps); unref(old_ev); info->data = new_ev
             em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R11);
             em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_EV_NEW_CAPS);
             em.Mov(Thumb2Emitter.R10, Thumb2Emitter.R0); // r10 = new_ev
@@ -1095,16 +1214,18 @@ namespace SpatialBridge
             em.CmpImm(Thumb2Emitter.R10, 0);
             em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
 
-            em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
-            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
-            em.StrW(Thumb2Emitter.R10, Thumb2Emitter.R4, 8); // info->data = new_ev
+            // gst_pad_push_event(state->srcpad, new_ev) (takes ownership of new_ev!)
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 8);
+            em.Mov(Thumb2Emitter.R1, Thumb2Emitter.R10);
+            em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_PAD_PUSH_EV);
+
             // Breadcrumb: BC_STAGE_PROBE_CAPS (4) + BC_PROBE_CAPS++
             em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_PROBE_CAPS);
             em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
             em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_CAPS);
             em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
             em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_CAPS);
-            em.BW("probe_ret_ok");
+            em.BW("probe_ret_drop"); // unrefs old audio/x-raw CAPS event and returns TRUE upstream!
 
             em.Label("probe_ev_flush");
             em.DmbIsh();
@@ -1395,7 +1516,7 @@ namespace SpatialBridge
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_Q_SET_ACCEPT, 4),   GetSym("gst_query_set_accept_caps_result"));
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_G_MALLOC0, 4),      GetSym("g_malloc0"));
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_G_FREE, 4),         GetSym("g_free"));
-            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_G_USLEEP, 4),       GetSym("g_usleep"));
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_PAD_PUSH_EV, 4),    GetSym("gst_pad_push_event"));
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_OPEN, 4),           GetSym("open"));
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_CLOSE, 4),          GetSym("close"));
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_FN_MMAP, 4),           GetSym("mmap"));
@@ -1409,23 +1530,26 @@ namespace SpatialBridge
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_TARGET_CONT_VA, 4),    (mmfRuntimeBase + plan.HookContFileOffset) | 1u);
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_PROBE_FN_VA, 4),       em.GetLabelVa("SpatialPadProbe") | 1u);
             BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_DESTROY_FN_VA, 4),     em.GetLabelVa("SpatialProbeDestroy") | 1u);
+            BinaryPrimitives.WriteUInt32LittleEndian(cave.AsSpan(HDR_SRC_PROBE_FN_VA, 4),   em.GetLabelVa("SpatialSrcProbe") | 1u);
             iacbBytes.CopyTo(cave, HDR_IACB_BYTES);
 
             // Populate STRINGS
-            WriteAsciiZ(cave, STR_IDENTITY,     "identity");
-            WriteAsciiZ(cave, STR_TAP_NAME,     "spatial-bridge-tap");
-            WriteAsciiZ(cave, STR_OMX_DEC,      "omx_audiodec");
-            WriteAsciiZ(cave, STR_OMX_NAME,     "spatial-iamf-dec");
-            WriteAsciiZ(cave, STR_SINK,         "sink");
-            WriteAsciiZ(cave, STR_SRC,          "src");
-            WriteAsciiZ(cave, STR_SHM_PATH,     SpatialShmProtocol.DefaultShmPath);
-            WriteAsciiZ(cave, STR_IAMF_MIME,    "audio/x-iamf");
-            WriteAsciiZ(cave, STR_RATE,         "rate");
-            WriteAsciiZ(cave, STR_CHANNELS,     "channels");
-            WriteAsciiZ(cave, STR_CODEC_DATA,   "codec_data");
-            WriteAsciiZ(cave, STR_FFDEC_TRUEHD, "ffdec_truehd");
-            WriteAsciiZ(cave, STR_FFDEC_DCA,    "ffdec_dca");
-            WriteAsciiZ(cave, STR_RAW_CAPS,     "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, channels=(int)[1,8]");
+            WriteAsciiZ(cave, STR_IDENTITY,      "identity");
+            WriteAsciiZ(cave, STR_TAP_NAME,      "spatial-bridge-tap");
+            WriteAsciiZ(cave, STR_OMX_DEC,       "omx_audiodec");
+            WriteAsciiZ(cave, STR_OMX_NAME,      "spatial-iamf-dec");
+            WriteAsciiZ(cave, STR_SINK,          "sink");
+            WriteAsciiZ(cave, STR_SRC,           "src");
+            WriteAsciiZ(cave, STR_SHM_PATH,      SpatialShmProtocol.DefaultShmPath);
+            WriteAsciiZ(cave, STR_IAMF_MIME,     "audio/x-iamf");
+            WriteAsciiZ(cave, STR_RATE,          "rate");
+            WriteAsciiZ(cave, STR_CHANNELS,      "channels");
+            WriteAsciiZ(cave, STR_CODEC_DATA,    "codec_data");
+            WriteAsciiZ(cave, STR_FFDEC_TRUEHD,  "ffdec_truehd");
+            WriteAsciiZ(cave, STR_FFDEC_DCA,     "ffdec_dca");
+            WriteAsciiZ(cave, STR_RAW_CAPS,      "audio/x-raw, format=(string)S16LE, layout=(string)interleaved, rate=(int)48000, channels=(int)[1,8]");
+            WriteAsciiZ(cave, STR_IAMF_CODEC_ID, "iamf-codec-id");
+            WriteAsciiZ(cave, STR_OPUS,          "opus");
 
             Array.Copy(codeBytes, 0, cave, CODE_START_REL, codeBytes.Length);
 
@@ -1448,11 +1572,11 @@ namespace SpatialBridge
         public static readonly string[] RequiredRuntimeSymbols =
         {
             "gst_element_get_factory", "gst_element_get_static_pad", "gst_pad_add_probe", "gst_pad_push",
-            "gst_event_new_caps", "gst_event_parse_caps", "gst_caps_new_simple", "gst_caps_from_string",
-            "gst_caps_get_structure", "gst_structure_get_int", "gst_buffer_new_allocate", "gst_buffer_fill",
-            "gst_buffer_map", "gst_buffer_unmap", "gst_buffer_get_type", "gst_mini_object_unref",
+            "gst_pad_push_event", "gst_event_new_caps", "gst_event_parse_caps", "gst_caps_new_simple",
+            "gst_caps_from_string", "gst_caps_get_structure", "gst_structure_get_int", "gst_buffer_new_allocate",
+            "gst_buffer_fill", "gst_buffer_map", "gst_buffer_unmap", "gst_buffer_get_type", "gst_mini_object_unref",
             "gst_object_unref", "gst_query_set_caps_result", "gst_query_set_accept_caps_result",
-            "g_malloc0", "g_free", "g_usleep", "open", "close", "mmap", "munmap", "syscall", "memcpy", "strcmp", "strstr"
+            "g_malloc0", "g_free", "open", "close", "mmap", "munmap", "syscall", "memcpy", "strcmp", "strstr"
         };
 
         public static int FindMuseServerPid()

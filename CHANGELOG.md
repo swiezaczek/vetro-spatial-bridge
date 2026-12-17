@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.3-beta.1 (2026-12-17) — Fix `identity:src -> omx_audiodec:sink` GStreamer Linking (`SpatialSrcProbe` `0x400`), Direct `gst_pad_push_event` CAPS Push & Mount-Namespace Cleanup
+
+- **Root Cause Fix for `hookAttached=8, probeCaps=0` (`SpatialSrcProbe` on `identity:src`):**
+  - When `audiobin` ran `gst_element_link(identity, omx_audiodec)`, GStreamer 1.22 sent `GST_QUERY_CAPS` **upstream** (`GST_PAD_PROBE_TYPE_QUERY_UPSTREAM = 0x400`) on `identity:src`. Because only `identity:sink` had a probe (`0x350`), `identity` forwarded the query upstream to `caps_48k` (`audio/x-raw, format=S16LE, rate=48000`), which does not intersect `omx_audiodec:sink` (`audio/x-iamf`) → `GST_PAD_LINK_NOFORMAT (-4)` before any `CAPS` event could flow (`probeCaps = 0`).
+  - Added `SpatialSrcProbe` (`0x400`) on `identity:src` answering `GST_QUERY_CAPS` with `audio/x-iamf, rate=48000, channels=8, iamf-codec-id="opus", codec_data=<iacb>` (via shared `BuildIamfCaps` cave subroutine and independent `SrcState` cleaned up safely by `SpatialProbeDestroy`), plus `srcQ` breadcrumb (`OFF_BC_SRC_QUERIES = 0x138`) while letting `DURATION`/`POSITION`/`SEEKING`/`LATENCY` pass upstream untouched.
+  - Updated `SpatialPadProbe` `GST_EVENT_CAPS` handler to push `new_ev = gst_event_new_caps(iamf_caps)` directly onto `state->srcpad` via `gst_pad_push_event` and return `GST_PAD_PROBE_DROP` (returning `TRUE` upstream while bypassing `identity`'s `GstBaseTransform` `setcaps`).
+- **Stale Mount-Namespace Cleanup (`pp-whitelist.js`):**
+  - `buildInstallFromBase64Command`, `buildUninstallCommand`, and `buildExecStopPostSnippet` now unmount `plusplayer_whitelist_conf.ini` in **both** PID 1 (`/proc/1/mountinfo` via `nsenter -t 1 -m`) and the current/Vetro mount namespace (`/proc/self/mountinfo` with `umount || umount -l`) before removing the staging file, eliminating stale `//deleted` bind mounts.
+
 ## 0.3.2-beta.1 (2026-12-17) — Fix S95H `.plt` Thumb-Veneer Crash (`strstr@plt`), Pre-Write `/proc/mem` Cross-Check, Circuit Breaker, SHM Breadcrumbs & Bisect
 
 - **Root Cause Fix — Exact ARM `.plt` GOT Decoder (`strstr@plt = 0x22888` vs buggy `0x22870`):**

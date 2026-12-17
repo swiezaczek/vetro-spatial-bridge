@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '0.3.2-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '0.3.3-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -244,7 +244,7 @@ function renderPage(version) {
         '    else { cbChip.textContent = "armed (restarts=" + String((cb && cb.restartsInWindow) || 0) + "/2 in 120s)"; cbChip.className = "chip"; }\n' +
         '    var sc = swSt && swSt.sidecar;\n' +
         '    var bc = sc && sc.breadcrumbs;\n' +
-        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " caps=" + bc.probeCaps + " bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "]") : "";\n' +
+        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " srcQ=" + (bc.srcQueries || 0) + " caps=" + bc.probeCaps + " bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "]") : "";\n' +
         '    $("stSwStats").textContent = sc ? ("framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus") + bcTxt) : "-";\n' +
         '    updateBuiltMovieUrl();\n' +
         '  }\n' +

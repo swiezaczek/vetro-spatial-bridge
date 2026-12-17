@@ -11,6 +11,7 @@ namespace SpatialBridge
         public string LastStage { get; set; } = "none";
         public uint HookEntered { get; set; }
         public uint HookAttached { get; set; }
+        public uint SrcQueries { get; set; }
         public uint ProbeCaps { get; set; }
         public uint ProbeBuffers { get; set; }
         public uint ProbePushes { get; set; }
@@ -93,6 +94,7 @@ namespace SpatialBridge
                     bc.LastStage = SpatialShmProtocol.BreadcrumbStageName(bc.LastStageCode);
                     bc.HookEntered = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_HOOK_ENTER));
                     bc.HookAttached = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_HOOK_ATTACH));
+                    bc.SrcQueries = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_SRC_QUERIES));
                     bc.ProbeCaps = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_CAPS));
                     bc.ProbeBuffers = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_BUFFERS));
                     bc.ProbePushes = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_PUSHES));
@@ -332,7 +334,7 @@ namespace SpatialBridge
             if (_shmRegion != null)
             {
                 var tel = GetTelemetry();
-                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} bc=[stage={tel.Breadcrumbs.LastStage} enter={tel.Breadcrumbs.HookEntered} attach={tel.Breadcrumbs.HookAttached} caps={tel.Breadcrumbs.ProbeCaps} bufs={tel.Breadcrumbs.ProbeBuffers} pushes={tel.Breadcrumbs.ProbePushes}]");
+                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} bc=[stage={tel.Breadcrumbs.LastStage} enter={tel.Breadcrumbs.HookEntered} attach={tel.Breadcrumbs.HookAttached} srcQ={tel.Breadcrumbs.SrcQueries} caps={tel.Breadcrumbs.ProbeCaps} bufs={tel.Breadcrumbs.ProbeBuffers} pushes={tel.Breadcrumbs.ProbePushes}]");
                 _shmRegion.Dispose();
                 _shmRegion = null;
             }
