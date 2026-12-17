@@ -718,7 +718,10 @@ namespace SpatialBridge
                         if (sOff < mdatPayloadStart || sOff + sLen > mdatEnd)
                             return new Fmp4ValidationResult(false, "audio-sample-outside-mdat", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
 
-                        if (!ValidateIsobmffTemporalUnit(data.Slice(sOff, sLen)))
+                        int expectedSubs = (iacbRes != null && iacbRes.Substreams > 0)
+                            ? iacbRes.Substreams
+                            : Iamf512Builder.SubstreamCount;
+                        if (!ValidateIsobmffTemporalUnit(data.Slice(sOff, sLen), expectedSubs))
                             return new Fmp4ValidationResult(false, "invalid-iamf-temporal-unit-in-mdat", brands.ToArray(), hasVideo, videoFourCc, hasIamf, iacbRes, moofCount, mdatCount, audioTus, videoSamples, mvhdDurMs, mehdDurMs, videoTimescale, lastVideoEndSec, lastAudioEndSec, maxDriftMs);
 
                         audioTus++;
@@ -972,10 +975,10 @@ namespace SpatialBridge
             return true;
         }
 
-        private static bool ValidateIsobmffTemporalUnit(ReadOnlySpan<byte> tu)
+        private static bool ValidateIsobmffTemporalUnit(ReadOnlySpan<byte> tu, int expectedSubstreams = Iamf512Builder.SubstreamCount)
         {
             int pos = 0;
-            for (int expectedSub = 0; expectedSub < Iamf512Builder.SubstreamCount; expectedSub++)
+            for (int expectedSub = 0; expectedSub < expectedSubstreams; expectedSub++)
             {
                 if (pos >= tu.Length) return false;
                 byte hdr = tu[pos++];

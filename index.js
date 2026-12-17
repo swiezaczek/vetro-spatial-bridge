@@ -336,6 +336,13 @@ module.exports = function (ctx) {
                 return;
             }
             var qs = '?url=' + encodeURIComponent(check.url);
+            if (parsed.query && parsed.query.layoutMode) {
+                qs += '&layoutMode=' + encodeURIComponent(String(parsed.query.layoutMode));
+            } else if (parsed.query && parsed.query.layout) {
+                qs += '&layoutMode=' + encodeURIComponent(String(parsed.query.layout));
+            } else if (cfg.layoutMode) {
+                qs += '&layoutMode=' + encodeURIComponent(String(cfg.layoutMode));
+            }
             if (parsed.query && parsed.query.upmix) {
                 qs += '&upmix=' + encodeURIComponent(String(parsed.query.upmix));
             } else if (cfg.upmixMode) {
@@ -647,6 +654,7 @@ module.exports = function (ctx) {
             mode: cfg.systemWideMode ? 'system-wide+proxy' : 'on-demand',
             systemWideMode: cfg.systemWideMode,
             systemWidePatchProfile: cfg.systemWidePatchProfile,
+            layoutMode: cfg.layoutMode,
             plain71Mode: cfg.plain71Mode,
             alsaWatermark: (lastSystemWideState && lastSystemWideState.alsaWatermark) || (lastStatus.helper && lastStatus.helper.alsaWatermark) || null,
             systemWideVerify: lastSystemWideVerify,
@@ -775,6 +783,7 @@ module.exports = function (ctx) {
                     if (body && typeof body.systemWideAllSw === 'boolean') patch.systemWideAllSw = body.systemWideAllSw;
                     if (body && typeof body.systemWidePpWhitelist === 'boolean') patch.systemWidePpWhitelist = body.systemWidePpWhitelist;
                     if (body && typeof body.systemWidePatchProfile === 'string') patch.systemWidePatchProfile = body.systemWidePatchProfile;
+                    if (body && typeof body.layoutMode === 'string') patch.layoutMode = body.layoutMode;
                     if (body && typeof body.plain71Mode === 'string') patch.plain71Mode = body.plain71Mode;
                     if (body && typeof body.upmixMode === 'string') patch.upmixMode = body.upmixMode;
                     if (body && typeof body.enableDtsXObjects === 'boolean') patch.enableDtsXObjects = body.enableDtsXObjects;
@@ -846,6 +855,7 @@ module.exports = function (ctx) {
                         audioBridgeState: st.audioBridgeState,
                         bitrateKbps: st.config.bitrateKbps,
                         idleTimeoutSec: st.config.idleTimeoutSec,
+                        layoutMode: st.config.layoutMode,
                         upmixMode: st.config.upmixMode,
                         plain71Mode: st.config.plain71Mode,
                         opusAvailable: pf.opusAvailable,

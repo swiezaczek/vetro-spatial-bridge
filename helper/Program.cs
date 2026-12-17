@@ -37,7 +37,7 @@ namespace SpatialBridge
             if (HasFlag(args, "--serve"))
                 return await RunServeAsync(args);
 
-            if (HasFlag(args, "--generate-test-512") || HasFlag(args, "--generate-test-710"))
+            if (HasFlag(args, "--generate-test-512") || HasFlag(args, "--generate-test-710") || HasFlag(args, "--generate-test-714"))
                 return RunGenerateTest512(args);
 
             if (HasFlag(args, "--remux"))
@@ -188,8 +188,9 @@ namespace SpatialBridge
                 BitrateKbps = GetIntArg(args, "--bitrate", 640),
                 TestDurationSec = GetIntArg(args, "--test-duration", 18),
                 IncludeTestVideo = GetIntArg(args, "--video", 1) != 0,
+                LayoutMode = GetStringArg(args, "--layout-mode") ?? "auto-714",
                 UpmixMode = GetStringArg(args, "--upmix") ?? "diffuse-height",
-                Plain71Mode = GetStringArg(args, "--plain71-mode") ?? "diffuse-height",
+                Plain71Mode = GetStringArg(args, "--plain71-mode") ?? "native-710-iamf",
                 StatusFilePath = GetStringArg(args, "--status-file"),
                 LogFilePath = GetStringArg(args, "--log-file"),
                 AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
@@ -228,9 +229,10 @@ namespace SpatialBridge
         private static int RunGenerateTest512(string[] args)
         {
             bool explicit710 = HasFlag(args, "--generate-test-710");
-            string? outPath = explicit710
-                ? GetStringArg(args, "--generate-test-710")
-                : GetStringArg(args, "--generate-test-512");
+            bool explicit714 = HasFlag(args, "--generate-test-714");
+            string? outPath = explicit714
+                ? GetStringArg(args, "--generate-test-714")
+                : (explicit710 ? GetStringArg(args, "--generate-test-710") : GetStringArg(args, "--generate-test-512"));
             if (string.IsNullOrWhiteSpace(outPath))
             {
                 PrintJson(new { ok = false, error = "missing-output-path" });
@@ -240,10 +242,12 @@ namespace SpatialBridge
             int bitrate = GetIntArg(args, "--bitrate", 640);
             bool includeVideo = GetIntArg(args, "--video", 1) != 0;
             bool allowStub = HasFlag(args, "--offline-stub");
-            string layoutArg = (GetStringArg(args, "--layout") ?? (explicit710 ? "7.1.0" : "5.1.2")).Trim();
-            Iamf512Builder.IamfLayoutKind layout = (explicit710 || layoutArg == "7.1.0" || layoutArg == "710")
-                ? Iamf512Builder.IamfLayoutKind.Layout710
-                : Iamf512Builder.IamfLayoutKind.Layout512;
+            string layoutArg = (GetStringArg(args, "--layout") ?? (explicit714 ? "7.1.4" : (explicit710 ? "7.1.0" : "5.1.2"))).Trim();
+            Iamf512Builder.IamfLayoutKind layout = (explicit714 || layoutArg == "7.1.4" || layoutArg == "714")
+                ? Iamf512Builder.IamfLayoutKind.Layout714
+                : ((explicit710 || layoutArg == "7.1.0" || layoutArg == "710")
+                    ? Iamf512Builder.IamfLayoutKind.Layout710
+                    : Iamf512Builder.IamfLayoutKind.Layout512);
 
             using IOpus512Encoder enc = CreateCliEncoder(bitrate, allowStub);
             byte[] fmp4 = LocalHttpServer.GenerateFiniteTest512Fmp4(enc, dur, includeVideo, layout);
@@ -253,7 +257,7 @@ namespace SpatialBridge
             {
                 ok = val.Ok,
                 outPath,
-                layout = layout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0" : "5.1.2",
+                layout = Iamf512Builder.LayoutToString(layout),
                 bytes = fmp4.Length,
                 backend = enc.BackendName,
                 temporalUnits = val.AudioTemporalUnits,
@@ -274,8 +278,9 @@ namespace SpatialBridge
                 return 2;
             }
             int bitrate = GetIntArg(args, "--bitrate", 640);
+            string layoutMode = GetStringArg(args, "--layout-mode") ?? "auto-714";
             string upmix = GetStringArg(args, "--upmix") ?? "diffuse-height";
-            string plain71 = GetStringArg(args, "--plain71-mode") ?? "diffuse-height";
+            string plain71 = GetStringArg(args, "--plain71-mode") ?? "native-710-iamf";
             double startSec = GetDoubleArg(args, "--start", 0.0);
             int? audioTrack = int.TryParse(GetStringArg(args, "--audio-track"), out int at) ? at : (int?)null;
             bool allowStub = HasFlag(args, "--offline-stub");
@@ -290,6 +295,7 @@ namespace SpatialBridge
                 using var fsOut = File.Create(outPath!);
                 var summary = SourceRemuxer.RemuxToIamf512Fmp4(src, fsOut, enc, new RemuxOptions
                 {
+                    LayoutMode = layoutMode,
                     UpmixMode = upmix,
                     Plain71Mode = plain71,
                     StartSec = startSec,

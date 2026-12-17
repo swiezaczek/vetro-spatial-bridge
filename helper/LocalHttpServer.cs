@@ -20,8 +20,9 @@ namespace SpatialBridge
         public int BitrateKbps { get; set; } = 640;
         public int TestDurationSec { get; set; } = 18;
         public bool IncludeTestVideo { get; set; } = true;
+        public string LayoutMode { get; set; } = "auto-714";
         public string UpmixMode { get; set; } = "diffuse-height";
-        public string Plain71Mode { get; set; } = "diffuse-height";
+        public string Plain71Mode { get; set; } = "native-710-iamf";
         public string? StatusFilePath { get; set; }
         public string? LogFilePath { get; set; }
         public bool AllowOfflineSilenceStub { get; set; } = false;
@@ -161,7 +162,7 @@ namespace SpatialBridge
             TouchActivity();
             if (!string.IsNullOrWhiteSpace(_opts.LogFilePath))
                 HelperLogger.Configure(_opts.LogFilePath);
-            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} profile={SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile)} bitrate={_opts.BitrateKbps} upmix={_opts.UpmixMode} plain71={_opts.Plain71Mode} allSw={_opts.SystemWideAllSw}");
+            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} profile={SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile)} bitrate={_opts.BitrateKbps} layout={_opts.LayoutMode} upmix={_opts.UpmixMode} plain71={_opts.Plain71Mode} allSw={_opts.SystemWideAllSw}");
 
             Task? systemWideWatcher = null;
             if (_opts.SystemWideMode)
@@ -218,7 +219,8 @@ namespace SpatialBridge
                     plain71Mode: _opts.Plain71Mode,
                     enableDtsXObjects: _opts.EnableDtsXObjects,
                     allowFfmpegCli: _opts.AllowFfmpegCli,
-                    watermarkManager: AlsaWatermarkManager.Default);
+                    watermarkManager: AlsaWatermarkManager.Default,
+                    layoutMode: _opts.LayoutMode);
                 if (Compat.IsLinux())
                 {
                     _sidecar.StartLinuxWorker(SpatialShmProtocol.DefaultShmPath);
@@ -392,6 +394,7 @@ namespace SpatialBridge
                         activeRequests = Volatile.Read(ref _activeRequests),
                         totalServed = Volatile.Read(ref _totalServed),
                         idleTimeoutSec = _opts.IdleTimeoutSec,
+                        layoutMode = _opts.LayoutMode,
                         upmixMode = _opts.UpmixMode,
                         plain71Mode = _opts.Plain71Mode,
                         alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
@@ -425,6 +428,7 @@ namespace SpatialBridge
                         systemWideMode = _opts.SystemWideMode,
                         systemWideAllSw = _opts.SystemWideAllSw,
                         patchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
+                        layoutMode = _opts.LayoutMode,
                         plain71Mode = _opts.Plain71Mode,
                         alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
                         patch = _lastPatchResult,
@@ -660,6 +664,9 @@ namespace SpatialBridge
             }
 
             int bitrateKbps = ParseQueryInt(req.Query, "bitrate", _opts.BitrateKbps, 192, 1024);
+            string layoutMode = req.Query.TryGetValue("layoutMode", out string? lm) && !string.IsNullOrWhiteSpace(lm)
+                ? lm
+                : (req.Query.TryGetValue("layout", out string? lm2) && !string.IsNullOrWhiteSpace(lm2) ? lm2 : _opts.LayoutMode);
             string upmix = req.Query.TryGetValue("upmix", out string? um) && !string.IsNullOrWhiteSpace(um) ? um : _opts.UpmixMode;
             string plain71 = req.Query.TryGetValue("plain71", out string? p71) && !string.IsNullOrWhiteSpace(p71) ? p71 : _opts.Plain71Mode;
             double startSec = ParseQueryDouble(req.Query, "start", 0.0, 0.0, 86400.0);
@@ -693,11 +700,13 @@ namespace SpatialBridge
                     await WriteJsonResponseAsync(stream, 422, "Unprocessable Entity", probe, ct);
                     return;
                 }
-                bool headIs710 = RemuxOptions.NormalizePlain71Mode(plain71) == "native-710-iamf"
+                bool headIs3d = probe.AtmosDetected || probe.DtsXDetected;
+                bool headIs714 = headIs3d && RemuxOptions.NormalizeLayoutMode(layoutMode) == "auto-714";
+                bool headIs710 = !headIs3d
+                    && RemuxOptions.NormalizePlain71Mode(plain71) == "native-710-iamf"
                     && probe.SelectedAudioChannels == 8
-                    && !probe.AtmosDetected
-                    && !probe.DtsXDetected;
-                string headLayoutHdr = headIs710 ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)";
+                    && AlsaWatermarkManager.Default.ProbeControlAvailable();
+                string headLayoutHdr = headIs714 ? "dual(stereo+5.1.2+7.1.4)" : (headIs710 ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)");
                 string h = "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: video/mp4\r\n" +
                     "Accept-Ranges: bytes\r\n" +
@@ -726,6 +735,7 @@ namespace SpatialBridge
                 {
                     SourceRemuxer.RemuxToIamf512Fmp4(src, ms, enc, new RemuxOptions
                     {
+                        LayoutMode = layoutMode,
                         UpmixMode = upmix,
                         Plain71Mode = plain71,
                         StartSec = startSec,
@@ -772,7 +782,9 @@ namespace SpatialBridge
                 int sendLen = (int)(actualEnd - probeStart + 1);
                 long estTotal = src.Length > actualEnd + 1 ? src.Length : (buf.Length < wantTotalBytes ? buf.Length : 0);
                 string totalStr = estTotal > 0 ? estTotal.ToString(CultureInfo.InvariantCulture) : "*";
-                string probeLayoutHdr = probeTelemetry.ActiveLayout == "7.1.0" ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)";
+                string probeLayoutHdr = probeTelemetry.ActiveLayout == "7.1.4"
+                    ? "dual(stereo+5.1.2+7.1.4)"
+                    : (probeTelemetry.ActiveLayout == "7.1.0" ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)");
                 string pHdr = "HTTP/1.1 206 Partial Content\r\n" +
                     "Content-Type: video/mp4\r\n" +
                     "Accept-Ranges: bytes\r\n" +
@@ -806,6 +818,7 @@ namespace SpatialBridge
             {
                 var remuxOpts = new RemuxOptions
                 {
+                    LayoutMode = layoutMode,
                     UpmixMode = upmix,
                     Plain71Mode = plain71,
                     StartSec = startSec,
@@ -871,12 +884,14 @@ namespace SpatialBridge
             var muxer = new Fmp4Muxer(videoCfg, (ushort)encoder.PreSkipSamples, (uint)encoder.BitrateBps, layout);
             byte[]? idr = includeVideo ? Fmp4Muxer.GetMinimalTestVideoIdrSample() : null;
 
-            using var ms = new MemoryStream(durationSec * 96 * 1024);
-            string mixLabel = layout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0_Channel_ID" : "5.1.2_Channel_ID";
-            byte[] init = muxer.BuildInitSegment("Main", mixLabel, durationSec);
+            using var ms = new MemoryStream(durationSec * 128 * 1024);
+            bool is714 = layout == Iamf512Builder.IamfLayoutKind.Layout714;
+            string elemLabel = is714 ? "7.1.4" : (layout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0_Channel_ID" : "5.1.2_Channel_ID");
+            byte[] init = muxer.BuildInitSegment("Main", elemLabel, durationSec);
             ms.Write(init, 0, init.Length);
 
-            short[] pcm = new short[ChannelId512Generator.FrameSamples * ChannelId512Generator.Channels];
+            int ch = is714 ? ChannelId512Generator.Channels714 : ChannelId512Generator.Channels;
+            short[] pcm = new short[ChannelId512Generator.FrameSamples * ch];
             var tus = new List<byte[]>(50);
             var vids = includeVideo ? new List<Fmp4VideoSample>(1) : null;
             int totalFrames = durationSec * 50;
@@ -888,8 +903,18 @@ namespace SpatialBridge
                 int batch = Math.Min(50, totalFrames - f);
                 for (int i = 0; i < batch; i++)
                 {
-                    ChannelId512Generator.FillFrame(pcm, (long)(f + i) * ChannelId512Generator.FrameSamples, durationSec, loop: false);
-                    byte[][] subs = encoder.EncodeFrame512(pcm);
+                    long off = (long)(f + i) * ChannelId512Generator.FrameSamples;
+                    byte[][] subs;
+                    if (is714)
+                    {
+                        ChannelId512Generator.FillFrame714(pcm, off, durationSec, loop: false);
+                        subs = encoder.EncodeFrame714(pcm);
+                    }
+                    else
+                    {
+                        ChannelId512Generator.FillFrame(pcm, off, durationSec, loop: false);
+                        subs = encoder.EncodeFrame512(pcm);
+                    }
                     tus.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
                 }
                 if (includeVideo && idr != null && vids != null)
@@ -918,6 +943,7 @@ namespace SpatialBridge
                     totalServed = Volatile.Read(ref _totalServed),
                     bitrateKbps = _opts.BitrateKbps,
                     idleTimeoutSec = _opts.IdleTimeoutSec,
+                    layoutMode = _opts.LayoutMode,
                     upmixMode = _opts.UpmixMode,
                     plain71Mode = _opts.Plain71Mode,
                     alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
@@ -1031,7 +1057,10 @@ namespace SpatialBridge
                 {
                     HeadersSent = true;
                     string mode = _getSpatialMode?.Invoke() ?? SpatialModes.BedUpmix;
-                    string layout = (_getSpatialLayout?.Invoke() == "7.1.0") ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)";
+                    string activeLay = _getSpatialLayout?.Invoke() ?? "5.1.2";
+                    string layout = activeLay == "7.1.4"
+                        ? "dual(stereo+5.1.2+7.1.4)"
+                        : (activeLay == "7.1.0" ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)");
                     byte[] hdr = Encoding.ASCII.GetBytes(
                         $"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nX-Spatial-Codec: IAMF_OPUS\r\nX-Spatial-Layout: {layout}\r\nX-Spatial-Mode: {mode}\r\nConnection: close\r\n\r\n");
                     _net.Write(hdr, 0, hdr.Length);

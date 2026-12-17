@@ -40,7 +40,9 @@ namespace SpatialBridge
 
         public void SetLayout(string layout)
         {
-            ActiveLayout = layout == "7.1.0" ? "7.1.0" : "5.1.2";
+            if (layout == "7.1.4") ActiveLayout = "7.1.4";
+            else if (layout == "7.1.0") ActiveLayout = "7.1.0";
+            else ActiveLayout = "5.1.2";
         }
 
         public void Reset()
@@ -142,6 +144,124 @@ namespace SpatialBridge
             }
         }
 
+        /// <summary>
+        /// Constant-power 3D pan weights for full IAMF 7.1.4 order (12 channels, 4 discrete heights):
+        /// [0]=FL, [1]=FR, [2]=SL, [3]=SR, [4]=BL, [5]=BR, [6]=TFL, [7]=TFR, [8]=TBL, [9]=TBR, [10]=FC, [11]=LFE.
+        /// Inputs: DAMF coordinates X [-1..+1 L->R], Y [-1..+1 Back->Front], Z [0..+1 Floor->Ceiling].
+        /// Preserves exact unit power (sum of squared gains == 1.0) across all 12 channels.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ComputeDamfTo714Gains(float x, float y, float z, bool enableElevation, Span<float> g)
+        {
+            g.Clear();
+            float xc = Math.Clamp(x, -1f, 1f);
+            float yc = Math.Clamp(y, -1f, 1f);
+            float zc = enableElevation ? Math.Clamp(z, 0f, 1f) : 0f;
+
+            // Elevation split (constant power sin/cos)
+            float elevRad = zc * (MathF.PI * 0.5f);
+            float wTop = MathF.Sin(elevRad);
+            float wBed = MathF.Cos(elevRad);
+
+            // Left/Right constant power pan
+            float panR = (xc + 1f) * 0.5f;
+            float lrRad = panR * (MathF.PI * 0.5f);
+            float gL = MathF.Cos(lrRad);
+            float gR = MathF.Sin(lrRad);
+
+            // Bed 7.1 split: Y >= 0 pans Side(0) <-> Front(+1); Y < 0 pans Side(0) <-> Back(-1)
+            if (yc >= 0f)
+            {
+                float fbRad = yc * (MathF.PI * 0.5f);
+                float gF = MathF.Sin(fbRad);
+                float gS = MathF.Cos(fbRad);
+
+                float cWeight = Math.Clamp((1f - MathF.Abs(xc)) * yc, 0f, 1f);
+                float cRad = cWeight * (MathF.PI * 0.5f);
+                float gC = MathF.Sin(cRad);
+                float gLRFront = MathF.Cos(cRad);
+
+                g[0] = wBed * gF * gLRFront * gL;  // FL
+                g[1] = wBed * gF * gLRFront * gR;  // FR
+                g[10] = wBed * gF * gC;            // FC
+                g[2] = wBed * gS * gL;             // SL
+                g[3] = wBed * gS * gR;             // SR
+            }
+            else
+            {
+                float sbRad = (-yc) * (MathF.PI * 0.5f);
+                float gB = MathF.Sin(sbRad);
+                float gS = MathF.Cos(sbRad);
+
+                g[2] = wBed * gS * gL;             // SL
+                g[3] = wBed * gS * gR;             // SR
+                g[4] = wBed * gB * gL;             // BL
+                g[5] = wBed * gB * gR;             // BR
+            }
+
+            // Discrete 4-height ceiling split (TFL/TFR front vs TBL/TBR rear)
+            float topPanF = (yc + 1f) * 0.5f;
+            float topFbRad = topPanF * (MathF.PI * 0.5f);
+            float gTopF = MathF.Sin(topFbRad);
+            float gTopB = MathF.Cos(topFbRad);
+
+            g[6] = wTop * gTopF * gL;              // TFL
+            g[7] = wTop * gTopF * gR;              // TFR
+            g[8] = wTop * gTopB * gL;              // TBL
+            g[9] = wTop * gTopB * gR;              // TBR
+        }
+
+        /// <summary>
+        /// Constant-power 3D pan weights from DTS:X spherical coordinates (azimuth deg, elevation deg)
+        /// onto full S95H 7.1.4 IAMF speaker layout (4 discrete ceiling speakers TFL/TFR/TBL/TBR + 7.1 bed).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ComputeSphericalTo714Gains(double azimuthDeg, double elevationDeg, Span<float> g)
+        {
+            g.Clear();
+            double azRad = azimuthDeg * (Math.PI / 180.0);
+            double sx = Math.Sin(azRad); // -1 left, +1 right
+            double cy = Math.Cos(azRad); // +1 front, -1 back
+            // Project unit-circle azimuth onto DAMF unit-square perimeter so diagonal speaker positions
+            // (±45° FL/FR/TFL/TFR, ±135° BL/BR/TBL/TBR) map cleanly to exact room corners (±1, ±1)
+            // without front/back ceiling leakage (max(|sin|,|cos|) >= 0.7071 always).
+            double lInf = Math.Max(Math.Abs(sx), Math.Abs(cy));
+            float x = (float)(sx / lInf);
+            float y = (float)(cy / lInf);
+            float z = (float)Math.Clamp((elevationDeg - 15.0) / 30.0, 0.0, 1.0);
+            ComputeDamfTo714Gains(x, y, z, enableElevation: z > 0f, g);
+        }
+
+        /// <summary>
+        /// Exact 1:1 OAMD bed speaker mapping onto IAMF 7.1.4 (no collapsing BL/BR into SL/SR or Lrh/Rrh into TFL/TFR).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ComputeOamdBedSpeakerTo714Gains(OamdSpeakerLabel spk, Span<float> g)
+        {
+            g.Clear();
+            switch (spk)
+            {
+                case OamdSpeakerLabel.L: g[0] = 1f; break;
+                case OamdSpeakerLabel.R: g[1] = 1f; break;
+                case OamdSpeakerLabel.C: g[10] = 1f; break;
+                case OamdSpeakerLabel.LFE:
+                case OamdSpeakerLabel.LFE2: g[11] = 1f; break;
+                case OamdSpeakerLabel.Lss: g[2] = 1f; break;
+                case OamdSpeakerLabel.Rss: g[3] = 1f; break;
+                case OamdSpeakerLabel.Lrs: g[4] = 1f; break;
+                case OamdSpeakerLabel.Rrs: g[5] = 1f; break;
+                case OamdSpeakerLabel.Lfh: g[6] = 1f; break;
+                case OamdSpeakerLabel.Rfh: g[7] = 1f; break;
+                case OamdSpeakerLabel.Lts: g[6] = InvSqrt2; g[8] = InvSqrt2; break;
+                case OamdSpeakerLabel.Rts: g[7] = InvSqrt2; g[9] = InvSqrt2; break;
+                case OamdSpeakerLabel.Lrh: g[8] = 1f; break;
+                case OamdSpeakerLabel.Rrh: g[9] = 1f; break;
+                case OamdSpeakerLabel.Lw: g[0] = InvSqrt2; g[2] = InvSqrt2; break;
+                case OamdSpeakerLabel.Rw: g[1] = InvSqrt2; g[3] = InvSqrt2; break;
+                default: g[10] = 1f; break;
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static short Clamp24ToShort(float v24)
         {
@@ -200,8 +320,9 @@ namespace SpatialBridge
         private readonly DecodedAccessUnit _decoded = new DecodedAccessUnit();
         private readonly ChannelRenderState[] _chState = new ChannelRenderState[MaxCh];
         private readonly PendingSubBlock[] _pendingSubBlocks = new PendingSubBlock[OamdTables.MaxObjInfoBlocks];
-        private readonly float[] _gainsMatrix = new float[MaxCh * 8];
+        private readonly float[] _gainsMatrix = new float[MaxCh * 12];
         private readonly short[] _out512Scratch = new short[TrueHdConstants.MaxSamplesPerAu * 8];
+        private readonly short[] _out714Scratch = new short[TrueHdConstants.MaxSamplesPerAu * 12];
         private readonly short[] _bedScratch = new short[TrueHdConstants.MaxSamplesPerAu * 8];
         private readonly SpatialTelemetryState _telemetry;
 
@@ -219,11 +340,13 @@ namespace SpatialBridge
         public int SampleRate { get; private set; } = 48000;
         public int Channels { get; private set; } = 8;
         public bool HasDecodedHeader => _lastChCount > 0;
+        public bool Render714 { get; set; }
         public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
 
-        public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry)
+        public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry, bool render714 = false)
         {
             _telemetry = telemetry;
+            Render714 = render714;
             _telemetry.BedDecoderArch = "managed-truehd";
             for (int i = 0; i < _pendingSubBlocks.Length; i++)
                 _pendingSubBlocks[i] = new PendingSubBlock();
@@ -458,19 +581,34 @@ namespace SpatialBridge
         private void UpdateChannelGainsRow(int ch)
         {
             ref var st = ref _chState[ch];
-            var row = _gainsMatrix.AsSpan(ch * 8, 8);
+            var rowFull = _gainsMatrix.AsSpan(ch * 12, 12);
             if ((!st.Active && st.Gain <= 0f) || st.Gain <= 0f)
             {
-                row.Clear();
+                rowFull.Clear();
                 return;
             }
-            if (st.IsBed)
-                Spatial512PanMath.ComputeOamdBedSpeakerTo512Gains(st.BedLabel, row);
-            else
-                Spatial512PanMath.ComputeDamfTo512Gains(st.X, st.Y, st.Z, st.EnableElevation, row);
+            if (Render714)
+            {
+                if (st.IsBed)
+                    Spatial512PanMath.ComputeOamdBedSpeakerTo714Gains(st.BedLabel, rowFull);
+                else
+                    Spatial512PanMath.ComputeDamfTo714Gains(st.X, st.Y, st.Z, st.EnableElevation, rowFull);
 
-            float gain = st.Gain;
-            for (int k = 0; k < 8; k++) row[k] *= gain;
+                float gain = st.Gain;
+                for (int k = 0; k < 12; k++) rowFull[k] *= gain;
+            }
+            else
+            {
+                var row8 = rowFull.Slice(0, 8);
+                if (st.IsBed)
+                    Spatial512PanMath.ComputeOamdBedSpeakerTo512Gains(st.BedLabel, row8);
+                else
+                    Spatial512PanMath.ComputeDamfTo512Gains(st.X, st.Y, st.Z, st.EnableElevation, row8);
+
+                float gain = st.Gain;
+                for (int k = 0; k < 8; k++) row8[k] *= gain;
+                rowFull.Slice(8, 4).Clear();
+            }
         }
 
         private void AdvanceOamdRamp(int stepSamples, int chCnt)
@@ -529,6 +667,52 @@ namespace SpatialBridge
             AdvanceOamdRamp(nsamp, chCnt);
 
             int[] pcm = _decoded.PcmData;
+            if (Render714)
+            {
+                for (int s = 0; s < nsamp; s++)
+                {
+                    float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f;
+                    float o6 = 0f, o7 = 0f, o8 = 0f, o9 = 0f, o10 = 0f, o11 = 0f;
+                    int sBase = s << 4;
+                    for (int c = 0; c < chCnt; c++)
+                    {
+                        if (_chState[c].Gain <= 0f) continue;
+                        float v = pcm[sBase + c];
+                        if (v == 0f) continue;
+                        int gBase = c * 12;
+                        o0 += v * _gainsMatrix[gBase + 0];
+                        o1 += v * _gainsMatrix[gBase + 1];
+                        o2 += v * _gainsMatrix[gBase + 2];
+                        o3 += v * _gainsMatrix[gBase + 3];
+                        o4 += v * _gainsMatrix[gBase + 4];
+                        o5 += v * _gainsMatrix[gBase + 5];
+                        o6 += v * _gainsMatrix[gBase + 6];
+                        o7 += v * _gainsMatrix[gBase + 7];
+                        o8 += v * _gainsMatrix[gBase + 8];
+                        o9 += v * _gainsMatrix[gBase + 9];
+                        o10 += v * _gainsMatrix[gBase + 10];
+                        o11 += v * _gainsMatrix[gBase + 11];
+                    }
+                    int dst = s * 12;
+                    _out714Scratch[dst + 0] = Spatial512PanMath.Clamp24ToShort(o0);
+                    _out714Scratch[dst + 1] = Spatial512PanMath.Clamp24ToShort(o1);
+                    _out714Scratch[dst + 2] = Spatial512PanMath.Clamp24ToShort(o2);
+                    _out714Scratch[dst + 3] = Spatial512PanMath.Clamp24ToShort(o3);
+                    _out714Scratch[dst + 4] = Spatial512PanMath.Clamp24ToShort(o4);
+                    _out714Scratch[dst + 5] = Spatial512PanMath.Clamp24ToShort(o5);
+                    _out714Scratch[dst + 6] = Spatial512PanMath.Clamp24ToShort(o6);
+                    _out714Scratch[dst + 7] = Spatial512PanMath.Clamp24ToShort(o7);
+                    _out714Scratch[dst + 8] = Spatial512PanMath.Clamp24ToShort(o8);
+                    _out714Scratch[dst + 9] = Spatial512PanMath.Clamp24ToShort(o9);
+                    _out714Scratch[dst + 10] = Spatial512PanMath.Clamp24ToShort(o10);
+                    _out714Scratch[dst + 11] = Spatial512PanMath.Clamp24ToShort(o11);
+                }
+
+                resampler.ReconfigureIfChanged(sr, 12);
+                resampler.PushNative714Shorts(_out714Scratch.AsSpan(0, nsamp * 12), nsamp, onFrame960);
+                return;
+            }
+
             for (int s = 0; s < nsamp; s++)
             {
                 float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f, o6 = 0f, o7 = 0f;
@@ -538,7 +722,7 @@ namespace SpatialBridge
                     if (_chState[c].Gain <= 0f) continue;
                     float v = pcm[sBase + c];
                     if (v == 0f) continue;
-                    int gBase = c * 8;
+                    int gBase = c * 12;
                     o0 += v * _gainsMatrix[gBase + 0];
                     o1 += v * _gainsMatrix[gBase + 1];
                     o2 += v * _gainsMatrix[gBase + 2];
@@ -674,6 +858,7 @@ namespace SpatialBridge
         private readonly int[] _bedFifo24 = new int[8 * 16384];
         private readonly int[][] _bedPlanar = new int[8][];
         private readonly short[] _out512Scratch = new short[4096 * 8];
+        private readonly short[] _out714Scratch = new short[4096 * 12];
         private readonly short[] _fallbackS16Scratch = new short[4096 * 8];
 
         private int _bedFifoFrames;
@@ -697,17 +882,20 @@ namespace SpatialBridge
         public int BedChannels => _bedChannels;
         public int BedSampleRate => _bedSampleRate;
         public bool HasDecodedBed => _bedFrameIndex > 0;
+        public bool Render714 { get; set; }
         public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
         internal bool PhaseDesyncTripped => _phaseDesyncTripped;
 
         public DtsX512Pipeline(
             IAudioFrameDecoder bedDecoder,
             bool enableDtsXObjects,
-            SpatialTelemetryState telemetry)
+            SpatialTelemetryState telemetry,
+            bool render714 = false)
         {
             _bedDecoder = bedDecoder;
             _bedDecoder24 = bedDecoder as IAudioFrameDecoder24;
             _telemetry = telemetry;
+            Render714 = render714;
             _xll = new BareXllChannelSetDecoder { EnableAlternateProfiles = enableDtsXObjects };
             _ring = new XllRingSlot?[RingSize];
             for (int c = 0; c < 8; c++) _bedPlanar[c] = new int[4096];
@@ -1095,79 +1283,158 @@ namespace SpatialBridge
                 }
             }
 
-            // 3. Precompute per-source 5.1.2 pan weights (fixed heights + D0-D4 3D objects)
+            // 3 & 4. Mix unfolded bed + discrete heights/objects into IAMF 7.1.4 (12ch) or legacy 5.1.2 (8ch)
             int srcCount = slot.Metadata.SourceCount;
-            Span<float> srcGains = stackalloc float[XMetadata.MaxSources * 8];
-            srcGains.Clear();
             bool hasObjects = false;
-            for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
-            {
-                ref SourceMetadata sm = ref slot.Metadata.Sources[f];
-                if (!sm.Present) continue;
-                var row = srcGains.Slice(f * 8, 8);
-                if (!sm.IsObject)
-                {
-                    switch (sm.HeightSpeaker)
-                    {
-                        case DtsXHeightSpeaker.TopFrontLeft: row[4] = 1f; break;
-                        case DtsXHeightSpeaker.TopFrontRight: row[5] = 1f; break;
-                        case DtsXHeightSpeaker.TopBackLeft: row[4] = InvSqrt2; break;
-                        case DtsXHeightSpeaker.TopBackRight: row[5] = InvSqrt2; break;
-                    }
-                }
-                else
-                {
-                    hasObjects = true;
-                    Spatial512PanMath.ComputeSphericalTo512Gains(sm.Position.AzimuthDegrees, sm.Position.ElevationDegrees, row);
-                }
-            }
-
-            // 4. Mix unfolded 7.1 or 5.1 bed + discrete heights/objects into IAMF 5.1.2 [FL, FR, SL, SR, TFL, TFR, FC, LFE]
             int[] fl = _bedPlanar[0], fr = _bedPlanar[1], fc = _bedPlanar[2], lfe = _bedPlanar[3];
             int[] bl = _bedPlanar[4], br = _bedPlanar[5];
             int[] sl = bedCh == 8 ? _bedPlanar[6] : _bedPlanar[4];
             int[] sr = bedCh == 8 ? _bedPlanar[7] : _bedPlanar[5];
             bool hasBack = bedCh == 8;
 
-            for (int s = 0; s < nSamples; s++)
+            if (Render714)
             {
-                float o0 = fl[s];
-                float o1 = fr[s];
-                float o2 = hasBack ? (sl[s] + InvSqrt2 * bl[s]) : sl[s];
-                float o3 = hasBack ? (sr[s] + InvSqrt2 * br[s]) : sr[s];
-                float o4 = 0f;
-                float o5 = 0f;
-                float o6 = fc[s];
-                float o7 = lfe[s];
-
+                // Full 12-channel discrete IAMF 7.1.4: [FL,FR,SL,SR,BL,BR,TFL,TFR,TBL,TBR,FC,LFE]
+                Span<float> srcGains = stackalloc float[XMetadata.MaxSources * 12];
+                srcGains.Clear();
                 for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
                 {
-                    float hv = slot.Channels24[f][s];
-                    if (hv == 0f) continue;
-                    int gb = f * 8;
-                    o0 += hv * srcGains[gb + 0];
-                    o1 += hv * srcGains[gb + 1];
-                    o2 += hv * srcGains[gb + 2];
-                    o3 += hv * srcGains[gb + 3];
-                    o4 += hv * srcGains[gb + 4];
-                    o5 += hv * srcGains[gb + 5];
-                    o6 += hv * srcGains[gb + 6];
-                    o7 += hv * srcGains[gb + 7];
+                    ref SourceMetadata sm = ref slot.Metadata.Sources[f];
+                    if (!sm.Present) continue;
+                    var row = srcGains.Slice(f * 12, 12);
+                    if (!sm.IsObject)
+                    {
+                        switch (sm.HeightSpeaker)
+                        {
+                            case DtsXHeightSpeaker.TopFrontLeft: row[6] = 1f; break;
+                            case DtsXHeightSpeaker.TopFrontRight: row[7] = 1f; break;
+                            case DtsXHeightSpeaker.TopBackLeft: row[8] = 1f; break;
+                            case DtsXHeightSpeaker.TopBackRight: row[9] = 1f; break;
+                        }
+                    }
+                    else
+                    {
+                        hasObjects = true;
+                        Spatial512PanMath.ComputeSphericalTo714Gains(sm.Position.AzimuthDegrees, sm.Position.ElevationDegrees, row);
+                    }
                 }
 
-                int d = s * 8;
-                _out512Scratch[d + 0] = Spatial512PanMath.Clamp24ToShort(o0);
-                _out512Scratch[d + 1] = Spatial512PanMath.Clamp24ToShort(o1);
-                _out512Scratch[d + 2] = Spatial512PanMath.Clamp24ToShort(o2);
-                _out512Scratch[d + 3] = Spatial512PanMath.Clamp24ToShort(o3);
-                _out512Scratch[d + 4] = Spatial512PanMath.Clamp24ToShort(o4);
-                _out512Scratch[d + 5] = Spatial512PanMath.Clamp24ToShort(o5);
-                _out512Scratch[d + 6] = Spatial512PanMath.Clamp24ToShort(o6);
-                _out512Scratch[d + 7] = Spatial512PanMath.Clamp24ToShort(o7);
-            }
+                for (int s = 0; s < nSamples; s++)
+                {
+                    float o0 = fl[s];
+                    float o1 = fr[s];
+                    float o2 = sl[s];
+                    float o3 = sr[s];
+                    float o4 = hasBack ? bl[s] : 0f;
+                    float o5 = hasBack ? br[s] : 0f;
+                    float o6 = 0f, o7 = 0f, o8 = 0f, o9 = 0f;
+                    float o10 = fc[s];
+                    float o11 = lfe[s];
 
-            resampler.ReconfigureIfChanged(_bedSampleRate, 8);
-            resampler.PushNative512Shorts(_out512Scratch.AsSpan(0, nSamples * 8), nSamples, onFrame960);
+                    for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
+                    {
+                        float hv = slot.Channels24[f][s];
+                        if (hv == 0f) continue;
+                        int gb = f * 12;
+                        o0 += hv * srcGains[gb + 0];
+                        o1 += hv * srcGains[gb + 1];
+                        o2 += hv * srcGains[gb + 2];
+                        o3 += hv * srcGains[gb + 3];
+                        o4 += hv * srcGains[gb + 4];
+                        o5 += hv * srcGains[gb + 5];
+                        o6 += hv * srcGains[gb + 6];
+                        o7 += hv * srcGains[gb + 7];
+                        o8 += hv * srcGains[gb + 8];
+                        o9 += hv * srcGains[gb + 9];
+                        o10 += hv * srcGains[gb + 10];
+                        o11 += hv * srcGains[gb + 11];
+                    }
+
+                    int d = s * 12;
+                    _out714Scratch[d + 0] = Spatial512PanMath.Clamp24ToShort(o0);
+                    _out714Scratch[d + 1] = Spatial512PanMath.Clamp24ToShort(o1);
+                    _out714Scratch[d + 2] = Spatial512PanMath.Clamp24ToShort(o2);
+                    _out714Scratch[d + 3] = Spatial512PanMath.Clamp24ToShort(o3);
+                    _out714Scratch[d + 4] = Spatial512PanMath.Clamp24ToShort(o4);
+                    _out714Scratch[d + 5] = Spatial512PanMath.Clamp24ToShort(o5);
+                    _out714Scratch[d + 6] = Spatial512PanMath.Clamp24ToShort(o6);
+                    _out714Scratch[d + 7] = Spatial512PanMath.Clamp24ToShort(o7);
+                    _out714Scratch[d + 8] = Spatial512PanMath.Clamp24ToShort(o8);
+                    _out714Scratch[d + 9] = Spatial512PanMath.Clamp24ToShort(o9);
+                    _out714Scratch[d + 10] = Spatial512PanMath.Clamp24ToShort(o10);
+                    _out714Scratch[d + 11] = Spatial512PanMath.Clamp24ToShort(o11);
+                }
+
+                resampler.ReconfigureIfChanged(_bedSampleRate, 12);
+                resampler.PushNative714Shorts(_out714Scratch.AsSpan(0, nSamples * 12), nSamples, onFrame960);
+            }
+            else
+            {
+                // Legacy 5.1.2 [FL, FR, SL, SR, TFL, TFR, FC, LFE]
+                Span<float> srcGains = stackalloc float[XMetadata.MaxSources * 8];
+                srcGains.Clear();
+                for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
+                {
+                    ref SourceMetadata sm = ref slot.Metadata.Sources[f];
+                    if (!sm.Present) continue;
+                    var row = srcGains.Slice(f * 8, 8);
+                    if (!sm.IsObject)
+                    {
+                        switch (sm.HeightSpeaker)
+                        {
+                            case DtsXHeightSpeaker.TopFrontLeft: row[4] = 1f; break;
+                            case DtsXHeightSpeaker.TopFrontRight: row[5] = 1f; break;
+                            case DtsXHeightSpeaker.TopBackLeft: row[4] = InvSqrt2; break;
+                            case DtsXHeightSpeaker.TopBackRight: row[5] = InvSqrt2; break;
+                        }
+                    }
+                    else
+                    {
+                        hasObjects = true;
+                        Spatial512PanMath.ComputeSphericalTo512Gains(sm.Position.AzimuthDegrees, sm.Position.ElevationDegrees, row);
+                    }
+                }
+
+                for (int s = 0; s < nSamples; s++)
+                {
+                    float o0 = fl[s];
+                    float o1 = fr[s];
+                    float o2 = hasBack ? (sl[s] + InvSqrt2 * bl[s]) : sl[s];
+                    float o3 = hasBack ? (sr[s] + InvSqrt2 * br[s]) : sr[s];
+                    float o4 = 0f;
+                    float o5 = 0f;
+                    float o6 = fc[s];
+                    float o7 = lfe[s];
+
+                    for (int f = 0; f < srcCount && f < slot.ChannelCount; f++)
+                    {
+                        float hv = slot.Channels24[f][s];
+                        if (hv == 0f) continue;
+                        int gb = f * 8;
+                        o0 += hv * srcGains[gb + 0];
+                        o1 += hv * srcGains[gb + 1];
+                        o2 += hv * srcGains[gb + 2];
+                        o3 += hv * srcGains[gb + 3];
+                        o4 += hv * srcGains[gb + 4];
+                        o5 += hv * srcGains[gb + 5];
+                        o6 += hv * srcGains[gb + 6];
+                        o7 += hv * srcGains[gb + 7];
+                    }
+
+                    int d = s * 8;
+                    _out512Scratch[d + 0] = Spatial512PanMath.Clamp24ToShort(o0);
+                    _out512Scratch[d + 1] = Spatial512PanMath.Clamp24ToShort(o1);
+                    _out512Scratch[d + 2] = Spatial512PanMath.Clamp24ToShort(o2);
+                    _out512Scratch[d + 3] = Spatial512PanMath.Clamp24ToShort(o3);
+                    _out512Scratch[d + 4] = Spatial512PanMath.Clamp24ToShort(o4);
+                    _out512Scratch[d + 5] = Spatial512PanMath.Clamp24ToShort(o5);
+                    _out512Scratch[d + 6] = Spatial512PanMath.Clamp24ToShort(o6);
+                    _out512Scratch[d + 7] = Spatial512PanMath.Clamp24ToShort(o7);
+                }
+
+                resampler.ReconfigureIfChanged(_bedSampleRate, 8);
+                resampler.PushNative512Shorts(_out512Scratch.AsSpan(0, nSamples * 8), nSamples, onFrame960);
+            }
 
             string mode = (slot.Profile == DtsXProfile.Standard714 && !hasObjects)
                 ? SpatialModes.DtsXXllX714

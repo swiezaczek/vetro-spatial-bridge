@@ -12,6 +12,7 @@ namespace SpatialBridge
     {
         public const int SampleRate = 48000;
         public const int Channels = 8;
+        public const int Channels714 = 12;
         public const int FrameSamples = 960; // 20 ms
         public const double IntroSeconds = 2.0;
 
@@ -38,6 +39,23 @@ namespace SpatialBridge
             new ChannelSlot(7, 5, "TFR", 987.77, 0.70, 1479.98, 0.40, 4, true)
         };
 
+        // IAMF 7.1.4 order: [0]=FL,[1]=FR,[2]=SL,[3]=SR,[4]=BL,[5]=BR,[6]=TFL,[7]=TFR,[8]=TBL,[9]=TBR,[10]=FC,[11]=LFE
+        public static readonly ChannelSlot[] Slots714 =
+        {
+            new ChannelSlot( 0,  0, "FL",   440.00, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 1,  1, "FR",   493.88, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 2, 10, "FC",   523.25, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 3, 11, "LFE",   65.41, 0.85,  130.81, 0.25, 3, false),
+            new ChannelSlot( 4,  2, "SL",   587.33, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 5,  3, "SR",   659.25, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 6,  4, "BL",   698.46, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 7,  5, "BR",   783.99, 1.00,    0.00, 0.00, 3, false),
+            new ChannelSlot( 8,  6, "TFL",  880.00, 0.70, 1318.50, 0.40, 4, true),
+            new ChannelSlot( 9,  7, "TFR",  987.77, 0.70, 1479.98, 0.40, 4, true),
+            new ChannelSlot(10,  8, "TBL", 1046.50, 0.70, 1567.98, 0.40, 4, true),
+            new ChannelSlot(11,  9, "TBR", 1174.66, 0.70, 1760.00, 0.40, 4, true)
+        };
+
         /// <summary>
         /// Fills one 960-sample (20 ms) 8-channel interleaved S16LE buffer at the given global sample offset.
         /// If <paramref name="loop"/> is true, wraps smoothly every <paramref name="totalDurationSec"/>.
@@ -46,16 +64,35 @@ namespace SpatialBridge
             Span<short> pcmOut,
             long globalSampleOffset,
             double totalDurationSec = 18.0,
-            bool loop = false)
-        {
-            if (pcmOut.Length < FrameSamples * Channels)
-                throw new ArgumentException("PCM output buffer must hold at least 960 * 8 shorts.", nameof(pcmOut));
+            bool loop = false) =>
+            FillFrameCore(pcmOut, Channels, Slots, globalSampleOffset, totalDurationSec, loop);
 
-            pcmOut.Slice(0, FrameSamples * Channels).Clear();
+        /// <summary>
+        /// Fills one 960-sample (20 ms) 12-channel interleaved S16LE buffer in IAMF 7.1.4 order.
+        /// </summary>
+        public static void FillFrame714(
+            Span<short> pcmOut,
+            long globalSampleOffset,
+            double totalDurationSec = 26.0,
+            bool loop = false) =>
+            FillFrameCore(pcmOut, Channels714, Slots714, globalSampleOffset, totalDurationSec, loop);
+
+        private static void FillFrameCore(
+            Span<short> pcmOut,
+            int channels,
+            ChannelSlot[] slots,
+            long globalSampleOffset,
+            double totalDurationSec,
+            bool loop)
+        {
+            if (pcmOut.Length < FrameSamples * channels)
+                throw new ArgumentException($"PCM output buffer must hold at least 960 * {channels} shorts.", nameof(pcmOut));
+
+            pcmOut.Slice(0, FrameSamples * channels).Clear();
 
             double effTotal = Math.Max(6.0, totalDurationSec);
             double introSec = Math.Min(IntroSeconds, effTotal * 0.20);
-            double slotSec = (effTotal - introSec) / 8.0;
+            double slotSec = (effTotal - introSec) / slots.Length;
             long cycleSamples = (long)Math.Round(effTotal * SampleRate);
             long introSamples = (long)Math.Round(introSec * SampleRate);
             long slotSamples = Math.Max(4800, (long)Math.Round(slotSec * SampleRate));
@@ -78,7 +115,7 @@ namespace SpatialBridge
                 if (loop && cycleSamples > 0) g %= cycleSamples;
                 if (g < 0 || g >= cycleSamples) continue;
 
-                int baseIdx = f * Channels;
+                int baseIdx = f * channels;
 
                 if (g < introSamples)
                 {
@@ -101,12 +138,12 @@ namespace SpatialBridge
 
                 long afterIntro = g - introSamples;
                 int slotIdx = (int)(afterIntro / slotSamples);
-                if (slotIdx < 0 || slotIdx >= Slots.Length) continue;
+                if (slotIdx < 0 || slotIdx >= slots.Length) continue;
 
                 long inSlot = afterIntro - (slotIdx * slotSamples);
                 if (inSlot < startOff || inSlot >= endOff) continue;
 
-                var slot = Slots[slotIdx];
+                var slot = slots[slotIdx];
                 double periodS = usableS / slot.Pulses;
                 double onS = periodS * 0.65;
                 int rampN = Math.Min((int)(0.012 * SampleRate), Math.Max(48, (int)(onS * SampleRate) / 4));

@@ -31,8 +31,9 @@ namespace SpatialBridge
         public string ShmPath { get; set; } = SpatialShmProtocol.DefaultShmPath;
         public string EncoderBackend { get; set; } = "";
         public int BitrateKbps { get; set; }
+        public string LayoutMode { get; set; } = "auto-714";
         public string UpmixMode { get; set; } = "diffuse-height";
-        public string Plain71Mode { get; set; } = "diffuse-height";
+        public string Plain71Mode { get; set; } = "native-710-iamf";
         public string InCodec { get; set; } = "pcm-s16le";
         public string SpatialMode { get; set; } = SpatialModes.BedUpmix;
         public string? SpatialDetail { get; set; }
@@ -65,10 +66,12 @@ namespace SpatialBridge
 
         private readonly IOpus512Encoder _encoder;
         private readonly bool _ownsEncoder;
+        private readonly string _layoutMode;
+        private readonly bool _auto714;
         private readonly string _upmixMode;
         private readonly string _plain71Mode;
         private readonly string _effective512Upmix;
-        private readonly bool _optInNative710;
+        private readonly bool _wantNative710;
         private readonly bool _enableDtsXObjects;
         private readonly bool _allowFfmpegCli;
         private readonly Func<int, int, IAudioFrameDecoder>? _dtsBedDecoderFactory;
@@ -78,8 +81,10 @@ namespace SpatialBridge
         private readonly int _bitrateKbps;
         private readonly byte[] _iacbBytes;
         private readonly byte[] _iacbBytes710;
+        private readonly byte[] _iacbBytes714;
         private readonly byte[] _descriptorObus512;
         private readonly byte[] _descriptorObus710;
+        private readonly byte[] _descriptorObus714;
         private readonly SourceRemuxer.PcmTo512FrameAccumulator _accum;
         private readonly SpatialTelemetryState _spatialTelemetry = new SpatialTelemetryState();
         private readonly byte[] _dtsRxBuf = new byte[128 * 1024];
@@ -117,20 +122,23 @@ namespace SpatialBridge
             int bitrateKbps,
             string upmixMode,
             bool ownsEncoder = false,
-            string plain71Mode = "diffuse-height",
+            string plain71Mode = "native-710-iamf",
             bool enableDtsXObjects = false,
             bool allowFfmpegCli = false,
             Func<int, int, IAudioFrameDecoder>? dtsBedDecoderFactory = null,
             AlsaWatermarkManager? watermarkManager = null,
             long watermarkIdleReleaseMs = DefaultWatermarkIdleReleaseMs,
-            Func<long>? clockMs = null)
+            Func<long>? clockMs = null,
+            string layoutMode = "auto-714")
         {
             _encoder = encoder ?? throw new ArgumentNullException(nameof(encoder));
             _ownsEncoder = ownsEncoder;
             _bitrateKbps = Math.Clamp(bitrateKbps, 192, 1024);
+            _layoutMode = RemuxOptions.NormalizeLayoutMode(layoutMode);
+            _auto714 = _layoutMode == "auto-714";
             _upmixMode = RemuxOptions.NormalizeUpmixMode(upmixMode);
             _plain71Mode = RemuxOptions.NormalizePlain71Mode(plain71Mode);
-            _optInNative710 = _plain71Mode == "native-710-iamf";
+            _wantNative710 = _plain71Mode == "native-710-iamf";
             _effective512Upmix = (_plain71Mode == "purist-510" && (_upmixMode == "diffuse-height" || _upmixMode == "purist-510"))
                 ? "purist-510"
                 : (_upmixMode == "native-710-iamf" ? "diffuse-height" : _upmixMode);
@@ -144,16 +152,20 @@ namespace SpatialBridge
             ushort preSkip = (ushort)Math.Max(0, encoder.PreSkipSamples);
             _iacbBytes = Iamf512Builder.BuildIacbPayload(preSkip);
             _iacbBytes710 = Iamf512Builder.BuildIacbPayload710(preSkip);
+            _iacbBytes714 = Iamf512Builder.BuildIacbPayload714(preSkip);
             _descriptorObus512 = Iamf512Builder.BuildDualLayout512DescriptorObus(preSkip);
             _descriptorObus710 = Iamf512Builder.BuildDualLayout710DescriptorObus(preSkip);
-            _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _optInNative710 ? "native-710-iamf" : _effective512Upmix);
+            _descriptorObus714 = Iamf512Builder.BuildDualLayout714DescriptorObus(preSkip);
+            _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _effective512Upmix);
             _onEsFormatReady = HandleEsFormatReady;
         }
 
         public byte[] IacbBytes => (byte[])_iacbBytes.Clone();
         public byte[] IacbBytes710 => (byte[])_iacbBytes710.Clone();
+        public byte[] IacbBytes714 => (byte[])_iacbBytes714.Clone();
         public byte[] DescriptorObusBytes => (byte[])_descriptorObus512.Clone();
         public byte[] DescriptorObus710Bytes => (byte[])_descriptorObus710.Clone();
+        public byte[] DescriptorObus714Bytes => (byte[])_descriptorObus714.Clone();
         public bool IsRunning => _running;
         public SpatialTelemetryState SpatialTelemetry => _spatialTelemetry;
         public Iamf512Builder.IamfLayoutKind ActiveIamfLayout => _activeLayout;
@@ -191,12 +203,13 @@ namespace SpatialBridge
                 ShmPath = reg?.Path ?? SpatialShmProtocol.DefaultShmPath,
                 EncoderBackend = _encoder.BackendName,
                 BitrateKbps = _bitrateKbps,
+                LayoutMode = _layoutMode,
                 UpmixMode = _upmixMode,
                 Plain71Mode = _plain71Mode,
                 InCodec = SpatialShmProtocol.CodecCodeToName(_curCodec),
                 SpatialMode = _spatialTelemetry.ActiveMode,
                 SpatialDetail = _spatialTelemetry.Detail,
-                ActiveIamfLayout = _activeLayout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0" : "5.1.2",
+                ActiveIamfLayout = Iamf512Builder.LayoutToString(_activeLayout),
                 AlsaWatermarkState = _watermarkManager.StateLabel,
                 PreSkipSamples = _encoder.PreSkipSamples,
                 StreamGen = _lastStreamGen,
@@ -254,26 +267,38 @@ namespace SpatialBridge
             return true;
         }
 
-        private void SyncLayoutAndWatermark(bool useNative710)
+        private void SyncLayoutAndWatermark(Iamf512Builder.IamfLayoutKind targetLayout)
         {
-            _activeLayout = useNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512;
-            _spatialTelemetry.SetLayout(useNative710 ? "7.1.0" : "5.1.2");
-            _accum.SetUpmixMode(useNative710 ? "native-710-iamf" : _effective512Upmix);
-            if (_optInNative710)
+            _activeLayout = targetLayout;
+            _spatialTelemetry.SetLayout(Iamf512Builder.LayoutToString(targetLayout));
+            bool is714 = targetLayout == Iamf512Builder.IamfLayoutKind.Layout714;
+            bool is710 = targetLayout == Iamf512Builder.IamfLayoutKind.Layout710;
+            _accum.SetOutput714(is714);
+            if (!is714)
+                _accum.SetUpmixMode(is710 ? "native-710-iamf" : _effective512Upmix);
+
+            if (is710)
             {
-                int desiredWm = useNative710 ? 0 : 1;
                 var lease = Volatile.Read(ref _wmLease);
                 if (lease == null)
                 {
                     if (!_suppressNewWatermarkLease)
                     {
                         Volatile.Write(ref _lastRequestActivityMs, _clockMs());
-                        Volatile.Write(ref _wmLease, _watermarkManager.AcquireLease(desiredWm));
+                        Volatile.Write(ref _wmLease, _watermarkManager.AcquireLease(0));
                     }
                 }
                 else
                 {
-                    _watermarkManager.UpdateLeaseValue(lease, desiredWm);
+                    _watermarkManager.UpdateLeaseValue(lease, 0);
+                }
+            }
+            else
+            {
+                var lease = Volatile.Read(ref _wmLease);
+                if (lease != null)
+                {
+                    _watermarkManager.UpdateLeaseValue(lease, 1);
                 }
             }
         }
@@ -290,8 +315,16 @@ namespace SpatialBridge
                 || _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd
                 || _spatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714
                 || _spatialTelemetry.ActiveMode == SpatialModes.DtsXMdaObj;
-            bool use710 = !eff3d && _optInNative710 && ch == 8;
-            SyncLayoutAndWatermark(use710);
+
+            Iamf512Builder.IamfLayoutKind target;
+            if (eff3d)
+                target = _auto714 ? Iamf512Builder.IamfLayoutKind.Layout714 : Iamf512Builder.IamfLayoutKind.Layout512;
+            else if (_wantNative710 && ch == 8 && _watermarkManager.ProbeControlAvailable())
+                target = Iamf512Builder.IamfLayoutKind.Layout710;
+            else
+                target = Iamf512Builder.IamfLayoutKind.Layout512;
+
+            SyncLayoutAndWatermark(target);
         }
 
         /// <summary>
@@ -361,15 +394,19 @@ namespace SpatialBridge
             {
                 byte* shmPtr = shmBase;
 
-                void EmitEncodedFrame(ReadOnlySpan<short> pcm8)
+                void EmitEncodedFrame(ReadOnlySpan<short> pcm)
                 {
                     if (respCount >= SpatialShmProtocol.MAX_RESP_RECORDS) return;
-                    byte[][] subs = _encoder.EncodeFrame512(pcm8);
-                    byte[] descObus = _activeLayout == Iamf512Builder.IamfLayoutKind.Layout710
-                        ? _descriptorObus710
-                        : _descriptorObus512;
+                    bool is714 = _activeLayout == Iamf512Builder.IamfLayoutKind.Layout714
+                        && pcm.Length >= ChannelId512Generator.FrameSamples * Iamf512Builder.Channels714;
+                    byte[][] subs = is714 ? _encoder.EncodeFrame714(pcm) : _encoder.EncodeFrame512(pcm);
+                    byte[] descObus = is714
+                        ? _descriptorObus714
+                        : (_activeLayout == Iamf512Builder.IamfLayoutKind.Layout710
+                            ? _descriptorObus710
+                            : _descriptorObus512);
                     // S95H AE DSP wraps each sdp_compress_feed write() in its own PES packet and requires
-                    // raw IAMF Descriptor OBUs at the head of EVERY Temporal Unit (126 B for 5.1.2, 113 B for 7.1.0).
+                    // raw IAMF Descriptor OBUs at the head of EVERY Temporal Unit (119 B for 7.1.4, 126 B for 5.1.2, 113 B for 7.1.0).
                     byte[] tu = Iamf512Builder.PackTemporalUnitForElementaryStream(
                         subs,
                         descObus,
@@ -392,7 +429,7 @@ namespace SpatialBridge
                     if (_logFirstTu)
                     {
                         _logFirstTu = false;
-                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} codec={SpatialShmProtocol.CodecCodeToName(_curCodec)} layout={(_activeLayout == Iamf512Builder.IamfLayoutKind.Layout710 ? "7.1.0" : "5.1.2")} spatialMode={_spatialTelemetry.ActiveMode} desc={descObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
+                        HelperLogger.Info($"sidecar first IAMF ES TU streamGen={_lastStreamGen} flushGen={_lastFlushGen} codec={SpatialShmProtocol.CodecCodeToName(_curCodec)} layout={Iamf512Builder.LayoutToString(_activeLayout)} spatialMode={_spatialTelemetry.ActiveMode} desc={descObus.Length}B tuBytes={tu.Length} ptsNs={_nextOutPtsNs}");
                     }
 
                     respOffset += SpatialShmProtocol.REC_HDR_SIZE + alignedPayload;
@@ -416,7 +453,7 @@ namespace SpatialBridge
                             }
                             if (_trueHdPipeline == null)
                             {
-                                _trueHdPipeline = new TrueHdOamd512Pipeline(_spatialTelemetry)
+                                _trueHdPipeline = new TrueHdOamd512Pipeline(_spatialTelemetry, render714: _auto714)
                                 {
                                     OnBeforeEmitPcm = _onEsFormatReady
                                 };
@@ -466,7 +503,7 @@ namespace SpatialBridge
                                     IAudioFrameDecoder bedDec = _dtsBedDecoderFactory != null
                                         ? _dtsBedDecoderFactory((int)inCh, (int)inRate)
                                         : AudioDecoderFactory.CreateForDtsBed((int)inCh, (int)inRate, null, _allowFfmpegCli);
-                                    _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry)
+                                    _dtsPipeline = new DtsX512Pipeline(bedDec, _enableDtsXObjects, _spatialTelemetry, render714: _auto714)
                                     {
                                         OnBeforeEmitPcm = _onEsFormatReady
                                     };
@@ -509,11 +546,11 @@ namespace SpatialBridge
                         // Phase 2b fallback: S16LE interleaved PCM slices
                         int frameStride = (int)inCh * 2;
                         int frames = frameStride > 0 ? safeBytes / frameStride : 0;
-                        bool use710 = _optInNative710 && inCh == 8;
+                        bool canNative710 = _wantNative710 && inCh == 8 && _watermarkManager.ProbeControlAvailable();
 
                         if (frames > 0)
                         {
-                            SyncLayoutAndWatermark(use710);
+                            SyncLayoutAndWatermark(canNative710 ? Iamf512Builder.IamfLayoutKind.Layout710 : Iamf512Builder.IamfLayoutKind.Layout512);
                             ReadOnlySpan<byte> pcmBytes = new ReadOnlySpan<byte>(shmPtr + SpatialShmProtocol.OFF_REQ_BUF, frames * frameStride);
                             _accum.PushInterleavedBytes(pcmBytes, frames, 16, false, EmitEncodedFrame);
                             framesInThisReq = frames;
@@ -570,7 +607,7 @@ namespace SpatialBridge
                 Priority = ThreadPriority.AboveNormal
             };
             _workerThread.Start();
-            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps upmix={_upmixMode} plain71={_plain71Mode} iacb512={_iacbBytes.Length}B iacb710={_iacbBytes710.Length}B");
+            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps layout={_layoutMode} upmix={_upmixMode} plain71={_plain71Mode} iacb512={_iacbBytes.Length}B iacb710={_iacbBytes710.Length}B iacb714={_iacbBytes714.Length}B");
         }
 
         internal bool PollWorkerStep(Span<byte> shm, ref uint lastSeenSeq)

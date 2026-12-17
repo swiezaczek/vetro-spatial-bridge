@@ -8,7 +8,7 @@ function renderPage(version) {
         '<meta charset="utf-8">\n' +
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n' +
         '<meta name="color-scheme" content="light dark">\n' +
-        '<title>Spatial Audio Bridge (5.1.2 IAMF)</title>\n' +
+        '<title>Spatial Audio Bridge (7.1.4 / 7.1.0 / 5.1.2 IAMF)</title>\n' +
         '<style>\n' +
         ':root{--bg:#0b1118;--card:#131c27;--border:#233245;--text:#e6edf5;--muted:#8fa2b8;--accent:#06b6d4;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}\n' +
         '@media (prefers-color-scheme:light){:root{--bg:#f4f6f9;--card:#ffffff;--border:#d8e0ea;--text:#131b24;--muted:#586b82;--accent:#0891b2;--ok:#15803d;--warn:#b45309;--err:#dc2626}}\n' +
@@ -37,8 +37,8 @@ function renderPage(version) {
         '</style>\n' +
         '</head>\n' +
         '<body>\n' +
-        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 + Phase 2c · 5.1.2 / 7.1.0 IAMF_OPUS</span></h1>\n' +
-        '<p class="sub">100% RAM-only Eclipsa/IAMF bridge for Samsung Tizen 9+ eARC. Phase 1.5 on-demand fMP4 proxy (:47622, 0 MB idle) + Phase 2c System-Wide Arch C2 (3 MMF / 0 FFmpeg COW + /dev/shm .NET TrueHD Atmos OAMD &amp; DTS:X XLL-X sidecar) + psychoacoustic 7.1 DSP (V5b/V5a) &amp; opt-in reversible IAMF 7.1.0 (V1+V9).</p>\n' +
+        '<h1>Spatial Audio Bridge <span class="hint">v' + safeVer + ' · Phase 1.5 + Phase 2c · 7.1.4 / 7.1.0 / 5.1.2 IAMF_OPUS</span></h1>\n' +
+        '<p class="sub">100% RAM-only Eclipsa/IAMF bridge for Samsung Tizen 9+ eARC. Phase 1.5 on-demand fMP4 proxy (:47622, 0 MB idle) + Phase 2c System-Wide Arch C2 (3 MMF / 0 FFmpeg COW + /dev/shm .NET TrueHD Atmos OAMD &amp; DTS:X XLL-X 7.1.4 sidecar) + live-verified discrete IAMF 7.1.0 (V1+V9) &amp; psychoacoustic V5b/V5a fallback.</p>\n' +
         '<div id="warnOpus" class="banner" role="alert">System /usr/lib/libopus.so.0 not detected during preflight. Live IAMF Opus encoding requires system libopus.so.0 (present on Samsung S95H / Tizen 9+ Eclipsa models).</div>\n' +
         '<div class="grid">\n' +
         '  <div class="card">\n' +
@@ -67,7 +67,8 @@ function renderPage(version) {
         '    <div class="row"><div><div class="lbl">Helper Idle Auto-Exit (sec)</div><div class="hint">Helper terminates completely after N idle seconds (0 MB RAM / 0% CPU)</div></div><input type="number" tabindex="0" id="cfgIdle" min="5" max="120" step="5"></div>\n' +
         '    <div class="row"><div><div class="lbl">Include Minimal H.264 Video in Test Stream</div><div class="hint">Recommended ON for Samsung AVPlay / PlusPlayer compatibility</div></div><input type="checkbox" tabindex="0" id="cfgVideo"></div>\n' +
         '    <div class="row"><div><div class="lbl">5.1.2 Test Clip Duration (sec)</div><div class="hint">Default 18 s (2 s intro chime + 8 x 2 s FL/FR/FC/LFE/SL/SR/TFL/TFR)</div></div><input type="number" tabindex="0" id="cfgDur" min="6" max="60" step="2"></div>\n' +
-        '    <div class="row"><div><div class="lbl">Plain 7.1 Handling Mode (DTS-HD MA / TrueHD 7.1)</div><div class="hint">How non-Atmos/non-DTS:X 7.1 tracks play. Diffuse-Height (V5b) &amp; Purist 5.1.0 (V5a) use 0-GC Hilbert 90&deg; DSP with zero ALSA writes; Native IAMF 7.1.0 (V1+V9) is opt-in and reversibly sets ALSA Card 0 watermark=0 (always restored on stop/exit).</div></div><select tabindex="0" id="cfgPlain71"><option value="diffuse-height">Diffuse-Height V5b (Default: Active-Matrix + Velvet + Hilbert 90&deg;)</option><option value="purist-510">Purist 5.1.0 V5a (Hilbert 90&deg; Fold + 0.0 Height Silence)</option><option value="native-710-iamf">Native IAMF 7.1.0 + ALSA WM=0 (Opt-In V1+V9, Reversible 0-kmod)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">IAMF Output Layout Mode</div><div class="hint">Auto 7.1.4 (Default, live-verified on S95H + HW-Q995GH): full discrete 7.1.4 Opus (TFL/TFR/TBL/TBR + 7.1 bed) for TrueHD Atmos OAMD &amp; DTS:X 3D; plain 7.1 follows Plain 7.1 Mode below. Legacy 5.1.2 preserved for compatibility.</div></div><select tabindex="0" id="cfgLayoutMode"><option value="auto-714">Auto 7.1.4 / 7.1.0 (Default: Full 4-Height 7.1.4 Opus for Atmos/DTS:X)</option><option value="dual-512-stereo">Legacy 5.1.2 + Stereo (dual-512-stereo compatibility)</option></select></div>\n' +
+        '    <div class="row"><div><div class="lbl">Plain 7.1 Handling Mode (DTS-HD MA / TrueHD 7.1)</div><div class="hint">Default: Native IAMF 7.1.0 + ALSA WM=0 (V1+V9, live-verified 100% discrete 7.1 on S95H + Q995GH, always restored on EOS/idle/stop; auto-falls back to Diffuse-Height V5b if ALSA control is absent). V5b &amp; V5a use 0-GC Hilbert 90&deg; DSP with zero ALSA writes.</div></div><select tabindex="0" id="cfgPlain71"><option value="native-710-iamf">Native IAMF 7.1.0 + ALSA WM=0 (Default V1+V9, Reversible 0-kmod + V5b Fallback)</option><option value="diffuse-height">Diffuse-Height V5b (0 ALSA writes: Active-Matrix + Velvet + Hilbert 90&deg;)</option><option value="purist-510">Purist 5.1.0 V5a (0 ALSA writes: Hilbert 90&deg; Fold + 0.0 Height Silence)</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">7.1 / 5.1 Bed Upmix DSP Mode</div><div class="hint">Default: Diffuse-Height (V5b). Legacy modes preserved for compatibility &mdash; Direct is NOT recommended for 7.1 tracks (maps BL/BR directly into TFL/TFR heights).</div></div><select tabindex="0" id="cfgUpmix"><option value="diffuse-height">Diffuse-Height V5b (Default: Active-Matrix + Velvet Decorrelator + Hilbert 90&deg;)</option><option value="purist-510">Purist 5.1.0 V5a (Hilbert 90&deg; BL/BR-&gt;SL/SR + 0.0 Ceiling Silence)</option><option value="elevate-surrounds">Elevate Surrounds (Legacy HPF Ambient -&gt; TFL/TFR)</option><option value="rear-to-height">Rear-to-Height 1:1 (Legacy: 7.1 BL/BR -&gt; TFL/TFR)</option><option value="direct">Direct (Compatibility Only &mdash; NOT recommended for 7.1: BL/BR -&gt; heights)</option></select></div>\n' +
         '    <div class="row"><div><div class="lbl">Experimental DTS:X D0-D4 Object Profiles <span class="chip warn">Opt-In</span></div><div class="hint">Standard DTS:X 7.1.4 (0x02000850) is always active. Enable opt-in D0/D1/D3/D4 dynamic 3D objects (0xF14000D0..D4, LGPL-2.1 VetroDcaXll.dll)</div></div><input type="checkbox" tabindex="0" id="cfgDtsXObjects"></div>\n' +
         '    <div class="actions"><button type="button" tabindex="0" id="btnSave" class="primary">Apply Settings</button></div>\n' +
@@ -151,9 +152,10 @@ function renderPage(version) {
         '    if (!raw){ $("urlMovieBuilt").textContent = "-"; return; }\n' +
         '    var host = lastLanIp || "127.0.0.1";\n' +
         '    var startSec = parseInt($("movieStart").value, 10) || 0;\n' +
+        '    var layoutMode = ($("cfgLayoutMode") && $("cfgLayoutMode").value) || "auto-714";\n' +
         '    var upmix = $("cfgUpmix").value || "diffuse-height";\n' +
-        '    var plain71 = ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height";\n' +
-        '    var u = "http://" + host + ":" + lastPort + "/stream.mp4?url=" + encodeURIComponent(raw) + "&upmix=" + encodeURIComponent(upmix) + "&plain71=" + encodeURIComponent(plain71);\n' +
+        '    var plain71 = ($("cfgPlain71") && $("cfgPlain71").value) || "native-710-iamf";\n' +
+        '    var u = "http://" + host + ":" + lastPort + "/stream.mp4?url=" + encodeURIComponent(raw) + "&layoutMode=" + encodeURIComponent(layoutMode) + "&upmix=" + encodeURIComponent(upmix) + "&plain71=" + encodeURIComponent(plain71);\n' +
         '    if ($("cfgDtsXObjects") && $("cfgDtsXObjects").checked) u += "&dtsxObjects=1";\n' +
         '    if (startSec > 0) u += "&start=" + String(startSec);\n' +
         '    $("urlMovieBuilt").textContent = u;\n' +
@@ -224,8 +226,9 @@ function renderPage(version) {
         '    $("cfgIdle").value = cfg.idleTimeoutSec != null ? cfg.idleTimeoutSec : 15;\n' +
         '    $("cfgVideo").checked = cfg.includeTestVideo !== false;\n' +
         '    $("cfgDur").value = cfg.testDurationSec != null ? cfg.testDurationSec : 18;\n' +
+        '    if ($("cfgLayoutMode")) $("cfgLayoutMode").value = cfg.layoutMode || "auto-714";\n' +
         '    $("cfgUpmix").value = cfg.upmixMode || "diffuse-height";\n' +
-        '    if ($("cfgPlain71")) $("cfgPlain71").value = cfg.plain71Mode || "diffuse-height";\n' +
+        '    if ($("cfgPlain71")) $("cfgPlain71").value = cfg.plain71Mode || "native-710-iamf";\n' +
         '    if ($("cfgDtsXObjects")) $("cfgDtsXObjects").checked = Boolean(cfg.enableDtsXObjects);\n' +
         '    $("cfgSwPp").checked = cfg.systemWidePpWhitelist !== false;\n' +
         '    $("cfgSwAll").checked = Boolean(cfg.systemWideAllSw);\n' +
@@ -278,8 +281,9 @@ function renderPage(version) {
         '      idleTimeoutSec: Number($("cfgIdle").value || 15),\n' +
         '      includeTestVideo: $("cfgVideo").checked,\n' +
         '      testDurationSec: Number($("cfgDur").value || 18),\n' +
+        '      layoutMode: ($("cfgLayoutMode") && $("cfgLayoutMode").value) || "auto-714",\n' +
         '      upmixMode: $("cfgUpmix").value,\n' +
-        '      plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height",\n' +
+        '      plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "native-710-iamf",\n' +
         '      enableDtsXObjects: Boolean($("cfgDtsXObjects") && $("cfgDtsXObjects").checked),\n' +
         '      systemWidePpWhitelist: $("cfgSwPp").checked,\n' +
         '      systemWideAllSw: $("cfgSwAll").checked,\n' +
@@ -335,7 +339,7 @@ function renderPage(version) {
         '  });\n' +
         '  bindAction($("btnSwEnable"), function(){\n' +
         '    setMsg("Enabling System-Wide Eclipsa Audio...");\n' +
-        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "phase2c", plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "diffuse-height", upmixMode: ($("cfgUpmix") && $("cfgUpmix").value) || "diffuse-height", enableDtsXObjects: Boolean($("cfgDtsXObjects") && $("cfgDtsXObjects").checked) }).then(function(st){\n' +
+        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "phase2c", layoutMode: ($("cfgLayoutMode") && $("cfgLayoutMode").value) || "auto-714", plain71Mode: ($("cfgPlain71") && $("cfgPlain71").value) || "native-710-iamf", upmixMode: ($("cfgUpmix") && $("cfgUpmix").value) || "diffuse-height", enableDtsXObjects: Boolean($("cfgDtsXObjects") && $("cfgDtsXObjects").checked) }).then(function(st){\n' +
         '      renderStatus(st);\n' +
         '      $("diagOut").textContent = JSON.stringify(st.systemWideState || st, null, 2);\n' +
         '      setMsg("System-Wide Eclipsa Audio ENABLED.");\n' +
@@ -351,6 +355,7 @@ function renderPage(version) {
         '  $("movieUrl").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("movieStart").addEventListener("input", updateBuiltMovieUrl);\n' +
         '  $("cfgUpmix").addEventListener("change", updateBuiltMovieUrl);\n' +
+        '  if ($("cfgLayoutMode")) $("cfgLayoutMode").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  if ($("cfgPlain71")) $("cfgPlain71").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  if ($("cfgDtsXObjects")) $("cfgDtsXObjects").addEventListener("change", updateBuiltMovieUrl);\n' +
         '  loadStatus();\n' +

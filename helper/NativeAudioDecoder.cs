@@ -59,12 +59,15 @@ namespace SpatialBridge
             if (canonicalCodec == "truehd" || canonicalCodec == "mlp")
             {
                 // TrueHD major sync word: 0xF8 0x72 0x6F 0xBA (full packet scan, no 4096 B cap)
+                // Byte +16 = (substreams:4 << 4) | (extended_substream_info:4); byte +17 = substream_info (non-zero on plain 5.1/7.1!).
+                // Dolby Atmos carries a 4th substream (substreams >= 4) and/or non-zero extended_substream_info.
                 int idx = Find4(packet, 0xF8, 0x72, 0x6F, 0xBA);
-                if (idx >= 0 && idx + 18 < packet.Length)
+                if (idx >= 0 && idx + 16 < packet.Length)
                 {
-                    // Extended substream flags / 4-substream Atmos indicator (byte at +16/+17)
-                    byte extSub = packet[idx + 16];
-                    if ((extSub & 0x01) != 0 || ((packet[idx + 17] >> 4) & 0x0F) >= 3)
+                    byte b16 = packet[idx + 16];
+                    int substreams = (b16 >> 4) & 0x0F;
+                    int extSubInfo = b16 & 0x0F;
+                    if (substreams >= 4 || extSubInfo != 0)
                         atmos = true;
                 }
             }

@@ -55,6 +55,8 @@ namespace SpatialBridge.Tests
             Run("V6 Phase 2c (Arch C2): 3 MMF/0 FFmpeg @0x0c5e50, slimmed cave, TrueHD Atmos OAMD & DTS:X 7.1.4 & Plain 7.1 sidecar unification", Dts71Phase2cTests.TestV6Phase2cArchC2AndSidecarUnification);
             Run("V9 Sidecar WM Lifecycle: EOS (FLAG_FLUSH_DRAIN) restore, 3s idle-after-stop restore & seamless PCM/DTS resume re-acquisition", Dts71Phase2cTests.TestSidecarWatermarkEosAndIdleLifecycle);
             Run("V5a/V5b Accumulator Safety: mixed block-DSP / native-512 transitions (F0->F1, fallback) & Atmos/DTS:X EOS Flush", Dts71Phase2cTests.TestAccumulatorMixedNative512AndBlockDspTransitions);
+            Run("Full 7.1.4 IAMF Opus: 03a verbatim OBUs, FFmpeg 9.0.1 -f iamf decode, discrete 4-height TFL/TFR/TBL/TBR & 0 B GC", Dts71Phase2cTests.TestFull714IamfAndDiscreteFourHeightsZeroGc);
+            Run("Default plain71Mode=native-710-iamf ALSA-unavailable fallback -> V5b diffuse-height (0 ALSA writes) & layoutMode compat", Dts71Phase2cTests.TestAlsaUnavailableFallbackAndLayoutModeCompat);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
@@ -1507,6 +1509,16 @@ namespace SpatialBridge.Tests
             public string BackendName => "offline-rfc6716-640k-stub";
             public byte[][] EncodeFrame512(ReadOnlySpan<short> interleaved512) => new[]
             {
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])MonoPkt.Clone(),
+                (byte[])MonoPkt.Clone()
+            };
+            public byte[][] EncodeFrame714(ReadOnlySpan<short> interleaved714) => new[]
+            {
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
                 (byte[])StereoPkt.Clone(),
                 (byte[])StereoPkt.Clone(),
                 (byte[])StereoPkt.Clone(),

@@ -270,6 +270,7 @@ namespace SpatialBridge
 
         private int? _originalValue;
         private int? _currentValue;
+        private bool? _controlAvailable;
         private bool _modified;
         private int _writeCount;
         private int _restoreCount;
@@ -282,11 +283,42 @@ namespace SpatialBridge
 
         public int? OriginalValue { get { lock (_sync) return _originalValue; } }
         public int? CurrentValue { get { lock (_sync) return _currentValue; } }
+        public bool? ControlAvailable { get { lock (_sync) return _controlAvailable; } }
         public bool IsModified { get { lock (_sync) return _modified; } }
         public int WriteCount { get { lock (_sync) return _writeCount; } }
         public int RestoreCount { get { lock (_sync) return _restoreCount; } }
         public string? LastError { get { lock (_sync) return _lastError; } }
         public int ActiveLeaseCount { get { lock (_sync) return _activeLeases.Count; } }
+
+        /// <summary>
+        /// 100% read-only availability probe for ALSA Card 0 "iamf watermark enable" (0 writes).
+        /// Used to cleanly fall back from native-710-iamf (V1+V9) to diffuse-height (V5b) on TVs
+        /// that do not expose this S95H kernel control.
+        /// </summary>
+        public bool ProbeControlAvailable()
+        {
+            lock (_sync)
+            {
+                if (_controlAvailable.HasValue)
+                    return _controlAvailable.Value;
+                if (_originalValue.HasValue)
+                {
+                    _controlAvailable = true;
+                    return true;
+                }
+                if (_backend.TryReadInt(ControlName, out int orig, out string? readErr))
+                {
+                    _originalValue = orig;
+                    _currentValue = orig;
+                    _controlAvailable = true;
+                    _lastError = null;
+                    return true;
+                }
+                _controlAvailable = false;
+                _lastError = readErr ?? "control-not-found";
+                return false;
+            }
+        }
 
         public string StateLabel
         {
@@ -310,6 +342,7 @@ namespace SpatialBridge
                 return new
                 {
                     control = ControlName,
+                    available = _controlAvailable,
                     state = StateLabel,
                     originalValue = _originalValue,
                     currentValue = _currentValue,
@@ -395,12 +428,14 @@ namespace SpatialBridge
             {
                 if (!_backend.TryReadInt(ControlName, out int orig, out string? readErr))
                 {
+                    _controlAvailable = false;
                     _lastError = readErr ?? "read-failed";
                     HelperLogger.Warn($"ALSA '{ControlName}' read skipped/unavailable ({_lastError})");
                     return;
                 }
                 _originalValue = orig;
                 _currentValue = orig;
+                _controlAvailable = true;
             }
 
             if (_currentValue == effective)

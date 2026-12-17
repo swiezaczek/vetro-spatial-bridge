@@ -13,26 +13,48 @@ namespace SpatialBridge
         public const int SampleRate = 48000;
         public const int SamplesPerFrame = 960; // 20 ms
         public const int SubstreamCount = 5;
-        public const int CoupledSubstreamCount = 3; // FL+FR, SL+SR, TFL+TFR; mono: FC, LFE
+        public const int CoupledSubstreamCount = 3; // FL+FR, SL+SR, TFL+TFR (or BL+BR); mono: FC, LFE
+        public const int Channels714 = 12;
+        public const int SubstreamCount714 = 7;
+        public const int CoupledSubstreamCount714 = 5; // FL+FR, SL+SR, BL+BR, TFL+TFR, TBL+TBR; mono: FC, LFE
 
         public const byte ObuCodecConfig = 0;
         public const byte ObuAudioElement = 1;
         public const byte ObuMixPresentation = 2;
         public const byte ObuTemporalDelimiter = 4;
-        public const byte ObuAudioFrameBase = 6; // ID0..ID4 -> OBU types 6..10 (headers 0x30, 0x38, 0x40, 0x48, 0x50)
+        public const byte ObuAudioFrameBase = 6; // ID0..ID4 -> 0x30..0x50; ID0..ID6 (7.1.4) -> 0x30..0x60
         public const byte ObuSequenceHeader = 31;
 
         public enum IamfLayoutKind
         {
             Layout512 = 0,
-            Layout710 = 1
+            Layout710 = 1,
+            Layout714 = 2
         }
 
         public const int LoudspeakerLayout512 = 3; // IAMF 1.0: 3 = 5.1.2 (FL,FR,SL,SR,TFL,TFR,FC,LFE)
         public const int LoudspeakerLayout710 = 5; // IAMF 1.0: 5 = 7.1.0 (FL,FR,SL,SR,BL,BR,FC,LFE)
-        public const int SoundSystemStereo = 0;    // ITU-R BS.2051-3 Sound System A (Stereo)
-        public const int SoundSystem512 = 2;       // ITU-R BS.2051-3 Sound System C (5.1.2)
-        public const int SoundSystem710 = 8;       // ITU-R BS.2051-3 Sound System I (7.1.0)
+        public const int LoudspeakerLayout714 = 7; // IAMF 1.0: 7 = 7.1.4 (FL,FR,SL,SR,BL,BR,TFL,TFR,TBL,TBR,FC,LFE)
+        public const int SoundSystemStereo = 0;    // ITU-R BS.2051-3 Sound System A (Stereo, 0x80)
+        public const int SoundSystem512 = 2;       // ITU-R BS.2051-3 Sound System C (5.1.2, 0x88)
+        public const int SoundSystem710 = 8;       // ITU-R BS.2051-3 Sound System I (7.1.0, 0xA0)
+        public const int SoundSystem714 = 9;       // ITU-R BS.2051-3 Sound System J (7.1.4, 0xA4)
+
+        public static int GetSubstreamCount(IamfLayoutKind layout) =>
+            layout == IamfLayoutKind.Layout714 ? SubstreamCount714 : SubstreamCount;
+
+        public static int GetCoupledSubstreamCount(IamfLayoutKind layout) =>
+            layout == IamfLayoutKind.Layout714 ? CoupledSubstreamCount714 : CoupledSubstreamCount;
+
+        public static int GetChannelCount(IamfLayoutKind layout) =>
+            layout == IamfLayoutKind.Layout714 ? Channels714 : 8;
+
+        public static string LayoutToString(IamfLayoutKind layout) => layout switch
+        {
+            IamfLayoutKind.Layout714 => "7.1.4",
+            IamfLayoutKind.Layout710 => "7.1.0",
+            _ => "5.1.2"
+        };
 
         public static byte[] EncodeLeb128(uint value)
         {
@@ -117,6 +139,17 @@ namespace SpatialBridge
             string elementLabel = "7.1_Bed") =>
             BuildDualLayoutDescriptorObus(IamfLayoutKind.Layout710, preSkipSamples, mixLabel, elementLabel);
 
+        /// <summary>
+        /// Builds the 4 IAMF v1.0.0 descriptor OBUs for native discrete 7.1.4 Opus
+        /// (loudspeaker_layout=7, 7 substreams = 5 coupled + 2 mono, sound_systems=[0,2,9],
+        /// 119 B raw OBUs / 121 B iacb — byte-for-byte identical to live-verified S95H 03a_V2_iamf_714_opus.mp4).
+        /// </summary>
+        public static byte[] BuildDualLayout714DescriptorObus(
+            ushort preSkipSamples = 312,
+            string mixLabel = "Main",
+            string elementLabel = "7.1.4") =>
+            BuildDualLayoutDescriptorObus(IamfLayoutKind.Layout714, preSkipSamples, mixLabel, elementLabel);
+
         public static byte[] BuildDualLayoutDescriptorObus(
             IamfLayoutKind layout,
             ushort preSkipSamples = 312,
@@ -124,9 +157,11 @@ namespace SpatialBridge
             string? elementLabel = null)
         {
             bool is710 = layout == IamfLayoutKind.Layout710;
-            int lsLayout = is710 ? LoudspeakerLayout710 : LoudspeakerLayout512;
-            int soundSys = is710 ? SoundSystem710 : SoundSystem512;
-            string effLabel = elementLabel ?? (is710 ? "7.1_Bed" : "5.1.2_Spatial_Bridge");
+            bool is714 = layout == IamfLayoutKind.Layout714;
+            int lsLayout = is714 ? LoudspeakerLayout714 : (is710 ? LoudspeakerLayout710 : LoudspeakerLayout512);
+            byte subCnt = (byte)(is714 ? SubstreamCount714 : SubstreamCount);
+            byte cplCnt = (byte)(is714 ? CoupledSubstreamCount714 : CoupledSubstreamCount);
+            string effLabel = elementLabel ?? (is714 ? "7.1.4" : (is710 ? "7.1_Bed" : "5.1.2_Spatial_Bridge"));
 
             var all = new List<byte>(160);
 
@@ -148,15 +183,16 @@ namespace SpatialBridge
             cc.Add(0);
             all.AddRange(WrapObu(ObuCodecConfig, cc.ToArray()));
 
-            // 3) OBU_IA_AUDIO_ELEMENT (type 1): id=1, CHANNEL_BASED, 5 substreams (3 coupled + 2 mono)
-            //    5.1.2 (layout=3): FL+FR, SL+SR, TFL+TFR, FC, LFE
-            //    7.1.0 (layout=5): FL+FR, SL+SR, BL+BR,   FC, LFE
-            var ae = new List<byte>(32);
+            // 3) OBU_IA_AUDIO_ELEMENT (type 1): id=1, CHANNEL_BASED
+            //    5.1.2 (layout=3): 5 substreams (3 coupled + 2 mono): FL+FR, SL+SR, TFL+TFR, FC, LFE
+            //    7.1.0 (layout=5): 5 substreams (3 coupled + 2 mono): FL+FR, SL+SR, BL+BR,   FC, LFE
+            //    7.1.4 (layout=7): 7 substreams (5 coupled + 2 mono): FL+FR, SL+SR, BL+BR, TFL+TFR, TBL+TBR, FC, LFE
+            var ae = new List<byte>(36);
             ae.AddRange(EncodeLeb128(1)); // audio_element_id = 1
             ae.Add(0x00);                 // audio_element_type = 0 (CHANNEL_BASED)
             ae.AddRange(EncodeLeb128(0)); // codec_config_id = 0
-            ae.AddRange(EncodeLeb128(SubstreamCount));
-            for (uint sid = 0; sid < SubstreamCount; sid++)
+            ae.AddRange(EncodeLeb128(subCnt));
+            for (uint sid = 0; sid < subCnt; sid++)
                 ae.AddRange(EncodeLeb128(sid));
             // num_parameters = 1 (Demixing param, type=1, id=0, rate=48000, mode=0, dur=960, csd=960, dmixp=0, default_w=0)
             ae.AddRange(EncodeLeb128(1));
@@ -170,14 +206,17 @@ namespace SpatialBridge
             ae.Add(0x00);                 // default_w(4b)=0 | reserved(4b)=0
             // scalable_channel_layout_config: num_layers=1 (bits 7..5)
             ae.Add(1 << 5);
-            // layer 0: loudspeaker_layout (3=5.1.2 or 5=7.1.0, bits 7..4), output_gain=0, recon_gain=0
+            // layer 0: loudspeaker_layout (3=5.1.2, 5=7.1.0, 7=7.1.4, bits 7..4), output_gain=0, recon_gain=0
             ae.Add((byte)(lsLayout << 4));
-            ae.Add(SubstreamCount);
-            ae.Add(CoupledSubstreamCount);
+            ae.Add(subCnt);
+            ae.Add(cplCnt);
             all.AddRange(WrapObu(ObuAudioElement, ae.ToArray()));
 
-            // 4) OBU_IA_MIX_PRESENTATION (type 2): dual-layout (Sound System A stereo + Sound System C 5.1.2 / I 7.1.0)
-            var mp = new List<byte>(96);
+            // 4) OBU_IA_MIX_PRESENTATION (type 2):
+            //    5.1.2: 2 layouts [0=Stereo(0x80), 2=5.1.2(0x88)]
+            //    7.1.0: 2 layouts [0=Stereo(0x80), 8=7.1.0(0xA0)]
+            //    7.1.4: 3 layouts [0=Stereo(0x80), 2=5.1.2(0x88), 9=7.1.4(0xA4)] (verbatim S95H 03a match!)
+            var mp = new List<byte>(104);
             mp.AddRange(EncodeLeb128(2)); // mix_presentation_id = 2
             mp.AddRange(EncodeLeb128(1)); // count_label = 1
             WriteCString(mp, "en-us");
@@ -199,18 +238,37 @@ namespace SpatialBridge
             mp.AddRange(EncodeLeb128(SampleRate));
             mp.Add(0x80);
             WriteI16BE(mp, 0);
-            // Dual loudspeaker layouts: [0] Stereo (0x80), [1] 5.1.2 (0x88) or 7.1.0 (0xA0)
-            mp.AddRange(EncodeLeb128(2));
-            // Layout 0: Stereo (layout_type=2, sound_system=0)
-            mp.Add((byte)((2 << 6) | (SoundSystemStereo << 2)));
-            mp.Add(0x00); // info_type = 0
-            WriteI16BE(mp, -23 * 256); // integrated_loudness = -23 LKFS
-            WriteI16BE(mp, -1 * 256);  // digital_peak = -1 dBFS
-            // Layout 1: 5.1.2 (sound_system=2 -> 0x88) or 7.1.0 (sound_system=8 -> 0xA0)
-            mp.Add((byte)((2 << 6) | (soundSys << 2)));
-            mp.Add(0x00); // info_type = 0
-            WriteI16BE(mp, -23 * 256);
-            WriteI16BE(mp, -1 * 256);
+
+            if (is714)
+            {
+                // Exact 3-layout Mix Presentation matching live-verified S95H 03a_V2_iamf_714_opus.mp4:
+                // [0] Stereo (0x80), [1] 5.1.2 (0x88), [2] 7.1.4 (0xA4)
+                mp.AddRange(EncodeLeb128(3));
+                int[] ss714 = { SoundSystemStereo, SoundSystem512, SoundSystem714 };
+                for (int i = 0; i < ss714.Length; i++)
+                {
+                    mp.Add((byte)((2 << 6) | (ss714[i] << 2)));
+                    mp.Add(0x00); // info_type = 0
+                    WriteI16BE(mp, 0); // integrated_loudness = 0 (matches 03a verbatim)
+                    WriteI16BE(mp, 0); // digital_peak = 0 (matches 03a verbatim)
+                }
+            }
+            else
+            {
+                int soundSys = is710 ? SoundSystem710 : SoundSystem512;
+                // Dual loudspeaker layouts: [0] Stereo (0x80), [1] 5.1.2 (0x88) or 7.1.0 (0xA0)
+                mp.AddRange(EncodeLeb128(2));
+                // Layout 0: Stereo (layout_type=2, sound_system=0)
+                mp.Add((byte)((2 << 6) | (SoundSystemStereo << 2)));
+                mp.Add(0x00); // info_type = 0
+                WriteI16BE(mp, -23 * 256); // integrated_loudness = -23 LKFS
+                WriteI16BE(mp, -1 * 256);  // digital_peak = -1 dBFS
+                // Layout 1: 5.1.2 (sound_system=2 -> 0x88) or 7.1.0 (sound_system=8 -> 0xA0)
+                mp.Add((byte)((2 << 6) | (soundSys << 2)));
+                mp.Add(0x00); // info_type = 0
+                WriteI16BE(mp, -23 * 256);
+                WriteI16BE(mp, -1 * 256);
+            }
             all.AddRange(WrapObu(ObuMixPresentation, mp.ToArray()));
 
             return all.ToArray();
@@ -232,6 +290,12 @@ namespace SpatialBridge
             string elementLabel = "7.1_Bed") =>
             BuildIacbPayload(IamfLayoutKind.Layout710, preSkipSamples, mixLabel, elementLabel);
 
+        public static byte[] BuildIacbPayload714(
+            ushort preSkipSamples = 312,
+            string mixLabel = "Main",
+            string elementLabel = "7.1.4") =>
+            BuildIacbPayload(IamfLayoutKind.Layout714, preSkipSamples, mixLabel, elementLabel);
+
         public static byte[] BuildIacbPayload(
             IamfLayoutKind layout,
             ushort preSkipSamples = 312,
@@ -248,17 +312,18 @@ namespace SpatialBridge
         }
 
         /// <summary>
-        /// Packs 5 standard RFC 6716 Opus substream packets into a single IAMF-in-ISOBMFF sample
-        /// (Temporal Unit without OBU_IA_TEMPORAL_DELIMITER: ID0..ID4 audio frame OBUs back-to-back).
+        /// Packs 5 (5.1.2 / 7.1.0) or 7 (7.1.4) standard RFC 6716 Opus substream packets into a single
+        /// IAMF-in-ISOBMFF sample (Temporal Unit without OBU_IA_TEMPORAL_DELIMITER: ID0..ID(N-1) back-to-back).
         /// </summary>
         public static byte[] PackTemporalUnitForIsobmff(byte[][] substreamPackets)
         {
-            if (substreamPackets == null || substreamPackets.Length != SubstreamCount)
-                throw new ArgumentException($"Expected exactly {SubstreamCount} substream packets.", nameof(substreamPackets));
+            if (substreamPackets == null || (substreamPackets.Length != SubstreamCount && substreamPackets.Length != SubstreamCount714))
+                throw new ArgumentException($"Expected {SubstreamCount} or {SubstreamCount714} substream packets.", nameof(substreamPackets));
 
+            int count = substreamPackets.Length;
             int totalSize = 0;
-            byte[][] sizeLebs = new byte[SubstreamCount][];
-            for (int i = 0; i < SubstreamCount; i++)
+            byte[][] sizeLebs = new byte[count][];
+            for (int i = 0; i < count; i++)
             {
                 if (substreamPackets[i] == null || substreamPackets[i].Length == 0)
                     throw new ArgumentException($"Substream packet {i} is empty.");
@@ -268,9 +333,9 @@ namespace SpatialBridge
 
             byte[] sample = new byte[totalSize];
             int pos = 0;
-            for (int i = 0; i < SubstreamCount; i++)
+            for (int i = 0; i < count; i++)
             {
-                sample[pos++] = (byte)((ObuAudioFrameBase + i) << 3); // 0x30, 0x38, 0x40, 0x48, 0x50
+                sample[pos++] = (byte)((ObuAudioFrameBase + i) << 3); // 0x30..0x50 (5) or 0x30..0x60 (7)
                 Buffer.BlockCopy(sizeLebs[i], 0, sample, pos, sizeLebs[i].Length);
                 pos += sizeLebs[i].Length;
                 Buffer.BlockCopy(substreamPackets[i], 0, sample, pos, substreamPackets[i].Length);
@@ -280,9 +345,9 @@ namespace SpatialBridge
         }
 
         /// <summary>
-        /// Packs 5 standard RFC 6716 Opus substream packets into a standalone IAMF Elementary Stream
-        /// Temporal Unit: optional raw Descriptor OBUs prefix (without the 2-byte ISOBMFF iacb header)
-        /// + optional OBU_IA_TEMPORAL_DELIMITER (0x20 0x00) + OBU_IA_AUDIO_FRAME_ID0..4 (0x30..0x50).
+        /// Packs 5 (5.1.2 / 7.1.0) or 7 (7.1.4) standard RFC 6716 Opus substream packets into a standalone
+        /// IAMF Elementary Stream Temporal Unit: optional raw Descriptor OBUs prefix (without the 2-byte
+        /// ISOBMFF iacb header) + optional OBU_IA_TEMPORAL_DELIMITER (0x20 0x00) + OBU_IA_AUDIO_FRAME_ID0..N-1.
         /// Required by Samsung S95H omx_audiodec / sdp_alsa IAMF DSP, which does not ingest out-of-band
         /// ISOBMFF codec_data (iacb) and expects raw Descriptor OBUs in-band on the first feed.
         /// </summary>
@@ -291,14 +356,15 @@ namespace SpatialBridge
             byte[]? descriptorObusPrefix = null,
             bool includeTemporalDelimiter = true)
         {
-            if (substreamPackets == null || substreamPackets.Length != SubstreamCount)
-                throw new ArgumentException($"Expected exactly {SubstreamCount} substream packets.", nameof(substreamPackets));
+            if (substreamPackets == null || (substreamPackets.Length != SubstreamCount && substreamPackets.Length != SubstreamCount714))
+                throw new ArgumentException($"Expected {SubstreamCount} or {SubstreamCount714} substream packets.", nameof(substreamPackets));
 
+            int count = substreamPackets.Length;
             int descLen = descriptorObusPrefix != null ? descriptorObusPrefix.Length : 0;
             int tdLen = includeTemporalDelimiter ? 2 : 0;
             int totalSize = descLen + tdLen;
-            byte[][] sizeLebs = new byte[SubstreamCount][];
-            for (int i = 0; i < SubstreamCount; i++)
+            byte[][] sizeLebs = new byte[count][];
+            for (int i = 0; i < count; i++)
             {
                 if (substreamPackets[i] == null || substreamPackets[i].Length == 0)
                     throw new ArgumentException($"Substream packet {i} is empty.");
@@ -318,9 +384,9 @@ namespace SpatialBridge
                 sample[pos++] = (byte)(ObuTemporalDelimiter << 3); // 0x20
                 sample[pos++] = 0x00;                              // size = 0
             }
-            for (int i = 0; i < SubstreamCount; i++)
+            for (int i = 0; i < count; i++)
             {
-                sample[pos++] = (byte)((ObuAudioFrameBase + i) << 3); // 0x30, 0x38, 0x40, 0x48, 0x50
+                sample[pos++] = (byte)((ObuAudioFrameBase + i) << 3); // 0x30..0x50 (5) or 0x30..0x60 (7)
                 Buffer.BlockCopy(sizeLebs[i], 0, sample, pos, sizeLebs[i].Length);
                 pos += sizeLebs[i].Length;
                 Buffer.BlockCopy(substreamPackets[i], 0, sample, pos, substreamPackets[i].Length);
@@ -479,22 +545,34 @@ namespace SpatialBridge
             }
 
             bool layoutMatch512 = lsLayout == LoudspeakerLayout512
+                && subCnt == SubstreamCount
+                && cplCnt == CoupledSubstreamCount
                 && soundSystems.Count == 2
                 && soundSystems[0] == SoundSystemStereo
                 && soundSystems[1] == SoundSystem512;
             bool layoutMatch710 = lsLayout == LoudspeakerLayout710
+                && subCnt == SubstreamCount
+                && cplCnt == CoupledSubstreamCount
                 && soundSystems.Count == 2
                 && soundSystems[0] == SoundSystemStereo
                 && soundSystems[1] == SoundSystem710;
+            bool layoutMatch714 = lsLayout == LoudspeakerLayout714
+                && subCnt == SubstreamCount714
+                && cplCnt == CoupledSubstreamCount714
+                && ((soundSystems.Count == 3
+                     && soundSystems[0] == SoundSystemStereo
+                     && soundSystems[1] == SoundSystem512
+                     && soundSystems[2] == SoundSystem714)
+                    || (soundSystems.Count == 2
+                        && soundSystems[0] == SoundSystemStereo
+                        && soundSystems[1] == SoundSystem714));
 
             bool ok = cfgVer == 1
                 && iaCode == "iamf"
                 && codecId == "Opus"
                 && samplesPerFrame == SamplesPerFrame
                 && sampleRate == SampleRate
-                && subCnt == SubstreamCount
-                && cplCnt == CoupledSubstreamCount
-                && (layoutMatch512 || layoutMatch710);
+                && (layoutMatch512 || layoutMatch710 || layoutMatch714);
 
             return new IacbValidationResult(
                 ok,

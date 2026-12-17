@@ -420,6 +420,7 @@ function createHelperManager(opts) {
                 '--bitrate', String(norm.bitrateKbps),
                 '--test-duration', String(norm.testDurationSec),
                 '--video', norm.includeTestVideo ? '1' : '0',
+                '--layout-mode', norm.layoutMode,
                 '--upmix', norm.upmixMode,
                 '--plain71-mode', norm.plain71Mode,
                 '--system-wide-profile', norm.systemWidePatchProfile,
@@ -483,6 +484,7 @@ function createHelperManager(opts) {
                     '--bitrate', String(norm.bitrateKbps),
                     '--test-duration', String(norm.testDurationSec),
                     '--video', norm.includeTestVideo ? '1' : '0',
+                    '--layout-mode', norm.layoutMode,
                     '--upmix', norm.upmixMode,
                     '--plain71-mode', norm.plain71Mode,
                     '--status-file', STATUS_PATH

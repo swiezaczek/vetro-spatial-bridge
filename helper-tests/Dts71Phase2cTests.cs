@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text;
 using SpatialBridge;
 using VetroDcaXll;
+using VetroSpatialEngine.Core.TrueHd;
 
 namespace SpatialBridge.Tests
 {
@@ -786,7 +787,7 @@ namespace SpatialBridge.Tests
                 watermarkManager: wmMgr,
                 dtsBedDecoderFactory: (ch, rate) => new SyntheticZeroBedDecoder(ch, rate)))
             {
-                // 1) StreamGen 1: Real TrueHD Atmos OAMD ES -> MUST detect truehd-oamd, 5.1.2 (126 B desc OBUs), WM=1!
+                // 1) StreamGen 1: Real TrueHD Atmos OAMD ES -> auto-714 (default): truehd-oamd, 7.1.4 (119 B desc OBUs, 7 substreams), WM=1!
                 string thdPath = @"E:\tmp\phase0_probe\truehd_atmos.thd";
                 if (File.Exists(thdPath))
                 {
@@ -810,12 +811,12 @@ namespace SpatialBridge.Tests
                     }
                     Assert(thdTus > 10, $"Expected >10 IAMF TUs from TrueHD Atmos ES in Phase 2c sidecar, got {thdTus}");
                     Assert(sidecar.SpatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd, $"Expected truehd-oamd, got {sidecar.SpatialTelemetry.ActiveMode}");
-                    Assert(sidecar.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512, $"TrueHD Atmos MUST stay 5.1.2 even with native-710-iamf opt-in! got {sidecar.ActiveIamfLayout}");
-                    Assert(firstDescLen == 126, $"TrueHD Atmos TU must carry 126 B 5.1.2 descriptor OBUs, got {firstDescLen}");
+                    Assert(sidecar.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout714, $"TrueHD Atmos under default auto-714 MUST emit 7.1.4! got {sidecar.ActiveIamfLayout}");
+                    Assert(firstDescLen == 119, $"TrueHD Atmos 7.1.4 TU must carry 119 B 7.1.4 descriptor OBUs (exact 03a match), got {firstDescLen}");
                     Assert(mockAlsa.Value == 1, $"TrueHD Atmos MUST keep ALSA WM=1, got {mockAlsa.Value}");
                 }
 
-                // 2) StreamGen 2: Real DTS:X 7.1.4 ES -> MUST detect dtsx-xllx-714, 5.1.2 (126 B desc OBUs), WM=1!
+                // 2) StreamGen 2: Real DTS:X 7.1.4 ES -> auto-714 (default): dtsx-xllx-714, 7.1.4 (119 B desc OBUs, 7 substreams), WM=1!
                 string dtsPath = @"E:\tmp\dtsx_spatial_rd\samples\mov_dtsx_71_10s.dts";
                 if (File.Exists(dtsPath))
                 {
@@ -839,8 +840,8 @@ namespace SpatialBridge.Tests
                     }
                     Assert(dtsTus >= 10, $"Expected >=10 IAMF TUs from DTS:X ES in Phase 2c sidecar, got {dtsTus}");
                     Assert(sidecar.SpatialTelemetry.ActiveMode == SpatialModes.DtsXXllX714, $"Expected dtsx-xllx-714, got {sidecar.SpatialTelemetry.ActiveMode}");
-                    Assert(sidecar.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512, $"DTS:X 7.1.4 MUST stay 5.1.2, got {sidecar.ActiveIamfLayout}");
-                    Assert(firstDescLen == 126, $"DTS:X 7.1.4 TU must carry 126 B 5.1.2 descriptor OBUs, got {firstDescLen}");
+                    Assert(sidecar.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout714, $"DTS:X 7.1.4 under default auto-714 MUST emit 7.1.4, got {sidecar.ActiveIamfLayout}");
+                    Assert(firstDescLen == 119, $"DTS:X 7.1.4 TU must carry 119 B 7.1.4 descriptor OBUs (exact 03a match), got {firstDescLen}");
                     Assert(mockAlsa.Value == 1, $"DTS:X 7.1.4 MUST keep ALSA WM=1, got {mockAlsa.Value}");
 
                     // 3) StreamGen 3: Plain 7.1 DTS (Core-only, NO DTS:X syncword!) -> MUST switch to 7.1.0 (113 B desc OBUs) & ALSA WM=0!
@@ -978,13 +979,13 @@ namespace SpatialBridge.Tests
                     });
                     Assert(mp4Sum.Ok, $"MP4 >4096 B DTS:X remux failed: {mp4Sum.Error}");
                     var mp4Val = Fmp4Muxer.ValidateFmp4(mp4Out.ToArray());
-                    Assert(mp4Val.Ok && mp4Val.Iacb!.LoudspeakerLayout == 3 && mp4Val.Iacb.MixSoundSystems.SequenceEqual(new[] { 0, 2 }),
-                        $"MP4 >4096 B DTS:X MUST stay 5.1.2 (layout=3, ss=[0,2]), got layout={mp4Val.Iacb?.LoudspeakerLayout}");
-                    Assert(mp4Tel.ActiveLayout == "5.1.2" && mockAlsaMp4.Writes.Count == 0 && mockAlsaMp4.Value == 1,
+                    Assert(mp4Val.Ok && mp4Val.Iacb!.LoudspeakerLayout == 7 && mp4Val.Iacb.Substreams == 7 && mp4Val.Iacb.MixSoundSystems.SequenceEqual(new[] { 0, 2, 9 }),
+                        $"MP4 >4096 B DTS:X under auto-714 MUST emit 7.1.4 (layout=7, subs=7, ss=[0,2,9]), got layout={mp4Val.Iacb?.LoudspeakerLayout}");
+                    Assert(mp4Tel.ActiveLayout == "7.1.4" && mockAlsaMp4.Writes.Count == 0 && mockAlsaMp4.Value == 1,
                         $"MP4 >4096 B DTS:X MUST NOT flip ALSA WM=0! layout={mp4Tel.ActiveLayout}, writes=[{string.Join(",", mockAlsaMp4.Writes)}]");
                 }
             }
-            Console.WriteLine("       -> Phase 2c Sidecar ES unification verified: TrueHD Atmos OAMD (5.1.2, WM=1), DTS:X 7.1.4 (5.1.2, WM=1), Plain 7.1 (7.1.0, WM=0 -> restored 1), 5.1@96kHz & MP4 >4096B DTS:X regressions PASS");
+            Console.WriteLine("       -> Phase 2c Sidecar ES unification verified: TrueHD Atmos OAMD (7.1.4, WM=1), DTS:X 7.1.4 (7.1.4, WM=1), Plain 7.1 (7.1.0, WM=0 -> restored 1), 5.1@96kHz & MP4 >4096B DTS:X regressions PASS");
         }
 
         // =========================================================================
@@ -1353,6 +1354,446 @@ namespace SpatialBridge.Tests
             Console.WriteLine("       -> PcmTo512FrameAccumulator mixed block-DSP / native-512 transitions & EOS Flush verified (0 silence dropouts, 0 dropped Atmos/DTS:X tails)");
         }
 
+        // =========================================================================
+        //  7. FULL 7.1.4 IAMF OPUS (TFL/TFR/TBL/TBR + 7.1 Bed):
+        //     - 100% byte-for-byte match against live-verified S95H 03a_V2_iamf_714_opus.mp4 iacb (121 B)
+        //     - FFmpeg 9.0.1 -f iamf & fMP4 decode verification for 7.1.4 (7 substreams, 12 ch)
+        //     - Discrete 4-height separation (TFL, TFR, TBL, TBR) + 8-bed separation in:
+        //       * ChannelId512Generator.FillFrame714
+        //       * Spatial512PanMath (DAMF + OAMD bed + DTS:X spherical D0-D4)
+        //       * TrueHdOamd512Pipeline (render714: true) + 0 B steady-state GC
+        //       * DtsX512Pipeline (render714: true) + F0->F1 7.1.4 transition + 0 B steady-state GC
+        // =========================================================================
+        public static void TestFull714IamfAndDiscreteFourHeightsZeroGc()
+        {
+            // 1. Verbatim byte-for-byte match with S95H live-verified 03a_V2_iamf_714_opus.mp4 iacb!
+            const string expected03aIacbHex =
+                "0177f80669616d6600000014004f707573c007fffc010201380000bb80000000" +
+                "081c010000070001020304050601010080f70200c007c007000020700705" +
+                "10390201656e2d7573004d61696e00010101372e312e340000006580f7028000" +
+                "006480f70280000003800000000000880000000000a40000000000";
+
+            byte[] iacb714 = Iamf512Builder.BuildIacbPayload714(312);
+            byte[] desc714 = Iamf512Builder.BuildDualLayout714DescriptorObus(312);
+            Assert(iacb714.Length == 121, $"Expected 121 B 7.1.4 iacb, got {iacb714.Length}");
+            Assert(desc714.Length == 119, $"Expected 119 B 7.1.4 descriptor OBUs, got {desc714.Length}");
+            Assert(Compat.ToHexLower(iacb714) == expected03aIacbHex,
+                $"7.1.4 iacb MUST match live-verified 03a_V2_iamf_714_opus.mp4 byte-for-byte!\nActual:   {Compat.ToHexLower(iacb714)}\nExpected: {expected03aIacbHex}");
+
+            string kit03aPath = @"E:\tmp\dts71_spatial_rd\clips\s95h_60s_test_kit\03a_V2_iamf_714_opus.mp4";
+            if (File.Exists(kit03aPath))
+            {
+                byte[] kit03a = File.ReadAllBytes(kit03aPath);
+                byte[] needle = Encoding.ASCII.GetBytes("iacb");
+                int idx = kit03a.AsSpan().IndexOf(needle);
+                Assert(idx >= 4, "03a kit mp4 must contain iacb box");
+                int boxSz = (int)BinaryPrimitives.ReadUInt32BigEndian(kit03a.AsSpan(idx - 4, 4));
+                ReadOnlySpan<byte> liveIacb = kit03a.AsSpan(idx + 4, boxSz - 8);
+                Assert(iacb714.AsSpan().SequenceEqual(liveIacb),
+                    "Built 7.1.4 iacb MUST equal live-verified 03a_V2_iamf_714_opus.mp4 on disk byte-for-byte!");
+            }
+
+            var v714 = Iamf512Builder.ValidateIacbPayload(iacb714);
+            Assert(v714.Ok && v714.LoudspeakerLayout == 7 && v714.Substreams == 7 && v714.CoupledSubstreams == 5
+                && v714.MixSoundSystems.SequenceEqual(new[] { 0, 2, 9 }),
+                $"ValidateIacbPayload(7.1.4) failed: {v714.Error}");
+
+            // 2. FFmpeg 9.0.1 -f iamf & fMP4 decode verification for 7.1.4 (7 substreams = 5 stereo + 2 mono = 12 ch)
+            using var enc = new Realistic640kOpus512Encoder();
+            byte[] fmp4_714 = LocalHttpServer.GenerateFiniteTest512Fmp4(enc, durationSec: 2, includeVideo: true, layout: Iamf512Builder.IamfLayoutKind.Layout714);
+            var fVal714 = Fmp4Muxer.ValidateFmp4(fmp4_714);
+            Assert(fVal714.Ok && fVal714.Iacb != null && fVal714.Iacb.LoudspeakerLayout == 7 && fVal714.Iacb.Substreams == 7
+                && fVal714.Iacb.MixSoundSystems.SequenceEqual(new[] { 0, 2, 9 }) && fVal714.AudioTemporalUnits == 100,
+                $"7.1.4 fMP4 validation failed: {fVal714.Error}");
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), $"vsb_iamf714_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string raw714Path = Path.Combine(tmpDir, "test_714.iamf");
+                string mp4_714Path = Path.Combine(tmpDir, "test_714.mp4");
+                File.WriteAllBytes(mp4_714Path, fmp4_714);
+                short[] zeros12 = new short[960 * 12];
+                byte[][] subs7 = enc.EncodeFrame714(zeros12);
+                Assert(subs7.Length == 7, $"Expected 7 Opus substreams for 7.1.4, got {subs7.Length}");
+                using (var fs = File.Create(raw714Path))
+                {
+                    for (int i = 0; i < 10; i++)
+                    {
+                        byte[] tu = Iamf512Builder.PackTemporalUnitForElementaryStream(subs7, desc714);
+                        fs.Write(tu, 0, tu.Length);
+                    }
+                }
+
+                // Real FFmpeg 9.0.1 -f iamf & fMP4 verification (7 substreams, 12 channels!)
+                VerifyWithFfmpeg714("-f iamf", raw714Path, "7.1.4 raw .iamf", isRawIamf: true);
+                VerifyWithFfmpeg714("", mp4_714Path, "7.1.4 fMP4", isRawIamf: false);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+
+            // 3. Discrete 12-channel isolation in ChannelId512Generator.FillFrame714 (0 crosstalk across FL..TBR)
+            short[] chIdFrame = new short[960 * 12];
+            foreach (var slot in ChannelId512Generator.Slots714)
+            {
+                double tCenter = 2.0 + slot.SlotIndex * 2.0 + 0.30;
+                ChannelId512Generator.FillFrame714(chIdFrame, (long)(tCenter * 48000), 26.0, false);
+                double[] sq = new double[12];
+                for (int f = 0; f < 960; f++)
+                {
+                    for (int c = 0; c < 12; c++)
+                    {
+                        double v = chIdFrame[f * 12 + c] / 32768.0;
+                        sq[c] += v * v;
+                    }
+                }
+                double activeRms = Math.Sqrt(sq[slot.IamfChannelIndex] / 960.0);
+                Assert(activeRms > 0.12, $"7.1.4 slot {slot.Code} too quiet: rms={activeRms:F4}");
+                for (int c = 0; c < 12; c++)
+                {
+                    if (c == slot.IamfChannelIndex) continue;
+                    Assert(sq[c] == 0.0, $"7.1.4 slot {slot.Code} leaked into channel {c}");
+                }
+            }
+
+            // 4. Discrete 4-height + 8-bed pan math verification (unit power + exact 4-corner ceiling isolation!)
+            Span<float> g12 = stackalloc float[12];
+            // 4 ceiling corners: TFL [6], TFR [7], TBL [8], TBR [9]
+            (float X, float Y, float Z, int ExpectedIdx, string Name)[] corners =
+            {
+                (-1f,  1f, 1f, 6, "TFL"),
+                ( 1f,  1f, 1f, 7, "TFR"),
+                (-1f, -1f, 1f, 8, "TBL"),
+                ( 1f, -1f, 1f, 9, "TBR"),
+                (-1f,  1f, 0f, 0, "FL"),
+                ( 1f,  1f, 0f, 1, "FR"),
+                (-1f,  0f, 0f, 2, "SL"),
+                ( 1f,  0f, 0f, 3, "SR"),
+                (-1f, -1f, 0f, 4, "BL"),
+                ( 1f, -1f, 0f, 5, "BR"),
+                ( 0f,  1f, 0f, 10, "FC")
+            };
+            foreach (var c in corners)
+            {
+                Spatial512PanMath.ComputeDamfTo714Gains(c.X, c.Y, c.Z, true, g12);
+                Assert(g12[c.ExpectedIdx] > 0.999f, $"DAMF corner {c.Name} expected gain 1.0 at [{c.ExpectedIdx}], got {g12[c.ExpectedIdx]:F4}");
+                float otherEnergy = 0f;
+                for (int k = 0; k < 12; k++) if (k != c.ExpectedIdx) otherEnergy += g12[k] * g12[k];
+                Assert(otherEnergy < 1e-6f, $"DAMF corner {c.Name} leaked into other channels: E={otherEnergy}");
+            }
+            // Unit-power conservation across dense 3D grid
+            for (int ix = -4; ix <= 4; ix++)
+                for (int iy = -4; iy <= 4; iy++)
+                    for (int iz = 0; iz <= 4; iz++)
+                    {
+                        Spatial512PanMath.ComputeDamfTo714Gains(ix * 0.25f, iy * 0.25f, iz * 0.25f, true, g12);
+                        float pwr = 0f;
+                        for (int k = 0; k < 12; k++) pwr += g12[k] * g12[k];
+                        Assert(MathF.Abs(pwr - 1.0f) < 1e-4f, $"7.1.4 DAMF power mismatch at ({ix*0.25f},{iy*0.25f},{iz*0.25f}): {pwr}");
+                    }
+            // OAMD bed speakers: Lrs->BL[4], Rrs->BR[5], Lfh->TFL[6], Rfh->TFR[7], Lrh->TBL[8], Rrh->TBR[9] (NO collapsing!)
+            (OamdSpeakerLabel Spk, int Idx)[] bedChecks =
+            {
+                (OamdSpeakerLabel.L, 0), (OamdSpeakerLabel.R, 1), (OamdSpeakerLabel.Lss, 2), (OamdSpeakerLabel.Rss, 3),
+                (OamdSpeakerLabel.Lrs, 4), (OamdSpeakerLabel.Rrs, 5), (OamdSpeakerLabel.Lfh, 6), (OamdSpeakerLabel.Rfh, 7),
+                (OamdSpeakerLabel.Lrh, 8), (OamdSpeakerLabel.Rrh, 9), (OamdSpeakerLabel.C, 10), (OamdSpeakerLabel.LFE, 11)
+            };
+            foreach (var bc in bedChecks)
+            {
+                Spatial512PanMath.ComputeOamdBedSpeakerTo714Gains(bc.Spk, g12);
+                Assert(g12[bc.Idx] == 1f, $"OAMD bed {bc.Spk} expected 1.0 at [{bc.Idx}], got {g12[bc.Idx]}");
+                for (int k = 0; k < 12; k++)
+                    if (k != bc.Idx) Assert(g12[k] == 0f, $"OAMD bed {bc.Spk} leaked into [{k}]={g12[k]}");
+            }
+            // DTS:X D0-D4 spherical rear-ceiling vs front-ceiling discrete corner isolation (L_inf room projection)
+            Spatial512PanMath.ComputeSphericalTo714Gains(azimuthDeg: -135.0, elevationDeg: 45.0, g12); // Top-Back-Left object
+            Assert(g12[8] > 0.999f && g12[6] < 1e-5f, $"DTS:X spherical TBL object must isolate TBL[8] vs TFL[6]: TBL={g12[8]:F3}, TFL={g12[6]:F3}");
+            Spatial512PanMath.ComputeSphericalTo714Gains(azimuthDeg: 135.0, elevationDeg: 45.0, g12);  // Top-Back-Right object
+            Assert(g12[9] > 0.999f && g12[7] < 1e-5f, $"DTS:X spherical TBR object must isolate TBR[9] vs TFR[7]: TBR={g12[9]:F3}, TFR={g12[7]:F3}");
+            Spatial512PanMath.ComputeSphericalTo714Gains(azimuthDeg: -45.0, elevationDeg: 45.0, g12);  // Top-Front-Left object
+            Assert(g12[6] > 0.999f && g12[8] < 1e-5f, $"DTS:X spherical TFL object must isolate TFL[6] vs TBL[8]: TFL={g12[6]:F3}, TBL={g12[8]:F3}");
+            Spatial512PanMath.ComputeSphericalTo714Gains(azimuthDeg: 45.0, elevationDeg: 45.0, g12);   // Top-Front-Right object
+            Assert(g12[7] > 0.999f && g12[9] < 1e-5f, $"DTS:X spherical TFR object must isolate TFR[7] vs TBR[9]: TFR={g12[7]:F3}, TBR={g12[9]:F3}");
+            // Smooth intermediate spherical azimuth & unit-power conservation check
+            for (int az = -180; az <= 180; az += 15)
+            {
+                Spatial512PanMath.ComputeSphericalTo714Gains(az, 45.0, g12);
+                float pwr = 0f;
+                for (int k = 0; k < 12; k++) pwr += g12[k] * g12[k];
+                Assert(MathF.Abs(pwr - 1.0f) < 1e-4f, $"DTS:X spherical 7.1.4 power mismatch at az={az}: {pwr}");
+            }
+
+            // 5. Real TrueHD Atmos OAMD -> 7.1.4 discrete 7.1 bed (BL/BR not collapsed) + real OAMD height coordinates + 0 B GC!
+            //    (Note: the 4s truehd_atmos.thd fixture carries 4 elevated OAMD objects at ch[8..11] with z=0.867..1.000
+            //    whose 24-bit PCM is -114 dBFS dither [maxAbs=16], while its 7.1 bed objects ch[0..7] carry full-scale audio.)
+            Spatial512PanMath.ComputeDamfTo714Gains(-1.000f, 1.000f, 0.933f, true, g12);  // truehd_atmos.thd ch[9] (TFL)
+            Assert(g12[6] > 0.98f && g12[8] < 1e-5f, $"Real OAMD TFL coord (-1,1,0.933) must isolate TFL[6]: TFL={g12[6]:F3}, TBL={g12[8]:F3}");
+            Spatial512PanMath.ComputeDamfTo714Gains(0.968f, -0.839f, 0.867f, true, g12); // truehd_atmos.thd ch[10] (TBR)
+            Assert(g12[9] > 0.90f && g12[9] > g12[7] * 3.0f, $"Real OAMD TBR coord (0.968,-0.839,0.867) must dominate TBR[9] over TFR[7]: TBR={g12[9]:F3}, TFR={g12[7]:F3}");
+
+            string thdPath = @"E:\tmp\phase0_probe\truehd_atmos.thd";
+            if (File.Exists(thdPath))
+            {
+                byte[] thd = File.ReadAllBytes(thdPath);
+                var tel = new SpatialTelemetryState();
+                using var pipe = new TrueHdOamd512Pipeline(tel, render714: true);
+                var acc = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, "diffuse-height");
+                acc.SetOutput714(true);
+                double[] chSq = new double[12];
+                double diffSlBl = 0.0, diffSrBr = 0.0;
+                int frames12 = 0;
+                SourceRemuxer.Frame960Callback onFr = fr =>
+                {
+                    if (fr.Length != 960 * 12) Assert(false, $"TrueHD Atmos 7.1.4 must emit 960*12 shorts, got {fr.Length}");
+                    frames12++;
+                    for (int s = 0; s < 960; s++)
+                    {
+                        int b = s * 12;
+                        for (int c = 0; c < 12; c++) { double v = fr[b + c]; chSq[c] += v * v; }
+                        double dL = fr[b + 2] - fr[b + 4]; diffSlBl += dL * dL;
+                        double dR = fr[b + 3] - fr[b + 5]; diffSrBr += dR * dR;
+                    }
+                };
+                // Warmup first 512 KiB (OAMD lock + JIT + cached detail string)
+                int warmLim = Math.Min(thd.Length, 512 * 1024);
+                for (int off = 0; off < warmLim; off += 4096)
+                    pipe.PushPacket(thd.AsSpan(off, Math.Min(4096, warmLim - off)), acc, onFr);
+
+                // Steady-state 0 B GC measurement across remainder of real TrueHD Atmos 7.1.4 bitstream!
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                int tg0b = GC.CollectionCount(0), tg1b = GC.CollectionCount(1), tg2b = GC.CollectionCount(2);
+                long tAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int off = warmLim; off < thd.Length; off += 4096)
+                    pipe.PushPacket(thd.AsSpan(off, Math.Min(4096, thd.Length - off)), acc, onFr);
+                long tAllocDelta = GC.GetAllocatedBytesForCurrentThread() - tAllocBefore;
+                int tg0 = GC.CollectionCount(0) - tg0b, tg1 = GC.CollectionCount(1) - tg1b, tg2 = GC.CollectionCount(2) - tg2b;
+
+                Assert(frames12 >= 150 && tel.TrueHdOamdFrames >= 4000, $"TrueHD Atmos 7.1.4 expected >=150 frames & >=4000 OAMD AUs, got f={frames12} oamd={tel.TrueHdOamdFrames}");
+                Assert(chSq[0] > 0 && chSq[1] > 0 && chSq[2] > 0 && chSq[3] > 0 && chSq[4] > 0 && chSq[5] > 0 && chSq[10] > 0 && chSq[11] > 0,
+                    $"TrueHD Atmos 7.1.4 must preserve full discrete 7.1 bed (FL,FR,SL,SR,BL,BR,FC,LFE)");
+                Assert(diffSlBl > 0 && diffSrBr > 0, "TrueHD Atmos 7.1.4 BL/BR must be discrete from SL/SR (not collapsed into 5.1!)");
+                Assert(tAllocDelta == 0 && tg0 == 0 && tg1 == 0 && tg2 == 0,
+                    $"TrueHD Atmos 7.1.4 steady-state MUST allocate 0 B with GC=[0,0,0], got alloc={tAllocDelta} B, GC=[{tg0},{tg1},{tg2}]");
+            }
+
+            // 6. Real DTS:X 7.1.4 -> discrete 4-height TFL/TFR/TBL/TBR + F0->F1 7.1.4 transition + 0 B GC!
+            string dtsPath = @"E:\tmp\dtsx_spatial_rd\samples\mov_dtsx_71_10s.dts";
+            if (File.Exists(dtsPath))
+            {
+                byte[] dts = File.ReadAllBytes(dtsPath);
+                var frames = new List<(int Off, int Len)>();
+                int pos = 0;
+                while (frames.Count < 120 && DtsSyncFramer.TryReadNextFrame(dts, pos, out var fr))
+                {
+                    frames.Add((fr.StartOffset, fr.TotalLength));
+                    pos = fr.StartOffset + fr.TotalLength;
+                }
+                Assert(frames.Count >= 60, $"Need >=60 DTS:X frames, got {frames.Count}");
+
+                var tel = new SpatialTelemetryState();
+                using var pipe = new DtsX512Pipeline(new SyntheticZeroBedDecoder(8, 48000), enableDtsXObjects: false, tel, render714: true);
+                var acc = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, "diffuse-height");
+                acc.SetOutput714(true);
+                double[] chSq = new double[12];
+                double diffTflTbl = 0.0, diffTfrTbr = 0.0;
+                int emitted = 0;
+                SourceRemuxer.Frame960Callback onFr = fr =>
+                {
+                    if (fr.Length != 960 * 12) Assert(false, $"DTS:X 7.1.4 must emit 960*12 shorts, got {fr.Length}");
+                    emitted++;
+                    for (int s = 0; s < 960; s++)
+                    {
+                        int b = s * 12;
+                        for (int c = 0; c < 12; c++) { double v = fr[b + c]; chSq[c] += v * v; }
+                        double dL = fr[b + 6] - fr[b + 8]; diffTflTbl += dL * dL;
+                        double dR = fr[b + 7] - fr[b + 9]; diffTfrTbr += dR * dR;
+                    }
+                };
+                // Warmup first 20 frames (covers F0 recovery gate + ring slot init + JIT)
+                for (int i = 0; i < 20; i++)
+                    pipe.PushPacket(dts.AsSpan(frames[i].Off, frames[i].Len), acc, onFr);
+
+                // Steady-state 0 B GC measurement over 80 real DTS:X 7.1.4 frames!
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                int g0b = GC.CollectionCount(0), g1b = GC.CollectionCount(1), g2b = GC.CollectionCount(2);
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 20; i < 100 && i < frames.Count; i++)
+                    pipe.PushPacket(dts.AsSpan(frames[i].Off, frames[i].Len), acc, onFr);
+                long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                int g0 = GC.CollectionCount(0) - g0b, g1 = GC.CollectionCount(1) - g1b, g2 = GC.CollectionCount(2) - g2b;
+
+                Assert(emitted >= 30 && tel.DtsX714Frames >= 50, $"DTS:X 7.1.4 expected >=30 IAMF frames, got {emitted}");
+                Assert(chSq[6] > 0 && chSq[7] > 0 && chSq[8] > 0 && chSq[9] > 0,
+                    $"DTS:X 7.1.4 must carry discrete energy in ALL 4 heights TFL/TFR/TBL/TBR! E=[{chSq[6]:F0},{chSq[7]:F0},{chSq[8]:F0},{chSq[9]:F0}]");
+                Assert(diffTflTbl > 0 && diffTfrTbr > 0, "DTS:X 7.1.4 TBL/TBR must be genuinely discrete from TFL/TFR!");
+                Assert(allocDelta == 0 && g0 == 0 && g1 == 0 && g2 == 0,
+                    $"DTS:X 7.1.4 steady-state pipeline MUST allocate 0 B with GC=[0,0,0], got alloc={allocDelta} B, GC=[{g0},{g1},{g2}]");
+                Console.WriteLine($"       -> Full 7.1.4 verified: 03a iacb verbatim (121B), FFmpeg 9.0.1 -f iamf PASS (7 subs/12ch), 4 discrete heights (TFL/TFR/TBL/TBR) + DTS:X 7.1.4 steady-state alloc={allocDelta}B, GC=[{g0},{g1},{g2}]");
+                return;
+            }
+
+            // Fallback steady-state 0 B GC check on PcmTo512FrameAccumulator 12-ch path when corpus absent
+            var acc714 = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 12, 0, "diffuse-height");
+            acc714.SetOutput714(true);
+            short[] pcm12 = new short[960 * 12];
+            int c12 = 0;
+            SourceRemuxer.Frame960Callback sink12 = _ => { c12++; };
+            for (int w = 0; w < 5; w++) acc714.PushNative714Shorts(pcm12, 960, sink12);
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            int fg0 = GC.CollectionCount(0), fg1 = GC.CollectionCount(1), fg2 = GC.CollectionCount(2);
+            long fa0 = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 200; i++) acc714.PushNative714Shorts(pcm12, 960, sink12);
+            long faDelta = GC.GetAllocatedBytesForCurrentThread() - fa0;
+            Assert(faDelta == 0 && GC.CollectionCount(0) == fg0 && GC.CollectionCount(1) == fg1 && GC.CollectionCount(2) == fg2,
+                $"12-ch accumulator steady-state must allocate 0 B, got {faDelta} B");
+            Console.WriteLine($"       -> Full 7.1.4 verified: 03a iacb verbatim (121B), FFmpeg 9.0.1 -f iamf PASS, 4 discrete heights, alloc={faDelta}B, GC=[0,0,0]");
+        }
+
+        private static void VerifyWithFfmpeg714(string inputFmtArgs, string path, string label, bool isRawIamf)
+        {
+            string probeArgs = $"-v error {inputFmtArgs} -show_stream_groups -show_entries stream=codec_name,channels -of default=nw=1 \"{path}\"";
+            using (var p = Process.Start(new ProcessStartInfo("ffprobe", probeArgs)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!)
+            {
+                string stdout = p.StandardOutput.ReadToEnd();
+                string stderr = p.StandardError.ReadToEnd();
+                p.WaitForExit(10000);
+                Assert(p.ExitCode == 0, $"ffprobe failed for {label}: rc={p.ExitCode} err={stderr}");
+                Assert(stdout.Contains("codec_name=opus"), $"ffprobe missing opus stream for {label}: {stdout}");
+                Assert(stdout.Contains("IAMF"), $"ffprobe missing IAMF stream group for {label}: {stdout}");
+                Assert(stdout.Contains("7.1.4") && stdout.Contains("TFL+TFR+TBL+TBR"),
+                    $"ffprobe missing 7.1.4 / TFL+TFR+TBL+TBR layout for {label}: {stdout}");
+                int stereoCnt = stdout.Split(new[] { "channels=2" }, StringSplitOptions.None).Length - 1;
+                int monoCnt = stdout.Split(new[] { "channels=1" }, StringSplitOptions.None).Length - 1;
+                Assert(stereoCnt >= 5 && monoCnt >= 2, $"ffprobe 7.1.4 expected 5 coupled stereo + 2 mono substreams for {label}: stereo={stereoCnt} mono={monoCnt}");
+            }
+
+            string decArgs = isRawIamf
+                ? $"-hide_banner -v error {inputFmtArgs} -i \"{path}\" -filter_complex \"[0:a:0][0:a:1][0:a:2][0:a:3][0:a:4][0:a:5][0:a:6]amerge=inputs=7[a]\" -map \"[a]\" -f null -"
+                : $"-hide_banner -v error {inputFmtArgs} -i \"{path}\" -f null -";
+            using (var p2 = Process.Start(new ProcessStartInfo("ffmpeg", decArgs)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            })!)
+            {
+                string stderr2 = p2.StandardError.ReadToEnd();
+                p2.WaitForExit(10000);
+                Assert(p2.ExitCode == 0 && string.IsNullOrWhiteSpace(stderr2),
+                    $"ffmpeg 7.1.4 decode failed for {label}: rc={p2.ExitCode} err={stderr2}");
+            }
+        }
+
+        // =========================================================================
+        //  8. Default plain71Mode=native-710-iamf ALSA-unavailable clean fallback -> V5b diffuse-height
+        //     + Backward-compatible layoutMode=dual-512-stereo check
+        // =========================================================================
+        public static void TestAlsaUnavailableFallbackAndLayoutModeCompat()
+        {
+            // Verify promoted defaults
+            var defOpts = new RemuxOptions();
+            Assert(defOpts.LayoutMode == "auto-714", $"Default LayoutMode must be auto-714, got {defOpts.LayoutMode}");
+            Assert(defOpts.Plain71Mode == "native-710-iamf", $"Default Plain71Mode must be native-710-iamf, got {defOpts.Plain71Mode}");
+
+            // Case 1: Phase 1.5 plain 7.1 WAV with default plain71Mode=native-710-iamf on a TV WITHOUT ALSA "iamf watermark enable"
+            // MUST cleanly fall back to diffuse-height (V5b, 5.1.2 IAMF, 0 ALSA writes)!
+            var deadAlsa = new MockAlsaBackend { Available = false };
+            var deadMgr = new AlsaWatermarkManager(deadAlsa);
+            byte[] wav71 = BuildShort8ChWav(960 * 3);
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+            var tel1 = new SpatialTelemetryState();
+            using (var src = new StreamRangeSource(new MemoryStream(wav71)))
+            using (var msOut = new MemoryStream())
+            {
+                var sum = SourceRemuxer.RemuxToIamf512Fmp4(src, msOut, enc, new RemuxOptions
+                {
+                    Telemetry = tel1,
+                    WatermarkManager = deadMgr
+                });
+                Assert(sum.Ok, "Phase 1.5 ALSA-unavailable fallback remux must succeed");
+                var val = Fmp4Muxer.ValidateFmp4(msOut.ToArray());
+                Assert(val.Ok && val.Iacb!.LoudspeakerLayout == 3 && val.Iacb.MixSoundSystems.SequenceEqual(new[] { 0, 2 }),
+                    $"ALSA-unavailable fallback MUST emit 5.1.2 (layout=3), got layout={val.Iacb?.LoudspeakerLayout}");
+                Assert(tel1.ActiveLayout == "5.1.2", $"Expected telemetry layout=5.1.2 on fallback, got {tel1.ActiveLayout}");
+                Assert(deadAlsa.Writes.Count == 0 && deadMgr.WriteCount == 0 && !deadMgr.IsModified,
+                    "ALSA-unavailable fallback MUST perform 0 ALSA writes");
+            }
+
+            // Case 2: Phase 2c sidecar with default plain71Mode=native-710-iamf on a TV WITHOUT ALSA control -> falls back to 5.1.2 V5b (126 B desc, 0 writes)!
+            byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+            SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+            byte[] pcm1000 = new byte[1000 * 8 * 2];
+            using (var scFallback = new SpatialShmSidecar(enc, 640, "diffuse-height", ownsEncoder: false, watermarkManager: deadMgr))
+            {
+                WriteShmRequest(shm, 1, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL, payload: pcm1000);
+                int cnt = scFallback.ProcessSingleRequest(shm);
+                Assert(cnt == 1, $"Expected 1 TU on fallback sidecar, got {cnt}");
+                Assert(scFallback.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512, "Sidecar ALSA-unavailable fallback must use 5.1.2");
+                Assert(DetectLeadingDescriptorLen(shm) == 126, "Sidecar fallback TU must carry 126 B 5.1.2 descriptor OBUs");
+                Assert(!scFallback.HasActiveWatermarkLease && deadAlsa.Writes.Count == 0, "Sidecar fallback must hold 0 WM leases & 0 ALSA writes");
+            }
+
+            // Case 3: Backward-compatible layoutMode="dual-512-stereo" keeps true 3D Atmos/DTS:X in 5.1.2 (126 B desc, 5 substreams)!
+            string thdPath = @"E:\tmp\phase0_probe\truehd_atmos.thd";
+            if (File.Exists(thdPath))
+            {
+                byte[] thd = File.ReadAllBytes(thdPath);
+                var okAlsa = new MockAlsaBackend { Value = 1 };
+                var okMgr = new AlsaWatermarkManager(okAlsa);
+                using var scCompat = new SpatialShmSidecar(
+                    enc, 640, "diffuse-height", ownsEncoder: false,
+                    plain71Mode: "native-710-iamf", watermarkManager: okMgr,
+                    layoutMode: "dual-512-stereo");
+                int tus = 0, descLen = 0;
+                uint seq = 10;
+                int lim = Math.Min(thd.Length, 160 * 1024);
+                for (int off = 0; off < lim; off += 8192)
+                {
+                    seq++;
+                    WriteShmRequest(shm, seq, streamGen: 5, flushGen: 0, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_TRUEHD_ES, flags: 0, ptsNs: (ulong)off * 1000UL,
+                        payload: thd.AsSpan(off, Math.Min(8192, lim - off)));
+                    int c = scCompat.ProcessSingleRequest(shm);
+                    if (c > 0 && descLen == 0) descLen = DetectLeadingDescriptorLen(shm);
+                    tus += c;
+                }
+                Assert(tus > 5 && scCompat.SpatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd, "Compat 5.1.2 Atmos failed");
+                Assert(scCompat.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512 && descLen == 126,
+                    $"layoutMode=dual-512-stereo MUST keep Atmos in 5.1.2 (126 B), got {scCompat.ActiveIamfLayout} ({descLen} B)");
+                Assert(okAlsa.Value == 1 && okAlsa.Writes.Count == 0, "Compat 5.1.2 Atmos must keep WM=1 with 0 writes");
+            }
+
+            // Case 4: Plain 5.1/7.1 TrueHD (substreams=2/3, extSub=0, substreamInfo=0x60/0xE0) MUST NOT false-positive as Atmos!
+            byte[] plain51Thd = new byte[32];
+            plain51Thd[4] = 0xF8; plain51Thd[5] = 0x72; plain51Thd[6] = 0x6F; plain51Thd[7] = 0xBA;
+            plain51Thd[20] = 0x20; plain51Thd[21] = 0x60; // substreams=2, extSub=0, substreamInfo=0x60
+            Assert(!AudioBitstreamInspector.Inspect("truehd", plain51Thd).AtmosDetected, "Plain 5.1 TrueHD must NOT trigger AtmosDetected");
+            byte[] plain71Thd = new byte[32];
+            plain71Thd[4] = 0xF8; plain71Thd[5] = 0x72; plain71Thd[6] = 0x6F; plain71Thd[7] = 0xBA;
+            plain71Thd[20] = 0x30; plain71Thd[21] = 0xE0; // substreams=3, extSub=0, substreamInfo=0xE0
+            Assert(!AudioBitstreamInspector.Inspect("truehd", plain71Thd).AtmosDetected, "Plain 7.1 TrueHD must NOT trigger AtmosDetected");
+            byte[] realAtmosHdr = new byte[32];
+            realAtmosHdr[4] = 0xF8; realAtmosHdr[5] = 0x72; realAtmosHdr[6] = 0x6F; realAtmosHdr[7] = 0xBA;
+            realAtmosHdr[20] = 0x43; realAtmosHdr[21] = 0xFC; // substreams=4, extSub=3
+            Assert(AudioBitstreamInspector.Inspect("truehd", realAtmosHdr).AtmosDetected, "TrueHD 4-substream Atmos MUST trigger AtmosDetected");
+
+            Console.WriteLine("       -> ALSA-unavailable fallback (native-710-iamf -> V5b 5.1.2, 0 writes) & layoutMode=dual-512-stereo backward compat PASS");
+        }
+
         private static byte[] BuildMinimalDtsMp4(byte[] sampleBytes, int repeatCount, int channels, int sampleRate)
         {
             static byte[] Box(string fourCc, byte[] payload)
@@ -1440,8 +1881,9 @@ namespace SpatialBridge.Tests
         {
             int len = (int)BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_LEN, 4));
             ReadOnlySpan<byte> rec = shm.AsSpan(SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_HDR_SIZE, len);
-            // Temporal delimiter is 0x20 0x00 right after 126 B (5.1.2) or 113 B (7.1.0) descriptor OBUs!
+            // Temporal delimiter is 0x20 0x00 right after 126 B (5.1.2), 119 B (7.1.4), or 113 B (7.1.0) descriptor OBUs!
             if (len > 128 && rec[0] == 0xF8 && rec[126] == 0x20 && rec[127] == 0x00) return 126;
+            if (len > 121 && rec[0] == 0xF8 && rec[119] == 0x20 && rec[120] == 0x00) return 119;
             if (len > 115 && rec[0] == 0xF8 && rec[113] == 0x20 && rec[114] == 0x00) return 113;
             return -1;
         }
@@ -1476,6 +1918,16 @@ namespace SpatialBridge.Tests
                 (byte[])MonoPkt.Clone(),
                 (byte[])MonoPkt.Clone()
             };
+            public byte[][] EncodeFrame714(ReadOnlySpan<short> interleaved714) => new[]
+            {
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])StereoPkt.Clone(),
+                (byte[])MonoPkt.Clone(),
+                (byte[])MonoPkt.Clone()
+            };
             public void Dispose() { }
         }
 
@@ -1494,6 +1946,15 @@ namespace SpatialBridge.Tests
                     throw new InvalidOperationException("injected-opus-encode-fault");
                 }
                 return _inner.EncodeFrame512(interleaved512);
+            }
+            public byte[][] EncodeFrame714(ReadOnlySpan<short> interleaved714)
+            {
+                if (ThrowNext)
+                {
+                    ThrowNext = false;
+                    throw new InvalidOperationException("injected-opus-encode-fault");
+                }
+                return _inner.EncodeFrame714(interleaved714);
             }
             public void Dispose() => _inner.Dispose();
         }

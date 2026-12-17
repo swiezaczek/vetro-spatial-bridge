@@ -12,6 +12,7 @@ namespace SpatialBridge
         int BitrateBps { get; }
         string BackendName { get; }
         byte[][] EncodeFrame512(ReadOnlySpan<short> pcmInterleavedIamf8Ch);
+        byte[][] EncodeFrame714(ReadOnlySpan<short> pcmInterleavedIamf12Ch);
     }
 
     internal sealed record OpusPreflightResult(
@@ -34,7 +35,10 @@ namespace SpatialBridge
         public const int FrameSamples = 960; // 20 ms @ 48 kHz
         public const int Channels512 = 8;
         public const int Streams512 = 5;
-        public const int CoupledStreams512 = 3; // FL+FR, SL+SR, TFL+TFR; mono: FC, LFE
+        public const int CoupledStreams512 = 3; // FL+FR, SL+SR, TFL+TFR (or BL+BR); mono: FC, LFE
+        public const int Channels714 = 12;
+        public const int Streams714 = 7;
+        public const int CoupledStreams714 = 5; // FL+FR, SL+SR, BL+BR, TFL+TFR, TBL+TBR; mono: FC, LFE
 
         public const int OPUS_OK = 0;
         public const int OPUS_APPLICATION_AUDIO = 2049;
@@ -46,8 +50,9 @@ namespace SpatialBridge
         public const int OPUS_GET_LOOKAHEAD_REQUEST = 4027;
         public const int OPUS_SIGNAL_MUSIC = 3002;
 
-        // IAMF 5.1.2 channel order: [FL, FR, SL, SR, TFL, TFR, FC, LFE]
+        // IAMF 5.1.2 / 7.1.0 channel order (8 ch) and IAMF 7.1.4 channel order (12 ch)
         public static readonly byte[] IdentityMapping512 = { 0, 1, 2, 3, 4, 5, 6, 7 };
+        public static readonly byte[] IdentityMapping714 = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 
         private const string LogicalLibName = "opus";
         private static readonly object ResolveLock = new object();
@@ -221,7 +226,9 @@ namespace SpatialBridge
         internal sealed class NativeOpus512Encoder : IOpus512Encoder
         {
             private readonly OpusMSEncoderHandle _handle;
-            private readonly byte[] _scratch = new byte[16384];
+            private OpusMSEncoderHandle? _handle714;
+            private readonly int _complexity;
+            private readonly byte[] _scratch = new byte[24576];
             private bool _disposed;
 
             public int PreSkipSamples { get; }
@@ -232,7 +239,7 @@ namespace SpatialBridge
             {
                 EnsureResolver();
                 BitrateBps = Math.Clamp(bitrateBps, 192_000, 1_024_000);
-                complexity = Math.Clamp(complexity, 0, 10);
+                _complexity = Math.Clamp(complexity, 0, 10);
 
                 _handle = opus_multistream_encoder_create(
                     SampleRate,
@@ -249,13 +256,7 @@ namespace SpatialBridge
                     throw new InvalidOperationException($"opus_multistream_encoder_create(5.1.2) failed with error {err}");
                 }
 
-                int rc = opus_multistream_encoder_ctl_set_int(_handle, OPUS_SET_BITRATE_REQUEST, BitrateBps);
-                if (rc != OPUS_OK)
-                    throw new InvalidOperationException($"OPUS_SET_BITRATE({BitrateBps}) failed with error {rc}");
-
-                opus_multistream_encoder_ctl_set_int(_handle, OPUS_SET_VBR_REQUEST, 1);
-                opus_multistream_encoder_ctl_set_int(_handle, OPUS_SET_COMPLEXITY_REQUEST, complexity);
-                opus_multistream_encoder_ctl_set_int(_handle, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC);
+                ConfigureEncoder(_handle, BitrateBps, _complexity);
 
                 int lookahead = 312;
                 if (opus_multistream_encoder_ctl_get_int(_handle, OPUS_GET_LOOKAHEAD_REQUEST, out int queried) == OPUS_OK && queried > 0 && queried < 4800)
@@ -263,6 +264,38 @@ namespace SpatialBridge
                     lookahead = queried;
                 }
                 PreSkipSamples = lookahead;
+            }
+
+            private static void ConfigureEncoder(OpusMSEncoderHandle h, int bitrateBps, int complexity)
+            {
+                int rc = opus_multistream_encoder_ctl_set_int(h, OPUS_SET_BITRATE_REQUEST, bitrateBps);
+                if (rc != OPUS_OK)
+                    throw new InvalidOperationException($"OPUS_SET_BITRATE({bitrateBps}) failed with error {rc}");
+
+                opus_multistream_encoder_ctl_set_int(h, OPUS_SET_VBR_REQUEST, 1);
+                opus_multistream_encoder_ctl_set_int(h, OPUS_SET_COMPLEXITY_REQUEST, complexity);
+                opus_multistream_encoder_ctl_set_int(h, OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC);
+            }
+
+            private OpusMSEncoderHandle EnsureHandle714()
+            {
+                if (_handle714 != null) return _handle714;
+                var h = opus_multistream_encoder_create(
+                    SampleRate,
+                    Channels714,
+                    Streams714,
+                    CoupledStreams714,
+                    IdentityMapping714,
+                    OPUS_APPLICATION_AUDIO,
+                    out int err);
+                if (err != OPUS_OK || h.IsInvalid)
+                {
+                    h.Dispose();
+                    throw new InvalidOperationException($"opus_multistream_encoder_create(7.1.4) failed with error {err}");
+                }
+                ConfigureEncoder(h, BitrateBps, _complexity);
+                _handle714 = h;
+                return h;
             }
 
             public byte[][] EncodeFrame512(ReadOnlySpan<short> pcmInterleavedIamf8Ch)
@@ -284,10 +317,32 @@ namespace SpatialBridge
                 return OpusMultistreamSplitter.Split(_scratch.AsSpan(0, encoded), Streams512);
             }
 
+            public byte[][] EncodeFrame714(ReadOnlySpan<short> pcmInterleavedIamf12Ch)
+            {
+                if (_disposed) throw new ObjectDisposedException(nameof(NativeOpus512Encoder));
+                if (pcmInterleavedIamf12Ch.Length < FrameSamples * Channels714)
+                    throw new ArgumentException("Expected at least 960 * 12 interleaved PCM samples.", nameof(pcmInterleavedIamf12Ch));
+
+                var h714 = EnsureHandle714();
+                int encoded;
+                fixed (short* pPcm = pcmInterleavedIamf12Ch)
+                fixed (byte* pOut = _scratch)
+                {
+                    encoded = opus_multistream_encode(h714, pPcm, FrameSamples, pOut, _scratch.Length);
+                }
+
+                if (encoded < 0)
+                    throw new InvalidOperationException($"opus_multistream_encode(7.1.4) failed with error {encoded}");
+
+                return OpusMultistreamSplitter.Split(_scratch.AsSpan(0, encoded), Streams714);
+            }
+
             public void Dispose()
             {
                 if (_disposed) return;
                 _disposed = true;
+                _handle714?.Dispose();
+                _handle714 = null;
                 _handle.Dispose();
             }
         }
@@ -358,6 +413,20 @@ namespace SpatialBridge
         {
             return new[]
             {
+                (byte[])StereoSilence.Clone(),
+                (byte[])StereoSilence.Clone(),
+                (byte[])StereoSilence.Clone(),
+                (byte[])MonoSilence.Clone(),
+                (byte[])MonoSilence.Clone()
+            };
+        }
+
+        public byte[][] EncodeFrame714(ReadOnlySpan<short> pcmInterleavedIamf12Ch)
+        {
+            return new[]
+            {
+                (byte[])StereoSilence.Clone(),
+                (byte[])StereoSilence.Clone(),
                 (byte[])StereoSilence.Clone(),
                 (byte[])StereoSilence.Clone(),
                 (byte[])StereoSilence.Clone(),

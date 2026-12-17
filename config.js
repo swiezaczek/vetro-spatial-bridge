@@ -8,9 +8,9 @@ var DEFAULTS = {
     idleTimeoutSec: 15,
     includeTestVideo: true,
     testDurationSec: 18,
-    layoutMode: 'dual-512-stereo',
+    layoutMode: 'auto-714',
     upmixMode: 'diffuse-height',
-    plain71Mode: 'diffuse-height',
+    plain71Mode: 'native-710-iamf',
     enableDtsXObjects: false,
     systemWideMode: false,
     systemWideAllSw: false,
@@ -18,9 +18,9 @@ var DEFAULTS = {
     systemWidePatchProfile: 'phase2c'
 };
 
-var VALID_LAYOUT_MODES = ['dual-512-stereo'];
+var VALID_LAYOUT_MODES = ['auto-714', 'dual-512-stereo'];
 var VALID_UPMIX_MODES = ['diffuse-height', 'purist-510', 'elevate-surrounds', 'rear-to-height', 'direct'];
-var VALID_PLAIN71_MODES = ['diffuse-height', 'purist-510', 'native-710-iamf'];
+var VALID_PLAIN71_MODES = ['native-710-iamf', 'diffuse-height', 'purist-510'];
 var VALID_PATCH_PROFILES = ['phase2c', 'full', 'mmf-only', 'ff-only', 'mmf-no-autoplug'];
 
 function clampInt(val, min, max, fallback) {
