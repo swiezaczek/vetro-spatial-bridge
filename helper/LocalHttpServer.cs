@@ -27,6 +27,74 @@ namespace SpatialBridge
         public bool AllowFfmpegCli { get; set; } = false;
         public bool SystemWideMode { get; set; } = false;
         public bool SystemWideAllSw { get; set; } = false;
+        public string SystemWidePatchProfile { get; set; } = "full";
+    }
+
+    /// <summary>
+    /// Crash-loop circuit breaker for Phase 2b System-Wide muse-server patching.
+    /// Trips and refuses further re-patching if muse-server restarts >= MaxRestartsInWindow
+    /// times within WindowMs (default: 2 restarts within 120 seconds of patching).
+    /// </summary>
+    internal sealed class SystemWideCircuitBreaker
+    {
+        public const int DefaultMaxRestarts = 2;
+        public const long DefaultWindowMs = 120_000L;
+
+        private readonly int _maxRestarts;
+        private readonly long _windowMs;
+        private readonly List<long> _restartTimestampsMs = new List<long>();
+        private int _lastPatchedPid;
+        private long _lastPatchedAtMs;
+
+        public bool Tripped { get; private set; }
+        public string Reason { get; private set; } = "";
+        public int RestartsInWindow => _restartTimestampsMs.Count;
+        public int LastPatchedPid => _lastPatchedPid;
+
+        public SystemWideCircuitBreaker(int maxRestarts = DefaultMaxRestarts, long windowMs = DefaultWindowMs)
+        {
+            _maxRestarts = Math.Max(1, maxRestarts);
+            _windowMs = Math.Max(5_000L, windowMs);
+        }
+
+        public void RecordPatchSuccess(int pid, long nowMs)
+        {
+            if (pid > 0)
+            {
+                _lastPatchedPid = pid;
+                _lastPatchedAtMs = nowMs;
+            }
+        }
+
+        /// <summary>
+        /// Observes current muse-server PID. Returns true if the circuit breaker just tripped
+        /// (or is already tripped), meaning caller MUST NOT re-patch and MUST auto-disable.
+        /// </summary>
+        public bool ObservePid(int currentPid, long nowMs)
+        {
+            if (Tripped) return true;
+            if (currentPid <= 0 || _lastPatchedPid <= 0 || currentPid == _lastPatchedPid)
+                return false;
+
+            _restartTimestampsMs.RemoveAll(ts => (nowMs - ts) > _windowMs);
+            if (_lastPatchedAtMs > 0 && (nowMs - _lastPatchedAtMs) <= _windowMs)
+            {
+                _restartTimestampsMs.Add(nowMs);
+            }
+            else
+            {
+                _restartTimestampsMs.Clear();
+                _restartTimestampsMs.Add(nowMs);
+            }
+
+            if (_restartTimestampsMs.Count >= _maxRestarts)
+            {
+                Tripped = true;
+                Reason = $"muse-server-crash-loop({_restartTimestampsMs.Count} restarts within {_windowMs / 1000}s; pid {_lastPatchedPid}->{currentPid})";
+                return true;
+            }
+            return false;
+        }
     }
 
     /// <summary>
@@ -66,6 +134,7 @@ namespace SpatialBridge
         private SpatialShmSidecar? _sidecar;
         private SystemWidePatchResult? _lastPatchResult;
         private int _lastPatchedMusePid;
+        private readonly SystemWideCircuitBreaker _circuitBreaker = new SystemWideCircuitBreaker();
 
         public int BoundPort => _boundPort;
 
@@ -87,7 +156,7 @@ namespace SpatialBridge
             TouchActivity();
             if (!string.IsNullOrWhiteSpace(_opts.LogFilePath))
                 HelperLogger.Configure(_opts.LogFilePath);
-            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} bitrate={_opts.BitrateKbps} upmix={_opts.UpmixMode} allSw={_opts.SystemWideAllSw}");
+            HelperLogger.Info($"server start pid={Compat.ProcessId} port={_boundPort} mode={(_opts.SystemWideMode ? "system-wide" : "on-demand")} profile={SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile)} bitrate={_opts.BitrateKbps} upmix={_opts.UpmixMode} allSw={_opts.SystemWideAllSw}");
 
             Task? systemWideWatcher = null;
             if (_opts.SystemWideMode)
@@ -126,8 +195,8 @@ namespace SpatialBridge
                     try { await systemWideWatcher; } catch { }
                 }
                 StopSystemWideAndRestore();
-                WriteStatusFile("stopped");
-                HelperLogger.Info($"server stopped pid={Compat.ProcessId} totalServed={Volatile.Read(ref _totalServed)}");
+                WriteStatusFile(_circuitBreaker.Tripped ? "circuit-breaker-tripped" : "stopped");
+                HelperLogger.Info($"server stopped pid={Compat.ProcessId} totalServed={Volatile.Read(ref _totalServed)} circuitBreakerTripped={_circuitBreaker.Tripped}");
             }
         }
 
@@ -140,9 +209,13 @@ namespace SpatialBridge
                 if (Compat.IsLinux())
                 {
                     _sidecar.StartLinuxWorker(SpatialShmProtocol.DefaultShmPath);
-                    _lastPatchResult = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw);
+                    string profile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
+                    _lastPatchResult = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw, profile);
                     if (_lastPatchResult.Ok)
+                    {
                         _lastPatchedMusePid = _lastPatchResult.MusePid;
+                        _circuitBreaker.RecordPatchSuccess(_lastPatchResult.MusePid, Compat.MonotonicMs());
+                    }
                 }
                 else
                 {
@@ -174,14 +247,42 @@ namespace SpatialBridge
                 {
                     int pid = SystemWidePatcher.FindMuseServerPid();
                     if (pid <= 0) continue;
-                    // Re-apply idempotently on muse-server restart OR when lazy-loaded libgstffmpeg.so appears
-                    // Never spam retries on the same PID after an OTA/fail-closed block.
-                    bool otaBlockedSamePid = _lastPatchResult != null && _lastPatchResult.OtaBlocked && _lastPatchResult.MusePid == pid;
-                    if (!otaBlockedSamePid && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < 10))
+
+                    long nowMs = Compat.MonotonicMs();
+                    if (_lastPatchedMusePid > 0 && pid != _lastPatchedMusePid)
                     {
-                        var r = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw);
+                        HelperLogger.Warn($"muse-server PID changed {_lastPatchedMusePid} -> {pid} while Phase 2b active");
+                        if (_circuitBreaker.ObservePid(pid, nowMs))
+                        {
+                            HelperLogger.Error($"CIRCUIT BREAKER TRIPPED: {_circuitBreaker.Reason} — auto-disabling Phase 2b without re-patching!");
+                            _lastPatchResult = new SystemWidePatchResult
+                            {
+                                Ok = false,
+                                OtaBlocked = true,
+                                MusePid = pid,
+                                PatchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
+                                Message = "circuit-breaker-tripped:" + _circuitBreaker.Reason
+                            };
+                            WriteStatusFile("circuit-breaker-tripped");
+                            RequestStop();
+                            break;
+                        }
+                    }
+
+                    // Re-apply idempotently on single muse-server restart OR when lazy-loaded libgstffmpeg.so appears
+                    // Never spam retries on the same PID after an OTA/fail-closed block.
+                    string profile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
+                    int expPatches = _lastPatchResult?.ExpectedPatches > 0 ? _lastPatchResult.ExpectedPatches : 10;
+                    bool otaBlockedSamePid = _lastPatchResult != null && _lastPatchResult.OtaBlocked && _lastPatchResult.MusePid == pid;
+                    if (!otaBlockedSamePid && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < expPatches))
+                    {
+                        var r = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw, profile);
                         _lastPatchResult = r;
-                        if (r.Ok) _lastPatchedMusePid = r.MusePid;
+                        if (r.Ok)
+                        {
+                            _lastPatchedMusePid = r.MusePid;
+                            _circuitBreaker.RecordPatchSuccess(r.MusePid, nowMs);
+                        }
                     }
                     WriteStatusFile("system-wide");
                 }
@@ -271,8 +372,15 @@ namespace SpatialBridge
                         systemWideMode = _opts.SystemWideMode,
                         systemWide = _opts.SystemWideMode ? new
                         {
+                            patchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
                             patch = _lastPatchResult,
-                            sidecar = _sidecar?.GetTelemetry()
+                            sidecar = _sidecar?.GetTelemetry(),
+                            circuitBreaker = new
+                            {
+                                tripped = _circuitBreaker.Tripped,
+                                reason = _circuitBreaker.Reason,
+                                restartsInWindow = _circuitBreaker.RestartsInWindow
+                            }
                         } : null
                     }, ct);
                     return;
@@ -286,8 +394,15 @@ namespace SpatialBridge
                         ok = true,
                         systemWideMode = _opts.SystemWideMode,
                         systemWideAllSw = _opts.SystemWideAllSw,
+                        patchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
                         patch = _lastPatchResult,
-                        sidecar = _sidecar?.GetTelemetry()
+                        sidecar = _sidecar?.GetTelemetry(),
+                        circuitBreaker = new
+                        {
+                            tripped = _circuitBreaker.Tripped,
+                            reason = _circuitBreaker.Reason,
+                            restartsInWindow = _circuitBreaker.RestartsInWindow
+                        }
                     }, ct);
                     return;
                 }
@@ -731,6 +846,12 @@ namespace SpatialBridge
                     bitrateKbps = _opts.BitrateKbps,
                     idleTimeoutSec = _opts.IdleTimeoutSec,
                     upmixMode = _opts.UpmixMode,
+                    systemWideMode = _opts.SystemWideMode,
+                    patchProfile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile),
+                    circuitBreakerTripped = _circuitBreaker.Tripped,
+                    circuitBreakerReason = _circuitBreaker.Reason,
+                    museRestartsInWindow = _circuitBreaker.RestartsInWindow,
+                    breadcrumbs = _sidecar?.GetTelemetry()?.Breadcrumbs,
                     updatedUtc = DateTime.UtcNow.ToString("o")
                 }, JsonOpts);
                 string tmp = _opts.StatusFilePath + ".tmp";

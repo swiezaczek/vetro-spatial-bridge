@@ -12,11 +12,13 @@ var DEFAULTS = {
     upmixMode: 'elevate-surrounds',
     systemWideMode: false,
     systemWideAllSw: false,
-    systemWidePpWhitelist: true
+    systemWidePpWhitelist: true,
+    systemWidePatchProfile: 'full'
 };
 
 var VALID_LAYOUT_MODES = ['dual-512-stereo'];
 var VALID_UPMIX_MODES = ['elevate-surrounds', 'rear-to-height', 'direct'];
+var VALID_PATCH_PROFILES = ['full', 'mmf-only', 'ff-only', 'mmf-no-autoplug'];
 
 function clampInt(val, min, max, fallback) {
     var n = typeof val === 'number' ? val : parseInt(val, 10);
@@ -61,6 +63,9 @@ function normalize(raw) {
     var upmixMode = String(raw.upmixMode || DEFAULTS.upmixMode).toLowerCase();
     if (VALID_UPMIX_MODES.indexOf(upmixMode) < 0) upmixMode = DEFAULTS.upmixMode;
 
+    var patchProfile = String(raw.systemWidePatchProfile || DEFAULTS.systemWidePatchProfile).toLowerCase();
+    if (VALID_PATCH_PROFILES.indexOf(patchProfile) < 0) patchProfile = DEFAULTS.systemWidePatchProfile;
+
     return {
         enabled: raw.enabled === true,
         listenPort: listenPort,
@@ -73,7 +78,8 @@ function normalize(raw) {
         upmixMode: upmixMode,
         systemWideMode: raw.systemWideMode === true,
         systemWideAllSw: raw.systemWideAllSw === true,
-        systemWidePpWhitelist: raw.systemWidePpWhitelist !== false
+        systemWidePpWhitelist: raw.systemWidePpWhitelist !== false,
+        systemWidePatchProfile: patchProfile
     };
 }
 
@@ -81,5 +87,6 @@ module.exports = {
     DEFAULTS: DEFAULTS,
     VALID_LAYOUT_MODES: VALID_LAYOUT_MODES,
     VALID_UPMIX_MODES: VALID_UPMIX_MODES,
+    VALID_PATCH_PROFILES: VALID_PATCH_PROFILES,
     normalize: normalize
 };

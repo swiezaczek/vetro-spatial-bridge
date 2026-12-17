@@ -43,6 +43,8 @@ function formatReport(info) {
         'timestamp: ' + String(info.timestamp || new Date().toISOString()),
         'enabled: ' + String(Boolean(info.enabled)),
         'systemWideMode: ' + String(Boolean(info.systemWideMode)),
+        'systemWidePatchProfile: ' + String(info.systemWidePatchProfile || 'full'),
+        'circuitBreaker: ' + (info.circuitBreaker && info.circuitBreaker.tripped ? ('TRIPPED (' + String(info.circuitBreaker.reason || '') + ')') : 'armed'),
         'proxyListening: ' + String(Boolean(info.proxyListening)),
         'listenPort: ' + String(info.listenPort || 0),
         'helperUnitState: ' + String(info.helperUnitState || 'inactive'),

@@ -38,6 +38,7 @@ namespace SpatialBridge.Tests
             Run("v0.3.0 Phase 2b Thumb2Emitter branch/call encoders round-trip cleanly", TestThumb2EmitterRoundTrip);
             Run("v0.3.0 Phase 2b SystemWidePatcher verifies S95H real binaries, applies + restores byte-for-byte, and fails closed on OTA mismatch", TestS95hSystemWidePatchAndRestoreOffline);
             Run("v0.3.1 Phase 2b SystemWidePatcher resolves prelinked S95H libc-2.30.so (vaddr=0x42e10000) from real muse-server-maps.txt with exact VAs", TestS95hRealMuseMapsAndPrelinkedLibc230);
+            Run("v0.3.2 Phase 2b SystemWideCircuitBreaker trips on 2 restarts in 120s and ignores restarts outside window", TestSystemWideCircuitBreaker);
             Run("v0.3.1 HelperLogger enforces 64 KiB bounded RAM rotation without throwing", TestHelperLoggerBoundedRotation);
             await RunAsync("v0.3.0 Phase 2b LocalHttpServer exposes /internal/system-wide-status and stays alive in SystemWideMode", TestSystemWideServerMode);
 
@@ -929,6 +930,12 @@ namespace SpatialBridge.Tests
 
             byte[] bl = Thumb2Emitter.EncodeBL(0x0c5f7eu, 0x0dd500u);
             Assert(Thumb2Emitter.TryDecodeBL(bl, 0, 0x0c5f7eu, out uint tbl) && tbl == 0x0dd500u, "BL round-trip");
+
+            byte[] blx = Thumb2Emitter.EncodeBLX(0x0b85a4u, 0x022888u);
+            Assert(Thumb2Emitter.TryDecodeBLX(blx, 0, 0x0b85a4u, out uint tblx) && tblx == 0x022888u, "BLX round-trip");
+
+            byte[] bcc16 = Thumb2Emitter.EncodeBcc16(0x0b8590u, 0x0b85c6u, Thumb2Emitter.COND_NE);
+            Assert(Thumb2Emitter.TryDecodeBcc16(bcc16, 0, 0x0b8590u, out uint c16, out uint tb16) && c16 == Thumb2Emitter.COND_NE && tb16 == 0x0b85c6u, "Bcc16 round-trip");
         }
 
         private static void TestS95hSystemWidePatchAndRestoreOffline()
@@ -951,6 +958,23 @@ namespace SpatialBridge.Tests
             Assert(plan.MmfPatches.Count == 7, $"MmfPatches={plan.MmfPatches.Count}");
             Assert(plan.CaveFileOffset == SystemWidePatcher.CAVE_DEFAULT_OFFSET, $"CaveOff=0x{plan.CaveFileOffset:x}");
             Assert(plan.CaveMaxBytes == 2888u, $"CaveMax={plan.CaveMaxBytes}");
+            Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "full") == 10, "full=10");
+            Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "mmf-only") == 7, "mmf-only=7");
+            Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "ff-only") == 3, "ff-only=3");
+            Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan, "mmf-no-autoplug") == 9, "mmf-no-autoplug=9");
+
+            // Regression guard for Run 2 crash: verify mmf_autoplug_truehd_noini calls EXACT strstr@plt (0x022888, NOT 0x022870!)
+            var apSite = plan.MmfPatches.First(p => p.Label == "mmf_autoplug_truehd_noini");
+            bool foundExactBlx = false;
+            for (uint off = 0; off + 4u <= (uint)apSite.Replacement.Length; off += 2u)
+            {
+                if (Thumb2Emitter.TryDecodeBLX(apSite.Replacement, off, apSite.FileOffset + off, out uint blxTgt))
+                {
+                    Assert(blxTgt == 0x022888u, $"mmf_autoplug blx target MUST be exact strstr@plt 0x022888, got 0x{blxTgt:x8}");
+                    foundExactBlx = true;
+                }
+            }
+            Assert(foundExactBlx, "mmf_autoplug_truehd_noini must contain verified blx 0x022888");
 
             // Build SpatialCave with synthetic runtime base + symbol VAs
             var fakeSyms = new Dictionary<string, uint>(StringComparer.Ordinal);
@@ -966,7 +990,7 @@ namespace SpatialBridge.Tests
             // Verify entire cave stays strictly inside single 4 KiB page 0x139000..0x139fff!
             Assert((cave.CaveFileOffset >> 12) == ((cave.CaveFileOffset + (uint)cave.TotalBytes - 1u) >> 12), "Cave must fit inside a single 4 KiB r-xp page");
 
-            // Optional dump for Capstone instruction-by-instruction verification
+            // Optional dump for Capstone instruction-by-instruction verification of cave + ALL 10 patch sites!
             if (Environment.GetEnvironmentVariable("SPATIAL_DUMP_CAVE") == "1")
             {
                 var apPatch = plan.MmfPatches.First(p => p.Label == "mmf_autoplug_truehd_noini");
@@ -980,6 +1004,8 @@ namespace SpatialBridge.Tests
                     caveHex = Compat.ToHexLower(cave.CaveBytes),
                     apOff = apPatch.FileOffset,
                     apHex = Compat.ToHexLower(apPatch.Replacement),
+                    mmfPatches = plan.MmfPatches.Select(p => new { label = p.Label, off = p.FileOffset, hex = Compat.ToHexLower(p.Replacement) }).ToArray(),
+                    ffPatches = plan.FfPatches.Select(p => new { label = p.Label, off = p.FileOffset, hex = Compat.ToHexLower(p.Replacement) }).ToArray(),
                     hookSiteOff = plan.HookSiteFileOffset,
                     hookContOff = plan.HookContFileOffset,
                     funEd500Off = plan.FunEd500FileOffset
@@ -1081,11 +1107,13 @@ namespace SpatialBridge.Tests
                 out var missing,
                 out var rejectedIfunc,
                 out var diagNotes,
+                out var expFirst4,
                 libcSyms);
 
             Assert(missing.Count == 0, "Missing libc symbols on real S95H maps: " + string.Join(",", missing));
             Assert(rejectedIfunc.Count == 0, "Unexpected IFUNC symbols: " + string.Join(",", rejectedIfunc));
             Assert(resolved.Count == 8, $"Expected 8 resolved libc symbols, got {resolved.Count}");
+            Assert(expFirst4.Count == 8, $"Expected 8 expectedFirstBytes entries, got {expFirst4.Count}");
             Assert(diagNotes.Any(n => n.Contains("libc-2.30.so") && n.Contains("rxp_vaddr=0x42e10000")), "Expected prelinked rxp_vaddr diag note: " + string.Join("; ", diagNotes));
 
             // Verify EXACT prelinked load-biased VAs inside [0xf7bdf000, 0xf7d0a000) (libc-2.30.so wins over libpthread!)
@@ -1105,7 +1133,62 @@ namespace SpatialBridge.Tests
                 uint got = resolved[kv.Key];
                 Assert(got == kv.Value, $"Prelinked VA mismatch for {kv.Key}: expected 0x{kv.Value:x8}, got 0x{got:x8}");
                 Assert(got >= libcMap.Start && got < libcMap.End, $"Resolved VA out of libc r-xp bounds for {kv.Key}: 0x{got:x8}");
+                Assert(expFirst4.TryGetValue(kv.Key, out byte[]? b4) && b4.Length == 4, $"Missing first4 bytes for {kv.Key}");
             }
+
+            // Full 30/30 resolution test across ALL 3 REAL prelinked S95H libraries from Run 1 + Run 2!
+            string run2Dir = @"E:\tmp\s95h-phase2b-run2\s95h-p2b-run2";
+            string gstPath = Path.Combine(run2Dir, "libgstreamer-1.0.so.0.2208.0");
+            string glibPath = Path.Combine(run2Dir, "libglib-2.0.so.0.8000.5");
+            string maps2Path = Path.Combine(run2Dir, "muse-server-maps-stock-after.txt");
+            if (File.Exists(gstPath) && File.Exists(glibPath) && File.Exists(maps2Path))
+            {
+                var maps2 = SystemWidePatcher.ParseProcMapsRxpLines(File.ReadLines(maps2Path));
+                byte[] gstBytes = File.ReadAllBytes(gstPath);
+                byte[] glibBytes = File.ReadAllBytes(glibPath);
+                var all30 = SystemWidePatcher.ResolveRuntimeSymbols(
+                    maps2,
+                    p =>
+                    {
+                        string bn = Path.GetFileName(p);
+                        if (bn == "libgstreamer-1.0.so.0.2208.0") return gstBytes;
+                        if (bn == "libglib-2.0.so.0.8000.5") return glibBytes;
+                        if (bn == "libc-2.30.so") return libcBytes;
+                        if (bn == "libpthread-2.30.so") return pthreadBytes;
+                        if (bn == "libdl-2.30.so") return dlBytes;
+                        return null;
+                    },
+                    out var miss30,
+                    out var ifunc30,
+                    out var diag30,
+                    out var first4_30);
+                Assert(miss30.Count == 0, "Missing symbols in full 30/30 S95H check: " + string.Join(",", miss30));
+                Assert(ifunc30.Count == 0, "Unexpected IFUNCs in full 30/30 check: " + string.Join(",", ifunc30));
+                Assert(all30.Count == 30 && first4_30.Count == 30, $"Expected 30/30 symbols + first4 bytes, got {all30.Count}/{first4_30.Count}");
+                Assert(diag30.Any(n => n.Contains("libgstreamer-1.0.so.0.2208.0") && n.Contains("rxp_vaddr=0x47450000")), "Missing prelinked libgstreamer diag");
+                Assert(diag30.Any(n => n.Contains("libglib-2.0.so.0.8000.5") && n.Contains("rxp_vaddr=0x43480000")), "Missing prelinked libglib diag");
+                Assert(diag30.Any(n => n.Contains("libc-2.30.so") && n.Contains("rxp_vaddr=0x42e10000")), "Missing prelinked libc diag");
+            }
+        }
+
+        private static void TestSystemWideCircuitBreaker()
+        {
+            var cb = new SystemWideCircuitBreaker(maxRestarts: 2, windowMs: 120_000L);
+            cb.RecordPatchSuccess(1000, 10_000L);
+            Assert(!cb.ObservePid(1000, 15_000L), "Same PID must not trip");
+            Assert(!cb.ObservePid(1001, 40_000L), "1st restart within 120s must not trip yet");
+            Assert(cb.RestartsInWindow == 1 && !cb.Tripped, "Expected 1 restart recorded");
+            cb.RecordPatchSuccess(1001, 40_000L);
+            Assert(cb.ObservePid(1002, 70_000L), "2nd restart within 120s MUST trip circuit breaker");
+            Assert(cb.Tripped && cb.Reason.Contains("muse-server-crash-loop"), $"Expected crash-loop reason, got: {cb.Reason}");
+
+            // Restarts spaced > 120s apart should NOT trip
+            var cbSlow = new SystemWideCircuitBreaker(maxRestarts: 2, windowMs: 120_000L);
+            cbSlow.RecordPatchSuccess(2000, 10_000L);
+            Assert(!cbSlow.ObservePid(2001, 50_000L), "1st restart");
+            cbSlow.RecordPatchSuccess(2001, 50_000L);
+            Assert(!cbSlow.ObservePid(2002, 250_000L), "Restart 200s later (>120s window) must reset window and NOT trip");
+            Assert(!cbSlow.Tripped && cbSlow.RestartsInWindow == 1, "Fresh window should have count=1");
         }
 
         private static void TestHelperLoggerBoundedRotation()

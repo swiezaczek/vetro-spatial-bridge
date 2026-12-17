@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.3.1-beta.1';
+var VERSION = '0.3.2-beta.1';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 
@@ -99,9 +99,11 @@ module.exports = function (ctx) {
     var lastSelfTest = null;
     var lastSystemWideVerify = null;
     var lastSystemWideState = null;
+    var lastCircuitBreaker = null;
     var lastPpWhitelist = null;
     var lastDiagnosticReport = '';
     var lastStatus = { unitState: 'inactive', audioBridgeState: 'inactive', staged: false, helper: null };
+    var swMonitorTimer = null;
     var proxyServer = null;
     var proxyListening = false;
     var proxyPortBound = 0;
@@ -444,12 +446,57 @@ module.exports = function (ctx) {
                 });
             }
             lastSystemWideState = sw;
+            lastCircuitBreaker = (sw && sw.circuitBreaker) || null;
+            startSystemWideMonitor();
             log('Phase 2b System-Wide Eclipsa Audio enabled (' + String(patch.message || 'ok') + ')');
             return refreshLiveStatus();
         });
     }
 
+    function stopSystemWideMonitor() {
+        if (swMonitorTimer) {
+            try { clearInterval(swMonitorTimer); } catch (e) {}
+            swMonitorTimer = null;
+        }
+    }
+
+    function handleCircuitBreakerIfTripped(st, swBody) {
+        var h = st && st.helper;
+        var cb = (swBody && swBody.circuitBreaker) || null;
+        var tripped = Boolean(
+            (cb && cb.tripped) ||
+            (h && (h.circuitBreakerTripped === true || h.state === 'circuit-breaker-tripped'))
+        );
+        if (!tripped) return Promise.resolve(false);
+        var reason = (cb && cb.reason) || (h && h.circuitBreakerReason) || 'muse-server-crash-loop';
+        lastCircuitBreaker = { tripped: true, reason: String(reason), atUtc: new Date().toISOString() };
+        lastError = 'circuit-breaker-tripped: ' + String(reason);
+        log('CIRCUIT BREAKER TRIPPED (' + reason + ') — persisting systemWideMode=false & restoring stock');
+        saveConfig({ systemWideMode: false });
+        return disableSystemWide(true).then(function () { return true; });
+    }
+
+    function startSystemWideMonitor() {
+        stopSystemWideMonitor();
+        if (typeof ctx.execute !== 'function') return;
+        swMonitorTimer = setInterval(function () {
+            var cfg = getConfig();
+            if (!cfg.systemWideMode) {
+                stopSystemWideMonitor();
+                return;
+            }
+            helper.readStatus().then(function (st) {
+                lastStatus = st;
+                return handleCircuitBreakerIfTripped(st, null);
+            }).catch(function () {});
+        }, 10000);
+        if (swMonitorTimer && typeof swMonitorTimer.unref === 'function') {
+            swMonitorTimer.unref();
+        }
+    }
+
     function disableSystemWide(preserveState) {
+        stopSystemWideMonitor();
         if (typeof ctx.execute !== 'function') {
             if (!preserveState) lastSystemWideState = null;
             return Promise.resolve(status());
@@ -503,7 +550,13 @@ module.exports = function (ctx) {
                 : Promise.resolve(null);
             return Promise.all([ppP, swP]).then(function (res) {
                 if (res[0]) lastPpWhitelist = res[0];
-                if (res[1] && res[1].ok && res[1].body) lastSystemWideState = res[1].body;
+                var swBody = (res[1] && res[1].ok && res[1].body) ? res[1].body : null;
+                if (swBody) lastSystemWideState = swBody;
+                if (cfg.systemWideMode) {
+                    return handleCircuitBreakerIfTripped(st, swBody).then(function () {
+                        return status();
+                    });
+                }
                 return status();
             });
         }, function (err) {
@@ -529,6 +582,7 @@ module.exports = function (ctx) {
 
     function stop() {
         running = false;
+        stopSystemWideMonitor();
         return serial(function () {
             return stopLocalProxy().then(function () {
                 if (typeof ctx.execute !== 'function') return null;
@@ -567,8 +621,10 @@ module.exports = function (ctx) {
             enabled: cfg.enabled,
             mode: cfg.systemWideMode ? 'system-wide+proxy' : 'on-demand',
             systemWideMode: cfg.systemWideMode,
+            systemWidePatchProfile: cfg.systemWidePatchProfile,
             systemWideVerify: lastSystemWideVerify,
             systemWideState: lastSystemWideState,
+            circuitBreaker: lastCircuitBreaker,
             ppWhitelist: lastPpWhitelist,
             proxyListening: proxyListening,
             listenPort: proxyPortBound || cfg.listenPort,
@@ -685,9 +741,11 @@ module.exports = function (ctx) {
             readJsonBody(req, MAX_BODY).then(function (body) {
                 return serial(function () {
                     lastError = null;
+                    lastCircuitBreaker = null;
                     var patch = { systemWideMode: true };
                     if (body && typeof body.systemWideAllSw === 'boolean') patch.systemWideAllSw = body.systemWideAllSw;
                     if (body && typeof body.systemWidePpWhitelist === 'boolean') patch.systemWidePpWhitelist = body.systemWidePpWhitelist;
+                    if (body && typeof body.systemWidePatchProfile === 'string') patch.systemWidePatchProfile = body.systemWidePatchProfile;
                     var next = saveConfig(patch);
                     return enableSystemWide(next).catch(function (err) {
                         saveConfig({ systemWideMode: false });
@@ -747,6 +805,8 @@ module.exports = function (ctx) {
                         timestamp: new Date().toISOString(),
                         enabled: st.enabled,
                         systemWideMode: st.systemWideMode,
+                        systemWidePatchProfile: st.systemWidePatchProfile,
+                        circuitBreaker: st.circuitBreaker,
                         proxyListening: st.proxyListening,
                         listenPort: st.listenPort,
                         helperUnitState: st.helperUnitState,

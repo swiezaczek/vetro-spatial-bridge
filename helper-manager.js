@@ -128,7 +128,7 @@ function delayMs(ms) {
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
-    var expectedVersion = String(opts.version || '0.3.1-beta.1');
+    var expectedVersion = String(opts.version || '0.3.2-beta.1');
     var execFn = opts.execute;
     var healthFn = typeof opts.probeHealth === 'function' ? opts.probeHealth : probeHelperHealth;
     var log = typeof opts.log === 'function' ? opts.log : function () {};
@@ -417,6 +417,9 @@ function createHelperManager(opts) {
             ];
             if (norm.systemWideAllSw) {
                 args.push('--system-wide-all-sw');
+            }
+            if (norm.systemWidePatchProfile && norm.systemWidePatchProfile !== 'full') {
+                args.push('--system-wide-profile', norm.systemWidePatchProfile);
             }
             var parts = [];
             for (var i = 0; i < args.length; i++) {

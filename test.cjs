@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.3.1-beta.1');
+        assert.strictEqual(m.version, '0.3.2-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -203,8 +203,12 @@ chain = chain.then(function () {
         assert.strictEqual(c.testDurationSec, 60);
         assert.strictEqual(c.upmixMode, 'rear-to-height');
 
-        var bad = configLib.normalize({ upmixMode: 'bogus' });
+        var bad = configLib.normalize({ upmixMode: 'bogus', systemWidePatchProfile: 'bogus' });
         assert.strictEqual(bad.upmixMode, 'elevate-surrounds');
+        assert.strictEqual(bad.systemWidePatchProfile, 'full');
+        assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'mmf-only' }).systemWidePatchProfile, 'mmf-only');
+        assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'ff-only' }).systemWidePatchProfile, 'ff-only');
+        assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'mmf-no-autoplug' }).systemWidePatchProfile, 'mmf-no-autoplug');
     });
 });
 
@@ -445,7 +449,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.3.1-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.3.2-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
@@ -736,6 +740,59 @@ chain = chain.then(function () {
             assert.strictEqual(cfgStore.systemWideMode, false, 'systemWideMode must roll back to false');
             assert.ok(cmds.some(function (c) { return c.indexOf('umount') >= 0; }), 'Must automatically unmount pp-whitelist on patch refusal');
             assert.ok(cmds.some(function (c) { return c.indexOf('rm -f /tmp/vetro-spatial-bridge/status.json /dev/shm/vetro_spatial_shm') >= 0; }), 'Must stop sidecar & clean /dev/shm while preserving helper.log');
+        });
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('v0.3.2 Phase 2b circuit breaker auto-disables, persists systemWideMode=false, and restores stock on crash loop', function () {
+        var cfgStore = { enabled: true, systemWideMode: true, listenPort: 47622, helperPort: 47623, systemWidePatchProfile: 'mmf-only' };
+        var cmds = [];
+        var mockExec = function (cmd) {
+            cmds.push(cmd);
+            if (cmd.indexOf('AUDIO=') >= 0) {
+                return Promise.resolve({
+                    exit_code: 0,
+                    stdout: 'UNIT=inactive\nAUDIO=inactive AUDIO_PID=0 AUDIO_MNT=0\nSTAGED=1\n{"state":"circuit-breaker-tripped","circuitBreakerTripped":true,"circuitBreakerReason":"muse-server-crash-loop(2 restarts within 120s)"}\n'
+                });
+            }
+            if (cmd.indexOf('--restore-system-wide') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: '{"ok":true,"appliedPatches":7,"message":"restored-stock"}\n' });
+            }
+            if (cmd.indexOf('PP_JSON_BEGIN') >= 0) {
+                return Promise.resolve({ exit_code: 0, stdout: 'PP_PATH=/etc/multimedia/models/plusplayer_whitelist_conf.ini\nPP_MOUNTED=0\nPP_JSON_BEGIN\n{"pp_allow_all_HTTP_apps":true}\nPP_JSON_END\n' });
+            }
+            return Promise.resolve({ exit_code: 0, stdout: 'OK\n' });
+        };
+        var plugin = createPlugin({
+            dir: __dirname,
+            execute: mockExec,
+            config: {
+                get: function () { return cfgStore; },
+                set: function (v) { cfgStore = v; }
+            }
+        });
+
+        return new Promise(function (resolve) {
+            var req = new EventEmitter();
+            req.method = 'GET';
+            req.url = '/status';
+            var out = { code: 0, body: '' };
+            var res = {
+                writableEnded: false,
+                finished: false,
+                writeHead: function (c) { out.code = c; },
+                end: function (b) { out.body = String(b || ''); res.finished = true; resolve(out); }
+            };
+            plugin.route(req, res, 'status');
+        }).then(function (r) {
+            assert.strictEqual(r.code, 200);
+            var st = JSON.parse(r.body);
+            assert.strictEqual(cfgStore.systemWideMode, false, 'Circuit breaker MUST persist systemWideMode=false');
+            assert.strictEqual(st.systemWideMode, false, 'Status must reflect auto-disabled systemWideMode=false');
+            assert.ok(st.circuitBreaker && st.circuitBreaker.tripped === true, 'Status must expose circuitBreaker.tripped=true');
+            assert.ok(cmds.some(function (c) { return c.indexOf('--restore-system-wide') >= 0; }), 'Must restore stock on circuit breaker trip');
+            assert.ok(cmds.some(function (c) { return c.indexOf('umount') >= 0; }), 'Must unmount pp-whitelist on circuit breaker trip');
         });
     });
 });

@@ -26,6 +26,7 @@ namespace SpatialBridge
         private const int FIX_BW = 1;
         private const int FIX_BCCW = 2;
         private const int FIX_BL = 3;
+        private const int FIX_BCC16 = 4;
 
         public Thumb2Emitter(uint baseVa)
         {
@@ -217,6 +218,12 @@ namespace SpatialBridge
             Emit32(0xF000, 0x8000);
         }
 
+        public void Bcc16(uint cond, string label)
+        {
+            _fixups.Add((_buf.Count, CurrentVa, label, FIX_BCC16, cond));
+            Emit16((ushort)(0xD000u | ((cond & 0xFu) << 8)));
+        }
+
         public void BL(string label)
         {
             _fixups.Add((_buf.Count, CurrentVa, label, FIX_BL, 0));
@@ -237,9 +244,10 @@ namespace SpatialBridge
                     FIX_BW => EncodeBW(fx.Va, targetVa),
                     FIX_BCCW => EncodeBccW(fx.Va, targetVa, fx.Cond),
                     FIX_BL => EncodeBL(fx.Va, targetVa),
+                    FIX_BCC16 => EncodeBcc16(fx.Va, targetVa, fx.Cond),
                     _ => throw new InvalidOperationException($"Unknown fixup kind {fx.Kind}")
                 };
-                Array.Copy(enc, 0, bytes, fx.Offset, 4);
+                Array.Copy(enc, 0, bytes, fx.Offset, enc.Length);
             }
             return bytes;
         }
@@ -255,6 +263,15 @@ namespace SpatialBridge
             if ((delta & 1) != 0 || delta < -2048 || delta > 2046)
                 throw new InvalidOperationException($"B16 out of range: 0x{instrVa:x} -> 0x{targetVa:x} (delta={delta})");
             ushort hw = (ushort)(0xE000u | (((uint)(delta >> 1)) & 0x7FFu));
+            return new[] { (byte)(hw & 0xFF), (byte)(hw >> 8) };
+        }
+
+        public static byte[] EncodeBcc16(uint instrVa, uint targetVa, uint cond)
+        {
+            int delta = unchecked((int)targetVa - (int)(instrVa + 4u));
+            if ((delta & 1) != 0 || delta < -256 || delta > 254 || cond > 13u)
+                throw new InvalidOperationException($"Bcc16 out of range: 0x{instrVa:x} -> 0x{targetVa:x} (delta={delta}, cond={cond})");
+            ushort hw = (ushort)(0xD000u | ((cond & 0xFu) << 8) | (((uint)(delta >> 1)) & 0xFFu));
             return new[] { (byte)(hw & 0xFF), (byte)(hw >> 8) };
         }
 
@@ -392,6 +409,27 @@ namespace SpatialBridge
             int delta = (int)((s << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1));
             if (s != 0) delta |= unchecked((int)0xFE000000);
             targetVa = unchecked((uint)((int)(instrVa + 4u) + delta));
+            return true;
+        }
+
+        public static bool TryDecodeBLX(ReadOnlySpan<byte> buf, uint off, uint instrVa, out uint armTargetVa)
+        {
+            armTargetVa = 0;
+            if (off + 4 > (uint)buf.Length) return false;
+            ushort hw1 = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice((int)off, 2));
+            ushort hw2 = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice((int)off + 2, 2));
+            if ((hw1 & 0xF800) != 0xF000 || (hw2 & 0xD001) != 0xC000) return false;
+            uint s = (uint)(hw1 >> 10) & 1u;
+            uint j1 = (uint)(hw2 >> 13) & 1u;
+            uint j2 = (uint)(hw2 >> 11) & 1u;
+            uint i1 = (~(j1 ^ s)) & 1u;
+            uint i2 = (~(j2 ^ s)) & 1u;
+            uint imm10H = (uint)hw1 & 0x3FFu;
+            uint imm10L = (uint)(hw2 >> 1) & 0x3FFu;
+            int delta = (int)((s << 24) | (i1 << 23) | (i2 << 22) | (imm10H << 12) | (imm10L << 2));
+            if (s != 0) delta |= unchecked((int)0xFE000000);
+            uint pcAligned = (instrVa + 4u) & ~3u;
+            armTargetVa = unchecked((uint)((int)pcAligned + delta));
             return true;
         }
     }

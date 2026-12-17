@@ -58,7 +58,9 @@ namespace SpatialBridge
         public int MusePid { get; set; }
         public string FirmwareId { get; set; } = "";
         public string DiscoveryMode { get; set; } = "";
+        public string PatchProfile { get; set; } = "full";
         public int AppliedPatches { get; set; }
+        public int ExpectedPatches { get; set; }
         public int CaveBytes { get; set; }
         public string Message { get; set; } = "";
     }
@@ -275,7 +277,7 @@ namespace SpatialBridge
                     uint dynsymOff = 0, dynsymSize = 0, dynsymEnt = 16;
                     uint dynstrOff = 0, dynstrSize = 0;
                     uint relpltOff = 0, relpltSize = 0, relpltEnt = 8;
-                    uint pltAddr = 0;
+                    uint pltAddr = 0, pltOff = 0, pltSize = 0;
 
                     for (int i = 0; i < shnum; i++)
                     {
@@ -290,7 +292,7 @@ namespace SpatialBridge
                         if (sname == ".dynsym") { dynsymOff = sOff; dynsymSize = sSize; if (sEnt > 0) dynsymEnt = sEnt; }
                         else if (sname == ".dynstr") { dynstrOff = sOff; dynstrSize = sSize; }
                         else if (sname == ".rel.plt") { relpltOff = sOff; relpltSize = sSize; if (sEnt > 0) relpltEnt = sEnt; }
-                        else if (sname == ".plt") { pltAddr = sAddr; }
+                        else if (sname == ".plt") { pltAddr = sAddr; pltOff = sOff; pltSize = sSize; }
                     }
 
                     if (dynsymOff > 0 && dynstrOff > 0 && dynsymSize > 0)
@@ -311,13 +313,18 @@ namespace SpatialBridge
                                 elf.DynSyms[name] = (stVal, stType);
                         }
 
-                        if (relpltOff > 0 && pltAddr > 0)
+                        // Exact ARM .plt decoder: handles variable-size entries caused by 4-byte Thumb-to-ARM
+                        // veneers (0x4778 = bx pc) by decoding each ARM PLT stub's target GOT address and
+                        // matching it directly against .rel.plt r_offset!
+                        if (relpltOff > 0 && pltAddr > 0 && pltOff > 0 && pltSize > 20)
                         {
+                            var gotToSym = new Dictionary<uint, string>();
                             int rcount = (int)(relpltSize / relpltEnt);
                             for (int i = 0; i < rcount; i++)
                             {
                                 int o = (int)relpltOff + i * (int)relpltEnt;
                                 if (o + 8 > data.Length) break;
+                                uint rOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o, 4));
                                 uint rInfo = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(o + 4, 4));
                                 int symIdx = (int)(rInfo >> 8);
                                 int so = (int)dynsymOff + symIdx * (int)dynsymEnt;
@@ -325,8 +332,45 @@ namespace SpatialBridge
                                 uint stName = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(so, 4));
                                 if (stName >= dynstrSize) continue;
                                 string name = ReadCString(data, (int)(dynstrOff + stName));
-                                if (!string.IsNullOrEmpty(name) && !elf.PltByName.ContainsKey(name))
-                                    elf.PltByName[name] = pltAddr + 20u + (uint)i * 12u;
+                                if (!string.IsNullOrEmpty(name) && !gotToSym.ContainsKey(rOffset))
+                                    gotToSym[rOffset] = name;
+                            }
+
+                            static uint ArmRotImm(uint insn)
+                            {
+                                uint imm8 = insn & 0xFFu;
+                                int rot = (int)(((insn >> 8) & 0xFu) * 2u);
+                                return rot == 0 ? imm8 : ((imm8 >> rot) | (imm8 << (32 - rot)));
+                            }
+
+                            uint pltEnd = Math.Min(pltOff + pltSize, (uint)data.Length);
+                            uint pos = pltOff + 20u;
+                            while (pos + 12u <= pltEnd)
+                            {
+                                // Skip 4-byte Thumb-to-ARM veneer (bx pc = 0x4778, followed by nop/b.)
+                                ushort hw0 = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan((int)pos, 2));
+                                if (hw0 == 0x4778u)
+                                {
+                                    pos += 4u;
+                                    continue;
+                                }
+                                uint a0 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan((int)pos, 4));
+                                uint a1 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan((int)pos + 4, 4));
+                                uint a2 = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan((int)pos + 8, 4));
+                                if ((a0 & 0xFFFFF000u) == 0xE28FC000u &&
+                                    (a1 & 0xFFFFF000u) == 0xE28CC000u &&
+                                    (a2 & 0xFFFFF000u) == 0xE5BCF000u)
+                                {
+                                    uint armVa = pltAddr + (pos - pltOff);
+                                    uint gotVa = unchecked((armVa + 8u) + ArmRotImm(a0) + ArmRotImm(a1) + (a2 & 0xFFFu));
+                                    if (gotToSym.TryGetValue(gotVa, out string? symName) && !elf.PltByName.ContainsKey(symName))
+                                        elf.PltByName[symName] = armVa;
+                                    pos += 12u;
+                                }
+                                else
+                                {
+                                    pos += 4u;
+                                }
                             }
                         }
                     }
@@ -496,13 +540,16 @@ namespace SpatialBridge
             plan.MmfPatches.Add(new SpatialPatchSite { Label = "mmf_no_2ch_2", TargetLib = LIB_MMF, FileOffset = no2ch2Off, Expected = CopySlice(d, (int)no2ch2Off, 4), Replacement = Thumb2Emitter.EncodeBW(no2ch2Off, s16BlockVa) });
             plan.MmfPatches.Add(new SpatialPatchSite { Label = "mmf_resamp_univ", TargetLib = LIB_MMF, FileOffset = resampOff, Expected = CopySlice(d, (int)resampOff, 4), Replacement = resampRepl });
 
-            // 4. mmf_autoplug_truehd_noini (skip HW omx_audiodec ONLY for audio/x-true-hd, leaving AC-3/E-AC-3/AAC/IAMF 100% stock!)
+            // 4. mmf_autoplug_truehd_noini (skip HW omx_audiodec ONLY for audio/x-true-hd, leaving video/AC-3/E-AC-3/AAC/IAMF 100% stock!)
             byte[] apHead = Compat.FromHexString("42F6D453E718E35623B9");
             var apHits = FindAll(d, apHead, (int)elf.RxpStart, (int)elf.RxpEnd, 2);
             if (apHits.Count != 1) { err = $"autoplug-hits={apHits.Count}"; return false; }
             uint apOff = (uint)apHits[0];
             if (!Thumb2Emitter.TryDecodeB16(d, apOff + 10u, apOff + 10u, out uint apAllowVa))
             { err = "autoplug-allow-b16"; return false; }
+            // Double-lock strstr@plt: decode stock `blx strstr@plt` at apOff + 0x18 (0x0b85a4) and require exact match with .plt GOT decode!
+            if (!Thumb2Emitter.TryDecodeBLX(d, apOff + 0x18u, apOff + 0x18u, out uint stockStrstrPlt) || stockStrstrPlt != pltStrstr)
+            { err = $"autoplug-strstr-plt-mismatch(got=0x{pltStrstr:x},stock=0x{stockStrstrPlt:x})"; return false; }
             uint apSkipVa = apOff + 84u;
             byte[] apRepl = BuildAutoplugTruehdOnlyPatch(apOff, apSkipVa, apAllowVa, pltStrstr);
             plan.MmfPatches.Add(new SpatialPatchSite
@@ -545,33 +592,41 @@ namespace SpatialBridge
 
         /// <summary>
         /// Builds the 84-byte mmf_autoplug_truehd_noini replacement:
-        ///   if (factory[0]=='o' && factory[1]=='m' && factory[2]=='x' && caps_str && strstr(caps_str, "true-hd"))
-        ///       { r7 = 2; goto apSkipVa; } // skip HW OMX so decodebin picks ffdec_truehd
-        ///   goto apAllowVa;               // leave AC-3, E-AC-3 Atmos, AAC, YouTube IAMF 100% stock!
+        ///   if (factory && factory[0..4]=="omx_a" && caps_str && strstr(caps_str, "true-hd"))
+        ///       { r7 = 2; goto apSkipVa; } // skip HW omx_audiodec so decodebin picks ffdec_truehd
+        ///   goto apAllowVa;               // leave video (omx_videodec), AC-3, E-AC-3 Atmos, AAC, IAMF 100% stock!
         /// </summary>
         private static byte[] BuildAutoplugTruehdOnlyPatch(uint apVa, uint apSkipVa, uint apAllowVa, uint pltStrstr)
         {
             var e = new Thumb2Emitter(apVa);
             // Input registers at apVa: r5 = factory_name (char*), r6 = caps_str (char*)
-            // Check factory[0] == 'o', [1] == 'm', [2] == 'x'
+            // Guard r5 != NULL and match "omx_a" (skips omx_videodec/video pads without calling strstr!)
+            e.CmpImm(Thumb2Emitter.R5, 0);
+            e.Bcc16(Thumb2Emitter.COND_EQ, "allow");
             e.Emit16(0x7828); // ldrb r0, [r5, #0]
             e.CmpImm(Thumb2Emitter.R0, (byte)'o');
-            e.BccW(Thumb2Emitter.COND_NE, "allow");
+            e.Bcc16(Thumb2Emitter.COND_NE, "allow");
             e.Emit16(0x7868); // ldrb r0, [r5, #1]
             e.CmpImm(Thumb2Emitter.R0, (byte)'m');
-            e.BccW(Thumb2Emitter.COND_NE, "allow");
+            e.Bcc16(Thumb2Emitter.COND_NE, "allow");
             e.Emit16(0x78A8); // ldrb r0, [r5, #2]
             e.CmpImm(Thumb2Emitter.R0, (byte)'x');
-            e.BccW(Thumb2Emitter.COND_NE, "allow");
+            e.Bcc16(Thumb2Emitter.COND_NE, "allow");
+            e.Emit16(0x78E8); // ldrb r0, [r5, #3]
+            e.CmpImm(Thumb2Emitter.R0, (byte)'_');
+            e.Bcc16(Thumb2Emitter.COND_NE, "allow");
+            e.Emit16(0x7928); // ldrb r0, [r5, #4]
+            e.CmpImm(Thumb2Emitter.R0, (byte)'a');
+            e.Bcc16(Thumb2Emitter.COND_NE, "allow");
             e.CmpImm(Thumb2Emitter.R6, 0);
-            e.BccW(Thumb2Emitter.COND_EQ, "allow");
+            e.Bcc16(Thumb2Emitter.COND_EQ, "allow");
             e.Mov(Thumb2Emitter.R0, Thumb2Emitter.R6);
-            // PC-relative ADR to "true-hd\0" placed at apVa + 68 (4-byte aligned)
-            uint strVa = (apVa + 68u + 3u) & ~3u;
+            // PC-relative ADR to "true-hd\0" placed at apVa + 72 (4-byte aligned, inside 84 B block)
+            uint strVa = (apVa + 72u + 3u) & ~3u;
             e.AdrW(Thumb2Emitter.R1, strVa);
             e.EmitBytes(Thumb2Emitter.EncodeBLX(e.CurrentVa, pltStrstr));
             e.CmpImm(Thumb2Emitter.R0, 0);
-            e.BccW(Thumb2Emitter.COND_EQ, "allow");
+            e.Bcc16(Thumb2Emitter.COND_EQ, "allow");
             e.MovS(Thumb2Emitter.R7, 2);
             e.BW(apSkipVa);
             e.Label("allow");
@@ -701,6 +756,13 @@ namespace SpatialBridge
             em.CmpImm(Thumb2Emitter.R0, 1);
             em.BccW(Thumb2Emitter.COND_NE, "hook_unmap_fallback");
 
+            // Breadcrumb: BC_STAGE_HOOK_ENTER (1) + BC_HOOK_ENTER++
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_HOOK_ENTER);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_BC_LAST_STAGE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_BC_HOOK_ENTER);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_BC_HOOK_ENTER);
+
             // Append slot 17 ("identity", "spatial-bridge-tap") via FUN_000ed500(r4, r5, 17, factory, name, p_glist)
             em.LdrW(Thumb2Emitter.R6, Thumb2Emitter.SP, 0x54); // r6 = p_glist (&local_c0)
             em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R7, STR_TAP_NAME);
@@ -776,6 +838,13 @@ namespace SpatialBridge
             // gst_object_unref(sinkpad)
             em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
             em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_OBJ_UNREF);
+
+            // Breadcrumb: BC_STAGE_HOOK_ATTACH (2) + BC_HOOK_ATTACH++
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_HOOK_ATTACH);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_BC_LAST_STAGE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_BC_HOOK_ATTACH);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R10, SpatialShmProtocol.OFF_BC_HOOK_ATTACH);
 
             em.Label("hook_set_hw_sink");
             // Set r8 = "mmaudiosink" ([sp+0x58]), *(r4 + 0x6188) = 10, restore regs & jump to hookContVa
@@ -862,13 +931,21 @@ namespace SpatialBridge
             em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
 
             em.LdrW(Thumb2Emitter.R7, Thumb2Emitter.R5, 0); // r7 = hdr
-            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_RETIRED);
-            em.CmpImm(Thumb2Emitter.R0, 0);
-            em.BccW(Thumb2Emitter.COND_NE, "probe_ret_remove");
-
             em.LdrW(Thumb2Emitter.R6, Thumb2Emitter.R5, 4); // r6 = shm
             em.LdrW(Thumb2Emitter.R8, Thumb2Emitter.R4, 0); // r8 = info->type
             em.LdrW(Thumb2Emitter.R9, Thumb2Emitter.R4, 8); // r9 = info->data
+
+            // Safe retirement: if HDR_RETIRED != 0, DROP raw PCM buffers (never leak raw PCM into omx_audiodec!)
+            // and return OK for events/queries so pipeline teardown + SpatialProbeDestroy complete cleanly.
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R7, HDR_RETIRED);
+            em.CmpImm(Thumb2Emitter.R0, 0);
+            em.BccW(Thumb2Emitter.COND_EQ, "probe_active");
+            em.MovS(Thumb2Emitter.R0, 0x10);
+            em.TstReg(Thumb2Emitter.R8, Thumb2Emitter.R0);
+            em.BccW(Thumb2Emitter.COND_NE, "probe_ret_drop");
+            em.BW("probe_ret_ok");
+
+            em.Label("probe_active");
             em.CmpImm(Thumb2Emitter.R9, 0);
             em.BccW(Thumb2Emitter.COND_EQ, "probe_ret_ok");
 
@@ -876,6 +953,9 @@ namespace SpatialBridge
             em.MovImm32(Thumb2Emitter.R0, 0x200u);
             em.TstReg(Thumb2Emitter.R8, Thumb2Emitter.R0);
             em.BccW(Thumb2Emitter.COND_EQ, "probe_check_event");
+
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_PROBE_QUERY);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
 
             em.LdrW(Thumb2Emitter.R1, Thumb2Emitter.R9, 0x24); // query->type
             em.MovImm32(Thumb2Emitter.R0, GST_QUERY_CAPS);
@@ -1018,6 +1098,12 @@ namespace SpatialBridge
             em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
             em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_MINI_UNREF);
             em.StrW(Thumb2Emitter.R10, Thumb2Emitter.R4, 8); // info->data = new_ev
+            // Breadcrumb: BC_STAGE_PROBE_CAPS (4) + BC_PROBE_CAPS++
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_PROBE_CAPS);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_CAPS);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_CAPS);
             em.BW("probe_ret_ok");
 
             em.Label("probe_ev_flush");
@@ -1025,6 +1111,8 @@ namespace SpatialBridge
             em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_FLUSH_GEN);
             em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
             em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_FLUSH_GEN);
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_PROBE_FLUSH);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
             em.DmbIsh();
             em.BW("probe_ret_ok");
 
@@ -1038,6 +1126,13 @@ namespace SpatialBridge
             em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_SIDECAR_READY);
             em.CmpImm(Thumb2Emitter.R0, 1);
             em.BccW(Thumb2Emitter.COND_NE, "probe_ret_drop");
+
+            // Breadcrumb: BC_STAGE_PROBE_BUF (5) + BC_PROBE_BUFFERS++
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_PROBE_BUF);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_BUFFERS);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_BUFFERS);
 
             // gst_buffer_map(buf, &map @ sp+0x38, GST_MAP_READ=1)
             em.Mov(Thumb2Emitter.R0, Thumb2Emitter.R9);
@@ -1219,6 +1314,13 @@ namespace SpatialBridge
             // gst_pad_push(state->srcpad, out_buf) (takes ownership of out_buf!)
             em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R5, 8);
             em.CallHdrFn(Thumb2Emitter.R7, HDR_FN_PAD_PUSH);
+
+            // Breadcrumb: BC_STAGE_PROBE_PUSH (6) + BC_PROBE_PUSHES++
+            em.MovS(Thumb2Emitter.R0, (int)SpatialShmProtocol.BC_STAGE_PROBE_PUSH);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_LAST_STAGE);
+            em.LdrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_PUSHES);
+            em.AddW(Thumb2Emitter.R0, Thumb2Emitter.R0, 1);
+            em.StrW(Thumb2Emitter.R0, Thumb2Emitter.R6, SpatialShmProtocol.OFF_BC_PROBE_PUSHES);
 
             em.Label("buf_advance_rec");
             // r4 += 24 + Align4(rec_len)
@@ -1447,9 +1549,11 @@ namespace SpatialBridge
             out List<string> missing,
             out List<string> rejectedIfunc,
             out List<string> diagNotes,
+            out Dictionary<string, byte[]> expectedFirstBytes,
             IEnumerable<string>? requestedSymbols = null)
         {
             var resolved = new Dictionary<string, uint>(StringComparer.Ordinal);
+            expectedFirstBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             var needed = new HashSet<string>(requestedSymbols ?? RequiredRuntimeSymbols, StringComparer.Ordinal);
             var ifuncSet = new HashSet<string>(StringComparer.Ordinal);
             diagNotes = new List<string>();
@@ -1493,7 +1597,7 @@ namespace SpatialBridge
                                 if (symVaddr < elf.RxpVAddr || symVaddr >= elf.RxpVAddr + elf.RxpFileSz)
                                     continue;
                                 uint symFileOff = (symVaddr - elf.RxpVAddr) + elf.RxpOffset;
-                                if (symFileOff < kv.Value.FileOff)
+                                if (symFileOff < kv.Value.FileOff || symFileOff + 4u > (uint)bytes.Length)
                                     continue;
                                 uint runtimeAddr = kv.Value.Start + (symFileOff - kv.Value.FileOff);
                                 // Fail-closed bounds guard: resolved VA MUST lie strictly inside [map.Start, map.End)
@@ -1501,6 +1605,7 @@ namespace SpatialBridge
                                     continue;
 
                                 resolved[sym] = runtimeAddr | thumbBit;
+                                expectedFirstBytes[sym] = CopySlice(bytes, (int)symFileOff, 4);
                                 needed.Remove(sym);
                                 ifuncSet.Remove(sym);
                                 libResolved++;
@@ -1526,8 +1631,25 @@ namespace SpatialBridge
             Dictionary<string, ProcMapEntry> maps,
             out List<string> missing,
             out List<string> rejectedIfunc,
-            out List<string> diagNotes)
-            => ResolveRuntimeSymbols(maps, p => File.Exists(p) ? File.ReadAllBytes(p) : null, out missing, out rejectedIfunc, out diagNotes);
+            out List<string> diagNotes,
+            out Dictionary<string, byte[]> expectedFirstBytes)
+            => ResolveRuntimeSymbols(maps, p => File.Exists(p) ? File.ReadAllBytes(p) : null, out missing, out rejectedIfunc, out diagNotes, out expectedFirstBytes);
+
+        public static string NormalizePatchProfile(string? profile)
+        {
+            string p = (profile ?? "full").Trim().ToLowerInvariant();
+            if (p == "mmf-only" || p == "ff-only" || p == "mmf-no-autoplug") return p;
+            return "full";
+        }
+
+        public static int ExpectedPatchCountForProfile(SpatialFirmwarePlan plan, string profile)
+        {
+            string p = NormalizePatchProfile(profile);
+            if (p == "ff-only") return plan.FfPatches.Count;
+            if (p == "mmf-only") return plan.MmfPatches.Count;
+            if (p == "mmf-no-autoplug") return plan.MmfPatches.Count(x => x.Label != "mmf_autoplug_truehd_noini") + plan.FfPatches.Count;
+            return plan.MmfPatches.Count + plan.FfPatches.Count;
+        }
 
         public static SystemWideVerifyResult VerifyLiveStock()
         {
@@ -1594,9 +1716,10 @@ namespace SpatialBridge
             finally { close(fd); }
         }
 
-        public static SystemWidePatchResult ApplyLive(byte[] iacbBytes, bool interceptAllSw = false)
+        public static SystemWidePatchResult ApplyLive(byte[] iacbBytes, bool interceptAllSw = false, string patchProfile = "full")
         {
-            var res = new SystemWidePatchResult();
+            string normProfile = NormalizePatchProfile(patchProfile);
+            var res = new SystemWidePatchResult { PatchProfile = normProfile };
             if (!Compat.IsLinux()) { res.Message = "linux-only"; return res; }
             if (!File.Exists(LIB_MMF) || !File.Exists(LIB_FF)) { res.Message = "missing-system-libs"; return res; }
 
@@ -1611,6 +1734,7 @@ namespace SpatialBridge
                 res.Message = $"ota-fail-closed:{plan.Error}";
                 return res;
             }
+            res.ExpectedPatches = ExpectedPatchCountForProfile(plan, normProfile);
 
             int pid = FindMuseServerPid();
             res.MusePid = pid;
@@ -1620,16 +1744,20 @@ namespace SpatialBridge
             if (!maps.TryGetValue(Path.GetFileName(LIB_MMF), out var mmfMap))
             { res.Message = "libmmfplayer-not-mapped-in-muse-server"; return res; }
 
-            var symVAs = ResolveRuntimeSymbols(maps, out var missingSyms, out var rejectedIfunc, out var diagNotes);
-            HelperLogger.Info($"ApplyLive pid={pid} fw={plan.FirmwareId} mode={plan.DiscoveryMode} libs=[{string.Join("; ", diagNotes)}] resolved={symVAs.Count}/{RequiredRuntimeSymbols.Length}");
-            if (rejectedIfunc.Count > 0)
+            bool applyMmf = normProfile != "ff-only";
+            bool applyFf = normProfile != "mmf-only";
+            bool skipAutoplug = normProfile == "mmf-no-autoplug";
+
+            var symVAs = ResolveRuntimeSymbols(maps, out var missingSyms, out var rejectedIfunc, out var diagNotes, out var symExpectedBytes);
+            HelperLogger.Info($"ApplyLive pid={pid} fw={plan.FirmwareId} mode={plan.DiscoveryMode} profile={normProfile} libs=[{string.Join("; ", diagNotes)}] resolved={symVAs.Count}/{RequiredRuntimeSymbols.Length}");
+            if (applyMmf && rejectedIfunc.Count > 0)
             {
                 res.OtaBlocked = true;
                 res.Message = "ifunc-runtime-symbols-unsupported:" + string.Join(",", rejectedIfunc);
                 HelperLogger.Warn("ApplyLive blocked: " + res.Message);
                 return res;
             }
-            if (missingSyms.Count > 0)
+            if (applyMmf && missingSyms.Count > 0)
             {
                 res.OtaBlocked = true;
                 res.Message = "missing-runtime-symbols:" + string.Join(",", missingSyms);
@@ -1637,8 +1765,10 @@ namespace SpatialBridge
                 return res;
             }
 
-            var cave = BuildSpatialCave(plan, mmfMap.BaseVa, symVAs, iacbBytes, enabled: true, interceptAllSw: interceptAllSw);
-            res.CaveBytes = cave.TotalBytes;
+            SpatialCaveLayout? cave = applyMmf
+                ? BuildSpatialCave(plan, mmfMap.BaseVa, symVAs, iacbBytes, enabled: true, interceptAllSw: interceptAllSw)
+                : null;
+            res.CaveBytes = cave?.TotalBytes ?? 0;
 
             int fd = open($"/proc/{pid}/mem", O_RDWR | O_CLOEXEC);
             if (fd < 0)
@@ -1649,21 +1779,44 @@ namespace SpatialBridge
             }
             try
             {
-                // Step 1: Write single-page r-xp cave BEFORE installing hook branch!
-                if (!WriteMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, cave.CaveBytes))
-                { res.Message = "write-cave-failed"; HelperLogger.Error("ApplyLive: " + res.Message); return res; }
+                // Pre-write fail-closed sanity check: compare first 4 bytes at EVERY resolved runtime symbol VA
+                // in live /proc/<pid>/mem against the on-disk ELF bytes before writing a single byte!
+                if (applyMmf)
+                {
+                    byte[] liveFirst4 = new byte[4];
+                    foreach (var kv in symVAs)
+                    {
+                        uint addr = kv.Value & ~1u;
+                        if (!ReadMem(fd, addr, liveFirst4) || !symExpectedBytes.TryGetValue(kv.Key, out byte[]? exp4) || !liveFirst4.AsSpan().SequenceEqual(exp4))
+                        {
+                            res.OtaBlocked = true;
+                            res.Message = $"runtime-symbol-mem-mismatch:{kv.Key}@0x{addr:x8}";
+                            HelperLogger.Warn("ApplyLive blocked: " + res.Message);
+                            return res;
+                        }
+                    }
+                    HelperLogger.Info($"ApplyLive pre-write /proc/{pid}/mem first-4B cross-check OK ({symVAs.Count}/{symVAs.Count} symbols verified)");
+                }
 
                 int applied = 0;
-                // Step 2: Apply libmmfplayer.so patches (with strict expected-or-already-patched guard)
-                foreach (var p in plan.MmfPatches)
+                if (applyMmf && cave != null)
                 {
-                    if (!ApplyOnePatch(fd, mmfMap.BaseVa + p.FileOffset, p.Expected, p.Replacement, out string perr))
-                    { res.OtaBlocked = true; res.Message = $"mmf-patch-mismatch:{p.Label}:{perr}"; HelperLogger.Warn("ApplyLive: " + res.Message); return res; }
-                    applied++;
+                    // Step 1: Write single-page r-xp cave BEFORE installing hook branch!
+                    if (!WriteMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, cave.CaveBytes))
+                    { res.Message = "write-cave-failed"; HelperLogger.Error("ApplyLive: " + res.Message); return res; }
+
+                    // Step 2: Apply libmmfplayer.so patches (with strict expected-or-already-patched guard)
+                    foreach (var p in plan.MmfPatches)
+                    {
+                        if (skipAutoplug && p.Label == "mmf_autoplug_truehd_noini") continue;
+                        if (!ApplyOnePatch(fd, mmfMap.BaseVa + p.FileOffset, p.Expected, p.Replacement, out string perr))
+                        { res.OtaBlocked = true; res.Message = $"mmf-patch-mismatch:{p.Label}:{perr}"; HelperLogger.Warn("ApplyLive: " + res.Message); return res; }
+                        applied++;
+                    }
                 }
 
                 // Step 3: Apply libgstffmpeg.so patches if already mapped (may be lazy-loaded on first playback)
-                if (maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
+                if (applyFf && maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
                 {
                     foreach (var p in plan.FfPatches)
                     {
@@ -1675,7 +1828,7 @@ namespace SpatialBridge
 
                 res.Ok = true;
                 res.AppliedPatches = applied;
-                res.Message = $"applied({applied} patches, cave={cave.TotalBytes}B, pid={pid})";
+                res.Message = $"applied({applied}/{res.ExpectedPatches} patches, profile={normProfile}, cave={res.CaveBytes}B, pid={pid})";
                 HelperLogger.Info("ApplyLive OK: " + res.Message);
                 return res;
             }

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.2-beta.1 (2026-12-17) — Fix S95H `.plt` Thumb-Veneer Crash (`strstr@plt`), Pre-Write `/proc/mem` Cross-Check, Circuit Breaker, SHM Breadcrumbs & Bisect
+
+- **Root Cause Fix — Exact ARM `.plt` GOT Decoder (`strstr@plt = 0x22888` vs buggy `0x22870`):**
+  - Forensic disassembly of S95H `libmmfplayer.so.0.0.0` proved that `.plt` contains 4-byte Thumb-to-ARM veneers (`0x4778 0xe7fd` starting at `0x22474`), shifting `strstr@plt` by `+24 B` from `0x22870` to `0x22888`. The old fixed-stride `pltAddr + 20 + i*12` calculation landed inside `_mmplayer_unrealize_pd_downloader@plt` (`add ip, ip, ...; ldr pc, [ip, #0x238]!`), causing `mmf_autoplug_truehd_noini` to crash `muse-server` on every `omx_*` pad (including muted HEVC video-only `omx_videodec` aerials and DD 5.1 streams).
+  - Replaced fixed-stride `.plt` lookup in `Elf32Mini` with a full ARM `.plt` stub decoder that skips 4-byte Thumb veneers and matches each stub's decoded GOT target against `.rel.plt`, PLUS a fail-closed cross-check against the stock `blx strstr@plt` at `apOff + 0x18` (`0x0b85a4`).
+  - Hardened `mmf_autoplug_truehd_noini` to null-check `r5` and match `"omx_a"` (so `omx_videodec` / video-only streams skip `strstr` completely).
+- **Safe Cave Retirement & Pre-Write `/proc/<pid>/mem` Cross-Check:**
+  - `SpatialPadProbe` now safely drops raw PCM `BUFFER`s (instead of removing the probe and leaking raw PCM into `omx_audiodec(audio/x-iamf)`) while letting teardown events/queries pass cleanly when `HDR_RETIRED != 0`.
+  - Added pre-write `/proc/<pid>/mem` first-4-bytes verification for all 30 resolved runtime symbols against the on-disk ELF binaries before writing a single byte (fail-closed `OtaBlocked = true` on any mismatch).
+- **Crash-Loop Circuit Breaker, SHM Breadcrumbs & Bisect Profiles:**
+  - Added `SystemWideCircuitBreaker` (`LocalHttpServer.cs` + `index.js` monitor): if `muse-server` restarts `>= 2` times within 120 s of patching, the helper refuses further re-patching, restores stock, exits cleanly, and the Node shard automatically persists `systemWideMode = false` and unmounts `plusplayer_whitelist_conf.ini`.
+  - Added 6 SHM breadcrumb counters (`OFF_BC_LAST_STAGE`..`OFF_BC_PROBE_PUSHES` at `0x120..0x137`) written by `SpatialAudiobinHook` & `SpatialPadProbe`, surfaced in `/internal/system-wide-status`, Web UI telemetry, and `helper.log`.
+  - Added optional bisect patch profiles (`full`, `mmf-only`, `ff-only`, `mmf-no-autoplug`) selectable in the Phase 2b UI card and via `--system-wide-profile`.
+
 ## 0.3.1-beta.1 (2026-12-16) — S95H Prelinked `libc-2.30.so` Symbol Resolver, Bounded `helper.log` & Atomic Rollback
 
 - **Prelinked glibc (`libc-2.30.so`) Symbol Resolver + Exact Load-Bias & Fail-Closed VMA Guards (`SystemWidePatcher.cs`):**

@@ -191,7 +191,8 @@ namespace SpatialBridge
                 AllowOfflineSilenceStub = HasFlag(args, "--offline-stub"),
                 AllowFfmpegCli = HasFlag(args, "--allow-ffmpeg-cli"),
                 SystemWideMode = HasFlag(args, "--system-wide"),
-                SystemWideAllSw = HasFlag(args, "--system-wide-all-sw")
+                SystemWideAllSw = HasFlag(args, "--system-wide-all-sw"),
+                SystemWidePatchProfile = SystemWidePatcher.NormalizePatchProfile(GetStringArg(args, "--system-wide-profile"))
             };
 
             using var cts = new CancellationTokenSource();

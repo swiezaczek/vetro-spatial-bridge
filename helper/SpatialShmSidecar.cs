@@ -5,6 +5,17 @@ using System.Threading;
 
 namespace SpatialBridge
 {
+    public sealed class SpatialSidecarBreadcrumbs
+    {
+        public uint LastStageCode { get; set; }
+        public string LastStage { get; set; } = "none";
+        public uint HookEntered { get; set; }
+        public uint HookAttached { get; set; }
+        public uint ProbeCaps { get; set; }
+        public uint ProbeBuffers { get; set; }
+        public uint ProbePushes { get; set; }
+    }
+
     public sealed class SpatialSidecarTelemetry
     {
         public bool Running { get; set; }
@@ -20,6 +31,7 @@ namespace SpatialBridge
         public ulong TotalFramesIn { get; set; }
         public ulong TotalTusOut { get; set; }
         public ulong TotalRequests { get; set; }
+        public SpatialSidecarBreadcrumbs Breadcrumbs { get; set; } = new SpatialSidecarBreadcrumbs();
         public string LastError { get; set; } = "";
     }
 
@@ -68,23 +80,44 @@ namespace SpatialBridge
         public byte[] IacbBytes => (byte[])_iacbBytes.Clone();
         public bool IsRunning => _running;
 
-        public SpatialSidecarTelemetry GetTelemetry() => new SpatialSidecarTelemetry
+        public SpatialSidecarTelemetry GetTelemetry()
         {
-            Running = _running,
-            ShmPath = _shmRegion?.Path ?? SpatialShmProtocol.DefaultShmPath,
-            EncoderBackend = _encoder.BackendName,
-            BitrateKbps = _bitrateKbps,
-            UpmixMode = _upmixMode,
-            PreSkipSamples = _encoder.PreSkipSamples,
-            StreamGen = _lastStreamGen,
-            FlushGen = _lastFlushGen,
-            InSampleRate = _curRate,
-            InChannels = _curChannels,
-            TotalFramesIn = (ulong)Volatile.Read(ref _totalFramesIn),
-            TotalTusOut = (ulong)Volatile.Read(ref _totalTusOut),
-            TotalRequests = (ulong)Volatile.Read(ref _totalRequests),
-            LastError = _lastError
-        };
+            var bc = new SpatialSidecarBreadcrumbs();
+            var reg = _shmRegion;
+            if (reg != null)
+            {
+                try
+                {
+                    byte* p = reg.Pointer;
+                    bc.LastStageCode = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_LAST_STAGE));
+                    bc.LastStage = SpatialShmProtocol.BreadcrumbStageName(bc.LastStageCode);
+                    bc.HookEntered = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_HOOK_ENTER));
+                    bc.HookAttached = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_HOOK_ATTACH));
+                    bc.ProbeCaps = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_CAPS));
+                    bc.ProbeBuffers = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_BUFFERS));
+                    bc.ProbePushes = Volatile.Read(ref *(uint*)(p + SpatialShmProtocol.OFF_BC_PROBE_PUSHES));
+                }
+                catch { }
+            }
+            return new SpatialSidecarTelemetry
+            {
+                Running = _running,
+                ShmPath = reg?.Path ?? SpatialShmProtocol.DefaultShmPath,
+                EncoderBackend = _encoder.BackendName,
+                BitrateKbps = _bitrateKbps,
+                UpmixMode = _upmixMode,
+                PreSkipSamples = _encoder.PreSkipSamples,
+                StreamGen = _lastStreamGen,
+                FlushGen = _lastFlushGen,
+                InSampleRate = _curRate,
+                InChannels = _curChannels,
+                TotalFramesIn = (ulong)Volatile.Read(ref _totalFramesIn),
+                TotalTusOut = (ulong)Volatile.Read(ref _totalTusOut),
+                TotalRequests = (ulong)Volatile.Read(ref _totalRequests),
+                Breadcrumbs = bc,
+                LastError = _lastError
+            };
+        }
 
         /// <summary>
         /// Processes a single RPC request already written into the 256 KiB shm buffer.
@@ -298,7 +331,8 @@ namespace SpatialBridge
             _running = false;
             if (_shmRegion != null)
             {
-                HelperLogger.Info($"sidecar stopped reqs={Volatile.Read(ref _totalRequests)} framesIn={Volatile.Read(ref _totalFramesIn)} tusOut={Volatile.Read(ref _totalTusOut)}");
+                var tel = GetTelemetry();
+                HelperLogger.Info($"sidecar stopped reqs={tel.TotalRequests} framesIn={tel.TotalFramesIn} tusOut={tel.TotalTusOut} bc=[stage={tel.Breadcrumbs.LastStage} enter={tel.Breadcrumbs.HookEntered} attach={tel.Breadcrumbs.HookAttached} caps={tel.Breadcrumbs.ProbeCaps} bufs={tel.Breadcrumbs.ProbeBuffers} pushes={tel.Breadcrumbs.ProbePushes}]");
                 _shmRegion.Dispose();
                 _shmRegion = null;
             }

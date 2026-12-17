@@ -1,7 +1,7 @@
 'use strict';
 
 function renderPage(version) {
-    var safeVer = String(version || '0.3.1-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
+    var safeVer = String(version || '0.3.2-beta.1').replace(/[^0-9A-Za-z._-]/g, '');
     return '<!DOCTYPE html>\n' +
         '<html lang="en">\n' +
         '<head>\n' +
@@ -75,7 +75,9 @@ function renderPage(version) {
         '  <div class="row"><span class="lbl">System-Wide Status</span><span id="stSwMode" class="chip">off (on-demand proxy only)</span></div>\n' +
         '  <div class="row"><span class="lbl">muse-server COW Patch / OTA Guard</span><span id="stSwPatch" class="chip">not checked</span></div>\n' +
         '  <div class="row"><span class="lbl">PlusPlayer HTTP Whitelist (RAM Bind)</span><span id="stSwPp" class="chip">not checked</span></div>\n' +
-        '  <div class="row"><span class="lbl">/dev/shm Sidecar Telemetry</span><span id="stSwStats" class="mono">-</span></div>\n' +
+        '  <div class="row"><span class="lbl">Crash-Loop Circuit Breaker</span><span id="stSwCb" class="chip">armed (auto-disable on 2 restarts / 120s)</span></div>\n' +
+        '  <div class="row"><span class="lbl">/dev/shm Sidecar Telemetry &amp; Breadcrumbs</span><span id="stSwStats" class="mono">-</span></div>\n' +
+        '  <div class="row"><div><div class="lbl">Patch Profile (Bisect / Debug)</div><div class="hint">Full (recommended) applies all 10 sites; bisect profiles isolate MMF vs libgstffmpeg cleanly</div></div><select tabindex="0" id="cfgSwProfile"><option value="full">Full (7 MMF + 3 FFmpeg, Recommended)</option><option value="mmf-only">Bisect: MMF + Cave Only (0 FFmpeg patches)</option><option value="ff-only">Bisect: FFmpeg Unlock Only (0 MMF patches)</option><option value="mmf-no-autoplug">Bisect: Full Minus Autoplug Patch (9 sites)</option></select></div>\n' +
         '  <div class="row"><div><div class="lbl">Auto-Route HTTP Apps (Plex / Jellyfin / Nuvio)</div><div class="hint">Reversible RAM bind-mount on /etc/multimedia/models/plusplayer_whitelist_conf.ini (pp_allow_all_HTTP_apps=false)</div></div><input type="checkbox" tabindex="0" id="cfgSwPp"></div>\n' +
         '  <div class="row"><div><div class="lbl">Intercept All SW Decoders (FLAC / Vorbis / PCM)</div><div class="hint">OFF (Recommended): only TrueHD &amp; DTS/DTS-HD MA/DTS:X route to Eclipsa IAMF; AC-3/E-AC-3 Atmos/AAC stay 100% stock OMX</div></div><input type="checkbox" tabindex="0" id="cfgSwAll"></div>\n' +
         '  <div class="actions">\n' +
@@ -212,6 +214,7 @@ function renderPage(version) {
         '    $("cfgUpmix").value = cfg.upmixMode || "elevate-surrounds";\n' +
         '    $("cfgSwPp").checked = cfg.systemWidePpWhitelist !== false;\n' +
         '    $("cfgSwAll").checked = Boolean(cfg.systemWideAllSw);\n' +
+        '    $("cfgSwProfile").value = cfg.systemWidePatchProfile || "full";\n' +
         '    var swOn = Boolean(st.systemWideMode);\n' +
         '    var swModeChip = $("stSwMode");\n' +
         '    swModeChip.textContent = swOn ? "ACTIVE (muse-server + /dev/shm)" : "off (on-demand proxy only)";\n' +
@@ -235,8 +238,14 @@ function renderPage(version) {
         '    else if (pp.mounted){ ppChip.textContent = "mounted (HTTP -> muse-server)"; ppChip.className = "chip ok"; }\n' +
         '    else if (pp.available){ ppChip.textContent = "stock (" + (pp.path || "") + ")"; ppChip.className = "chip"; }\n' +
         '    else { ppChip.textContent = pp.reason || "unavailable"; ppChip.className = "chip warn"; }\n' +
+        '    var cb = st.circuitBreaker || (swSt && swSt.circuitBreaker) || null;\n' +
+        '    var cbChip = $("stSwCb");\n' +
+        '    if (cb && cb.tripped){ cbChip.textContent = "TRIPPED: " + (cb.reason || "crash-loop"); cbChip.className = "chip err"; }\n' +
+        '    else { cbChip.textContent = "armed (restarts=" + String((cb && cb.restartsInWindow) || 0) + "/2 in 120s)"; cbChip.className = "chip"; }\n' +
         '    var sc = swSt && swSt.sidecar;\n' +
-        '    $("stSwStats").textContent = sc ? ("framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus")) : "-";\n' +
+        '    var bc = sc && sc.breadcrumbs;\n' +
+        '    var bcTxt = bc ? (" · bc[stage=" + bc.lastStage + " enter=" + bc.hookEntered + " attach=" + bc.hookAttached + " caps=" + bc.probeCaps + " bufs=" + bc.probeBuffers + " pushes=" + bc.probePushes + "]") : "";\n' +
+        '    $("stSwStats").textContent = sc ? ("framesIn=" + sc.totalFramesIn + " · tusOut=" + sc.totalTusOut + " · " + sc.inChannels + "ch@" + sc.inSampleRate + "Hz · " + (sc.encoderBackend || "libopus") + bcTxt) : "-";\n' +
         '    updateBuiltMovieUrl();\n' +
         '  }\n' +
         '  function loadStatus(){ return api("GET", "status").then(renderStatus, function(e){ setMsg("Status error: " + e.message); }); }\n' +
@@ -250,7 +259,8 @@ function renderPage(version) {
         '      testDurationSec: Number($("cfgDur").value || 18),\n' +
         '      upmixMode: $("cfgUpmix").value,\n' +
         '      systemWidePpWhitelist: $("cfgSwPp").checked,\n' +
-        '      systemWideAllSw: $("cfgSwAll").checked\n' +
+        '      systemWideAllSw: $("cfgSwAll").checked,\n' +
+        '      systemWidePatchProfile: $("cfgSwProfile").value || "full"\n' +
         '    };\n' +
         '  }\n' +
         '  bindAction($("btnRefresh"), function(){ setMsg("Refreshing..."); return loadStatus().then(function(){ setMsg("Updated."); }); });\n' +
@@ -302,7 +312,7 @@ function renderPage(version) {
         '  });\n' +
         '  bindAction($("btnSwEnable"), function(){\n' +
         '    setMsg("Enabling Phase 2b System-Wide Eclipsa Audio...");\n' +
-        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked }).then(function(st){\n' +
+        '    return api("POST", "system-wide/enable", { systemWidePpWhitelist: $("cfgSwPp").checked, systemWideAllSw: $("cfgSwAll").checked, systemWidePatchProfile: $("cfgSwProfile").value || "full" }).then(function(st){\n' +
         '      renderStatus(st);\n' +
         '      $("diagOut").textContent = JSON.stringify(st.systemWideState || st, null, 2);\n' +
         '      setMsg("System-Wide Eclipsa Audio ENABLED.");\n' +

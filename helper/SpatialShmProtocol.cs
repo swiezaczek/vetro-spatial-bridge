@@ -42,6 +42,35 @@ namespace SpatialBridge
         public const int OFF_IACB_BYTES      = 0x68; // up to 160 bytes -> 0x108
         public const int MAX_IACB_BYTES      = 160;
 
+        // Diagnostic breadcrumbs written by cave (SpatialAudiobinHook + SpatialPadProbe) in 0x120..0x137
+        public const int OFF_BC_LAST_STAGE    = 0x120;
+        public const int OFF_BC_HOOK_ENTER    = 0x124;
+        public const int OFF_BC_HOOK_ATTACH   = 0x128;
+        public const int OFF_BC_PROBE_CAPS    = 0x12C;
+        public const int OFF_BC_PROBE_BUFFERS = 0x130;
+        public const int OFF_BC_PROBE_PUSHES  = 0x134;
+
+        public const uint BC_STAGE_NONE       = 0u;
+        public const uint BC_STAGE_HOOK_ENTER = 1u;
+        public const uint BC_STAGE_HOOK_ATTACH= 2u;
+        public const uint BC_STAGE_PROBE_QUERY= 3u;
+        public const uint BC_STAGE_PROBE_CAPS = 4u;
+        public const uint BC_STAGE_PROBE_BUF  = 5u;
+        public const uint BC_STAGE_PROBE_PUSH = 6u;
+        public const uint BC_STAGE_PROBE_FLUSH= 7u;
+
+        public static string BreadcrumbStageName(uint stage) => stage switch
+        {
+            BC_STAGE_HOOK_ENTER => "hook-enter",
+            BC_STAGE_HOOK_ATTACH => "hook-attached",
+            BC_STAGE_PROBE_QUERY => "probe-query",
+            BC_STAGE_PROBE_CAPS => "probe-caps-iamf",
+            BC_STAGE_PROBE_BUF => "probe-buffer-in",
+            BC_STAGE_PROBE_PUSH => "probe-iamf-pushed",
+            BC_STAGE_PROBE_FLUSH => "probe-flush",
+            _ => "none"
+        };
+
         // Request / Response payload regions
         public const int OFF_REQ_BUF         = 0x0200;
         public const int MAX_REQ_PCM_BYTES   = 0x10000; // 64 KiB
