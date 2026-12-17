@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.3.6-beta.1');
+        assert.strictEqual(m.version, '0.4.0-beta.1');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -449,14 +449,21 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.3.6-beta.1 .vplugin passing Vetro plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.4.0-beta.1 .vplugin (9/20 files incl. LGPL-2.1 VetroDcaXll.dll) passing plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
+        assert.strictEqual(res.fileCount, 9, 'expected 9 plugin files (incl. #9 VetroDcaXll.dll.gz.b64), got ' + res.fileCount);
         assert.ok(res.fileCount <= 20, 'file count <= 20 (' + res.fileCount + ')');
         assert.ok(res.filesBytes < 524288, 'payload < 524288 (' + res.filesBytes + ')');
         assert.ok(res.bundleBytes < 528384, 'bundle < 528384 (' + res.bundleBytes + ')');
-        assert.ok(res.bundleBytes < 300000, 'Phase 1.5 + 2b bundle stays lean (< 300 KB, actual ' + res.bundleBytes + ' B)');
+        assert.ok(res.bundleBytes < 400000, 'Unified TrueHD OAMD + VetroDcaXll + Phase 1.5/2b bundle stays well below 528 KB (< 400 KB, actual ' + res.bundleBytes + ' B)');
         assert.strictEqual(res.sha256.length, 64);
+
+        var bundleObj = JSON.parse(fs.readFileSync(res.outFile, 'utf8'));
+        assert.ok(bundleObj.files && bundleObj.files['VetroDcaXll.dll.gz.b64'], 'Bundle must contain VetroDcaXll.dll.gz.b64 (#9/20)');
+        var xllDll = require('zlib').gunzipSync(Buffer.from(bundleObj.files['VetroDcaXll.dll.gz.b64'], 'base64'));
+        assert.strictEqual(xllDll[0], 0x4D, 'VetroDcaXll.dll must decompress to valid PE/DLL (M)');
+        assert.strictEqual(xllDll[1], 0x5A, 'VetroDcaXll.dll must decompress to valid PE/DLL (Z)');
     });
 });
 
@@ -796,6 +803,51 @@ chain = chain.then(function () {
             assert.ok(st.circuitBreaker && st.circuitBreaker.tripped === true, 'Status must expose circuitBreaker.tripped=true');
             assert.ok(cmds.some(function (c) { return c.indexOf('--restore-system-wide') >= 0; }), 'Must restore stock on circuit breaker trip');
             assert.ok(cmds.some(function (c) { return c.indexOf('umount') >= 0; }), 'Must unmount pp-whitelist on circuit breaker trip');
+        });
+    });
+});
+
+chain = chain.then(function () {
+    return runTest('Krok 2 DTS:X + TrueHD OAMD: VetroDcaXll staging, enableDtsXObjects opt-in toggle, and spatialMode telemetry', function () {
+        // 1. config.js defaults enableDtsXObjects=false (opt-in) and preserves true
+        assert.strictEqual(configLib.normalize({}).enableDtsXObjects, false, 'enableDtsXObjects must default to false');
+        assert.strictEqual(configLib.normalize({ enableDtsXObjects: true }).enableDtsXObjects, true, 'enableDtsXObjects=true must persist');
+
+        // 2. ui.js renders spatialMode telemetry chip and D0-D4 opt-in checkbox
+        var html = ui.renderPage('0.3.5-beta.1');
+        assert.ok(html.indexOf('id="stSpatialMode"') >= 0, 'UI must render stSpatialMode telemetry chip');
+        assert.ok(html.indexOf('id="cfgDtsXObjects"') >= 0, 'UI must render opt-in D0-D4 checkbox');
+        assert.ok(html.indexOf('dtsx-xllx-714') >= 0 && html.indexOf('dtsx-mda-obj') >= 0 && html.indexOf('truehd-oamd') >= 0,
+            'UI script must recognize dtsx-xllx-714, dtsx-mda-obj, and truehd-oamd modes');
+
+        // 3. helper-manager.js stages BOTH spatial-bridge.dll & VetroDcaXll.dll and forwards --dtsx-objects only when opted in
+        var cmds = [];
+        var hm = helperLib.createHelperManager({
+            pluginDir: __dirname,
+            execute: function (cmd) {
+                cmds.push(cmd);
+                if (cmd.indexOf('EXTRACTED_BYTES=') >= 0) {
+                    return Promise.resolve({ exit_code: 0, stdout: 'EXTRACTED_BYTES=400000 XLL_BYTES=46000\n' });
+                }
+                return Promise.resolve({ exit_code: 0, stdout: 'OK\n' });
+            },
+            probeHealth: (function () {
+                var calls = 0;
+                return function () {
+                    calls++;
+                    return Promise.resolve({ ok: calls > 1, statusCode: 200, body: { ok: true } });
+                };
+            })()
+        });
+
+        return hm.extractBinary(true).then(function () {
+            assert.ok(cmds.some(function (c) { return c.indexOf('VetroDcaXll.dll.gz.b64') >= 0 && c.indexOf('/tmp/vetro-spatial-bridge/VetroDcaXll.dll') >= 0; }),
+                'extractBinary must stage VetroDcaXll.dll alongside spatial-bridge.dll');
+            cmds = [];
+            return hm.ensureServerRunning({ helperPort: 47623, enableDtsXObjects: true });
+        }).then(function () {
+            assert.ok(cmds.some(function (c) { return c.indexOf('--dtsx-objects') >= 0 && c.indexOf('/tmp/vetro-spatial-bridge/VetroDcaXll.dll') >= 0; }),
+                'ensureServerRunning must verify VetroDcaXll.dll & pass --dtsx-objects when enabled');
         });
     });
 });

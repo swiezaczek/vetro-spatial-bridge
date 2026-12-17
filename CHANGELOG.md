@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0-beta.1 (2026-12-17) — Unified Live-Verified Phase 2b Eclipsa Audio + True 3D TrueHD Atmos OAMD & DTS:X XLL-X (`VetroDcaXll.dll`)
+
+- **Phase 2b System-Wide Eclipsa Audio (Live-Verified on S95H + HW-Q995GH in Run 7):**
+  - Preserves the Run 7 live-verified `SpatialShmSidecar.cs` fix (126 B in-band IAMF Descriptor OBUs + `0x20 0x00` TD on every TU) and single-page `2,868 / 2,888 B` ARM32 `r-xp` cave untouched (`"Eclipsa Audio"` on HW-Q995GH, real height channels, `31,292` frames continuous at 50/s, ~0.1 s seek & pause/resume recovery, 0 crashes).
+- **Phase 1.5 True 3D Object Spatial Audio (`feat/dtsx-xllx-3d` merged cleanly):**
+  - Added full pure-C# **Dolby TrueHD Atmos OAMD** parser/decoder (`helper/TrueHd/*` + `SpatialAudioRenderer.cs`) rendering true 3D height objects into 5.1.2 IAMF (`TFL`/`TFR` real height extraction, 0 B pipeline GC).
+  - Added standalone LGPL-2.1 **`VetroDcaXll.dll`** (`vetro-dca-xll/*`, packaged as bundle file `#9/20`, `THIRD_PARTY_NOTICES.md`) implementing **DTS:X XLL-X / D0–D4** metadata parsing, bare XLL channel-set decoding, and X-mode 0 fold rendering alongside hardened `libavcodec` F0 ABI (`Arch A1` `avcodec_send_packet`/`avcodec_receive_frame`) & PBR F0 gating.
+
 ## 0.3.6-beta.1 (2026-12-17) — Emit 126 B In-Band IAMF Descriptor OBUs on EVERY Temporal Unit (`0 B` Cave Change)
 
 - **Root Cause Fix for Run 6 (`omxSrcCaps=2, omxSrcBuffers=4` → `OMX_NO_OUTPUT_FRAME_DONE > 600` → `AE STOP` / E-AC-3 fallback):**

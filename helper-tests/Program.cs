@@ -42,6 +42,13 @@ namespace SpatialBridge.Tests
             Run("v0.3.2 Phase 2b SystemWideCircuitBreaker trips on 2 restarts in 120s and ignores restarts outside window", TestSystemWideCircuitBreaker);
             Run("v0.3.1 HelperLogger enforces 64 KiB bounded RAM rotation without throwing", TestHelperLoggerBoundedRotation);
             await RunAsync("v0.3.0 Phase 2b LocalHttpServer exposes /internal/system-wide-status and stays alive in SystemWideMode", TestSystemWideServerMode);
+            Run("Krok 1 VetroDcaXll: 0 LSB diff on all 13,004 real DTS:X frames + 0 B/f GC (GC=[0,0,0])", DtsXAndOamdTests.TestReal13004FramesBitExactAndZeroGc);
+            Run("Krok 1 VetroDcaXll: synthetic 16-bit (nabits=5) + scalable_lsbs > 0 bit-exact decode", DtsXAndOamdTests.TestSynthetic16BitNabits5AndScalableLsbs);
+            Run("Krok 1 VetroDcaXll: D0-D4 metadata parser + XMode0FoldRenderer VBAP + 2-chset Alt decode & opt-in guard", DtsXAndOamdTests.TestD0ToD4MetadataMode0RendererAndAltDecode);
+            Run("Krok 1 VetroDcaXll: CRC/truncation fuzz, nfreqbands>1 fallback, PBR 256 KiB guard, lbrSz offset & DtsSyncFramer", DtsXAndOamdTests.TestHardeningCrcTruncationFreqPbrLbrAndFramer);
+            Run("Krok 2 Phase 1.5: AudioBitstreamInspector (>4096 B, 0x02000850/D0-D4), real TrueHD Atmos OAMD & real DTS:X MKV remux + F0 gate", DtsXAndOamdTests.TestPhase15InspectorTrueHdOamdAndDtsXRemux);
+            Run("Hardening: Real Blu-ray/IMAX D0/D1/D3 corpus vectors, FastBitReader null guard, DtsSyncFramer split-EXSS & delay=2 sync_off=0", DtsXAndOamdTests.TestRealCorpusD0D1D3AndEdgeGuards);
+            Run("Hardening: PBR mid-stream seek (frame 8082 sync=false F0 gate), 0-leak Q15 unfold, corrupt-pkt lock, desync guard & 0 B Pipeline GC", DtsXAndOamdTests.TestPbrMidStreamSeekF0GateCorruptPacketAndPipelineZeroGc);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;

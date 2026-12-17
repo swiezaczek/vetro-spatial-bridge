@@ -65,7 +65,7 @@ namespace SpatialBridge
                 var samples = BuildSampleTable(aud);
                 if (samples.Count > 0)
                 {
-                    int peekLen = (int)Math.Min(4096, samples[0].Size);
+                    int peekLen = (int)Math.Min(65536, samples[0].Size);
                     byte[] peek = new byte[peekLen];
                     if (source.ReadAt(samples[0].FileOffset, peek, peekLen) >= 4)
                         bsMeta = AudioBitstreamInspector.Inspect(canonicalAudio, peek);
@@ -84,6 +84,12 @@ namespace SpatialBridge
                     t.SampleRate));
             }
 
+            string expectedSpatialMode = bsMeta.AtmosDetected
+                ? SpatialModes.TrueHdOamd
+                : (bsMeta.DtsXDetected
+                    ? (bsMeta.DtsXProfile == "standard-714" ? SpatialModes.DtsXXllX714 : SpatialModes.DtsXMdaObj)
+                    : SpatialModes.BedUpmix);
+
             return new SourceProbeResult(
                 Ok: true,
                 Container: "mp4",
@@ -101,7 +107,9 @@ namespace SpatialBridge
                 DtsHdMaDetected: bsMeta.DtsHdMaDetected,
                 DtsXDetected: bsMeta.DtsXDetected,
                 AudioTracks: audioList.ToArray(),
-                Error: null);
+                Error: null,
+                DtsXProfile: bsMeta.DtsXProfile,
+                ExpectedSpatialMode: expectedSpatialMode);
         }
 
         public static SourceRemuxSummary RemuxToIamf512Fmp4(
@@ -178,9 +186,27 @@ namespace SpatialBridge
                 muxer.SetInitialDecodeTimes(vInit, aInit);
             }
             bool isRawPcm = canonicalAudio == "pcm";
-            IAudioFrameDecoder? decoder = isRawPcm
-                ? null
-                : AudioDecoderFactory.Create(canonicalAudio, aud.Channels, aud.SampleRate, aud.ConfigPayload, opts.AllowFfmpegCli);
+            var telemetry = opts.Telemetry ?? new SpatialTelemetryState();
+            TrueHdOamd512Pipeline? thdPipeline = null;
+            DtsX512Pipeline? dtsPipeline = null;
+            IAudioFrameDecoder? decoder = null;
+
+            if (!isRawPcm)
+            {
+                if (canonicalAudio == "truehd" || canonicalAudio == "mlp")
+                {
+                    thdPipeline = new TrueHdOamd512Pipeline(telemetry);
+                }
+                else if (canonicalAudio == "dts")
+                {
+                    var bedDec = AudioDecoderFactory.CreateForDtsBed(aud.Channels, aud.SampleRate, aud.ConfigPayload, opts.AllowFfmpegCli);
+                    dtsPipeline = new DtsX512Pipeline(bedDec, opts.EnableDtsXObjects, telemetry);
+                }
+                else
+                {
+                    decoder = AudioDecoderFactory.Create(canonicalAudio, aud.Channels, aud.SampleRate, aud.ConfigPayload, opts.AllowFfmpegCli);
+                }
+            }
 
             var resampler = new SourceRemuxer.PcmTo512FrameAccumulator(
                 aud.SampleRate > 0 ? aud.SampleRate : 48000,
@@ -193,7 +219,9 @@ namespace SpatialBridge
             var fragAudio = new List<byte[]>(128);
             long outBytes = 0;
             int totalVideo = 0, totalAudioTus = 0;
-            string decoderBackend = isRawPcm ? "pcm-direct" : (decoder?.BackendName ?? "unknown");
+            string decoderBackend = isRawPcm
+                ? "pcm-direct"
+                : (thdPipeline?.BackendName ?? dtsPipeline?.BackendName ?? decoder?.BackendName ?? "unknown");
             bool hitMaxBytes = false;
 
             try
@@ -260,12 +288,35 @@ namespace SpatialBridge
                                 if (fragAudio.Count >= 50 && vidCfg == null) FlushFragment();
                             });
                         }
+                        else if (thdPipeline != null)
+                        {
+                            thdPipeline.PushPacket(buf, resampler, frame960 =>
+                            {
+                                if (hitMaxBytes) return;
+                                byte[][] subs = encoder.EncodeFrame512(frame960);
+                                fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                                totalAudioTus++;
+                                if (fragAudio.Count >= 50 && vidCfg == null) FlushFragment();
+                            });
+                        }
+                        else if (dtsPipeline != null)
+                        {
+                            dtsPipeline.PushPacket(buf, resampler, frame960 =>
+                            {
+                                if (hitMaxBytes) return;
+                                byte[][] subs = encoder.EncodeFrame512(frame960);
+                                fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                                totalAudioTus++;
+                                if (fragAudio.Count >= 50 && vidCfg == null) FlushFragment();
+                            });
+                        }
                         else if (decoder != null)
                         {
                             pcmScratch.Clear();
                             decoder.DecodePacket(buf, pcmScratch, out int decCh, out int decSr);
                             if (pcmScratch.Count > 0)
                             {
+                                telemetry.RecordFrame(SpatialModes.BedUpmix);
                                 resampler.ReconfigureIfChanged(decSr, decCh);
                                 int frames = pcmScratch.Count / Math.Max(1, decCh);
                                 resampler.PushInterleavedShorts(System.Runtime.InteropServices.CollectionsMarshalShim.AsSpan(pcmScratch), frames, frame960 =>
@@ -283,7 +334,16 @@ namespace SpatialBridge
 
                 if (!hitMaxBytes)
                 {
-                    if (decoder != null)
+                    if (dtsPipeline != null)
+                    {
+                        dtsPipeline.Flush(resampler, frame960 =>
+                        {
+                            byte[][] subs = encoder.EncodeFrame512(frame960);
+                            fragAudio.Add(Iamf512Builder.PackTemporalUnitForIsobmff(subs));
+                            totalAudioTus++;
+                        });
+                    }
+                    else if (decoder != null)
                     {
                         pcmScratch.Clear();
                         decoder.Flush(pcmScratch, out int decCh, out int decSr);
@@ -311,13 +371,16 @@ namespace SpatialBridge
             }
             finally
             {
+                thdPipeline?.Dispose();
+                dtsPipeline?.Dispose();
                 decoder?.Dispose();
             }
 
             return new SourceRemuxSummary(
                 true, "mp4", vid?.SampleFourCc, aud.SampleFourCc,
                 aud.Channels, aud.SampleRate,
-                totalVideo, totalAudioTus, outBytes, null, decoderBackend);
+                totalVideo, totalAudioTus, outBytes, null, decoderBackend,
+                telemetry.ActiveMode, telemetry.Detail);
         }
 
         private static byte[] LocateAndReadMoov(IRangeReadableSource source)

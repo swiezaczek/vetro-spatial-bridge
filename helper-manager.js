@@ -8,6 +8,7 @@ var ppWhitelist = require('./pp-whitelist.js');
 
 var WORK_DIR = '/tmp/vetro-spatial-bridge';
 var DLL_PATH = WORK_DIR + '/spatial-bridge.dll';
+var XLL_DLL_PATH = WORK_DIR + '/VetroDcaXll.dll';
 var RUNTIME_CFG_PATH = WORK_DIR + '/spatial-bridge.runtimeconfig.json';
 var VERSION_PATH = WORK_DIR + '/version.txt';
 var STATUS_PATH = WORK_DIR + '/status.json';
@@ -128,7 +129,7 @@ function delayMs(ms) {
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
-    var expectedVersion = String(opts.version || '0.3.6-beta.1');
+    var expectedVersion = String(opts.version || '0.4.0-beta.1');
     var execFn = opts.execute;
     var healthFn = typeof opts.probeHealth === 'function' ? opts.probeHealth : probeHelperHealth;
     var log = typeof opts.log === 'function' ? opts.log : function () {};
@@ -170,6 +171,10 @@ function createHelperManager(opts) {
             if (!fs.existsSync(b64Path)) {
                 throw new Error('Missing helper asset: ' + b64Path);
             }
+            var xllB64Path = path.join(pluginDir, 'VetroDcaXll.dll.gz.b64');
+            if (!fs.existsSync(xllB64Path)) {
+                throw new Error('Missing LGPL-2.1 DTS:X asset: ' + xllB64Path);
+            }
             var rtB64 = toBuf(RUNTIME_CONFIG_JSON, 'utf8').toString('base64');
             var cmd = 'set -e; mkdir -p ' + WORK_DIR + '; chmod 0755 ' + WORK_DIR + '; ' +
                 'chsmack -a "_" ' + WORK_DIR + ' >/dev/null 2>&1 || true; ' +
@@ -180,8 +185,12 @@ function createHelperManager(opts) {
                 'chmod 0644 ' + DLL_PATH + '.tmp; ' +
                 'chsmack -a "_" ' + DLL_PATH + '.tmp >/dev/null 2>&1 || true; ' +
                 'mv -f ' + DLL_PATH + '.tmp ' + DLL_PATH + '; ' +
+                'base64 -d < ' + shellQuote(xllB64Path) + ' | gzip -dc > ' + XLL_DLL_PATH + '.tmp; ' +
+                'chmod 0644 ' + XLL_DLL_PATH + '.tmp; ' +
+                'chsmack -a "_" ' + XLL_DLL_PATH + '.tmp >/dev/null 2>&1 || true; ' +
+                'mv -f ' + XLL_DLL_PATH + '.tmp ' + XLL_DLL_PATH + '; ' +
                 'printf %s ' + shellQuote(expectedVersion) + ' > ' + VERSION_PATH + '; ' +
-                'echo "EXTRACTED_BYTES=$(wc -c < ' + DLL_PATH + ')"';
+                'echo "EXTRACTED_BYTES=$(wc -c < ' + DLL_PATH + ') XLL_BYTES=$(wc -c < ' + XLL_DLL_PATH + ')"';
             return execChecked(cmd, 15000, 'extractBinary').then(function (r) {
                 stagedReady = true;
                 stagingInFlight = null;
@@ -214,7 +223,7 @@ function createHelperManager(opts) {
             }
             var runCmd = 'DOTNET_EnableDiagnostics=0 COMPlus_EnableDiagnostics=0 DOTNET_TieredCompilation=0 COMPlus_TieredCompilation=0 ' +
                 DOTNET_BIN + ' ' + DLL_PATH + ' ' + argList.join(' ');
-            var checkCmd = 'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ]; then ' +
+            var checkCmd = 'if [ -f ' + DLL_PATH + ' ] && [ -f ' + XLL_DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ]; then ' +
                 runCmd + '; else echo \'{"ok":false,"error":"helper-not-staged"}\'; fi';
             return execFn(checkCmd, timeoutMs || 15000).then(function (r) {
                 var parsed = parseJsonLine(r && r.stdout);
@@ -339,7 +348,7 @@ function createHelperManager(opts) {
                 'amnt=$(grep -E "plusplayer_whitelist|mmfw_player" /proc/1/mountinfo 2>/dev/null | grep -cv "vetro-spatial-bridge" 2>/dev/null); [ -n "$amnt" ] || amnt=0; ' +
                 'echo "AUDIO=$a AUDIO_PID=$apid AUDIO_MNT=$amnt"; ' +
                 'sver=$(cat ' + VERSION_PATH + ' 2>/dev/null || true); ' +
-                'if [ -f ' + DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ] && [ "$sver" = ' + shellQuote(expectedVersion) + ' ]; then echo "STAGED=1"; else echo "STAGED=0"; fi; ' +
+                'if [ -f ' + DLL_PATH + ' ] && [ -f ' + XLL_DLL_PATH + ' ] && [ -f ' + RUNTIME_CFG_PATH + ' ] && [ "$sver" = ' + shellQuote(expectedVersion) + ' ]; then echo "STAGED=1"; else echo "STAGED=0"; fi; ' +
                 'if [ -f ' + STATUS_PATH + ' ]; then cat ' + STATUS_PATH + '; fi';
             return execFn(cmd, 4000).then(function (r) {
                 var out = String((r && r.stdout) || '');
@@ -415,6 +424,9 @@ function createHelperManager(opts) {
                 '--status-file', STATUS_PATH,
                 '--log-file', LOG_PATH
             ];
+            if (norm.enableDtsXObjects) {
+                args.push('--dtsx-objects');
+            }
             if (norm.systemWideAllSw) {
                 args.push('--system-wide-all-sw');
             }
@@ -475,13 +487,16 @@ function createHelperManager(opts) {
                     '--upmix', norm.upmixMode,
                     '--status-file', STATUS_PATH
                 ];
+                if (norm.enableDtsXObjects) {
+                    args.push('--dtsx-objects');
+                }
                 var parts = [];
                 for (var i = 0; i < args.length; i++) {
                     var a = String(args[i]);
                     parts.push(/^[A-Za-z0-9_./:=+-]+$/.test(a) ? a : shellQuote(a));
                 }
                 var runCmd = 'systemctl reset-failed ' + UNIT_NAME + '.service >/dev/null 2>&1 || true; ' + parts.join(' ');
-                var guardedCmd = 'if [ ! -f ' + DLL_PATH + ' ] || [ ! -f ' + RUNTIME_CFG_PATH + ' ]; then echo "NEED_RESTAGE"; exit 42; fi; ' + runCmd;
+                var guardedCmd = 'if [ ! -f ' + DLL_PATH + ' ] || [ ! -f ' + XLL_DLL_PATH + ' ] || [ ! -f ' + RUNTIME_CFG_PATH + ' ]; then echo "NEED_RESTAGE"; exit 42; fi; ' + runCmd;
                 return execChecked(guardedCmd, 12000, 'startOnDemandHelper').catch(function (err) {
                     var msg = String(err && err.message || err);
                     if (/rc=42|NEED_RESTAGE/i.test(msg)) {
@@ -521,6 +536,7 @@ function createHelperManager(opts) {
     return {
         WORK_DIR: WORK_DIR,
         DLL_PATH: DLL_PATH,
+        XLL_DLL_PATH: XLL_DLL_PATH,
         STATUS_PATH: STATUS_PATH,
         UNIT_NAME: UNIT_NAME,
         extractBinary: extractBinary,
@@ -546,6 +562,7 @@ function createHelperManager(opts) {
 module.exports = {
     WORK_DIR: WORK_DIR,
     DLL_PATH: DLL_PATH,
+    XLL_DLL_PATH: XLL_DLL_PATH,
     STATUS_PATH: STATUS_PATH,
     LOG_PATH: LOG_PATH,
     UNIT_NAME: UNIT_NAME,
