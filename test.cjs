@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.5.0-beta.1');
+        assert.strictEqual(m.version, '0.5.0-beta.2');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -219,6 +219,7 @@ chain = chain.then(function () {
         assert.strictEqual(configLib.normalize({ upmixMode: 'rear-to-height' }).upmixMode, 'rear-to-height');
         assert.strictEqual(configLib.normalize({ upmixMode: 'direct' }).upmixMode, 'direct');
         assert.strictEqual(configLib.normalize({ plain71Mode: 'native-710-iamf' }).plain71Mode, 'native-710-iamf');
+        assert.strictEqual(configLib.normalize({ plain71Mode: 'force-710-iamf' }).plain71Mode, 'force-710-iamf');
         assert.strictEqual(configLib.normalize({ plain71Mode: 'diffuse-height' }).plain71Mode, 'diffuse-height');
         assert.strictEqual(configLib.normalize({ plain71Mode: 'purist-510' }).plain71Mode, 'purist-510');
         assert.strictEqual(configLib.normalize({ systemWidePatchProfile: 'phase2c' }).systemWidePatchProfile, 'phase2c');
@@ -467,7 +468,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.5.0-beta.1 .vplugin (9/20 files incl. LGPL-2.1 VetroDcaXll.dll) passing plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.5.0-beta.2 .vplugin (9/20 files incl. LGPL-2.1 VetroDcaXll.dll) passing plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.strictEqual(res.fileCount, 9, 'expected 9 plugin files (incl. #9 VetroDcaXll.dll.gz.b64), got ' + res.fileCount);
@@ -872,17 +873,17 @@ chain = chain.then(function () {
 
 chain = chain.then(function () {
     return runTest('DTS 7.1 + Phase 2c (V5a/V5b/V1+V9/V6): plain71Mode UI/CLI forwarding, direct warning, Phase 2c/2b profiles & FFmpeg 9.0.1 7.1.0 fMP4 check', function () {
-        // 1. UI exposes layoutMode (auto-714 / dual-512-stereo), plain71Mode (native-710-iamf default / diffuse-height / purist-510), direct warning, ALSA WM chip, and Phase 2c + Phase 2b fallback profiles
-        var html = ui.renderPage('0.5.0-beta.1');
+        // 1. UI exposes layoutMode (auto-714 / dual-512-stereo), plain71Mode (native-710-iamf Smart Auto / force-710-iamf / diffuse-height / purist-510), direct warning, ALSA WM chip, and Phase 2c (3 MMF + 3 FFmpeg demuxer) + Phase 2b fallback profiles
+        var html = ui.renderPage('0.5.0-beta.2');
         assert.ok(html.indexOf('id="cfgLayoutMode"') >= 0, 'UI must render cfgLayoutMode selector');
         assert.ok(html.indexOf('value="auto-714"') >= 0 && html.indexOf('value="dual-512-stereo"') >= 0,
             'UI must expose auto-714 and dual-512-stereo layoutMode options');
         assert.ok(html.indexOf('id="cfgPlain71"') >= 0, 'UI must render cfgPlain71 selector');
-        assert.ok(html.indexOf('value="diffuse-height"') >= 0 && html.indexOf('value="purist-510"') >= 0 && html.indexOf('value="native-710-iamf"') >= 0,
-            'UI must expose diffuse-height, purist-510, and native-710-iamf options');
+        assert.ok(html.indexOf('value="diffuse-height"') >= 0 && html.indexOf('value="purist-510"') >= 0 && html.indexOf('value="native-710-iamf"') >= 0 && html.indexOf('value="force-710-iamf"') >= 0,
+            'UI must expose diffuse-height, purist-510, native-710-iamf, and force-710-iamf options');
         assert.ok(html.indexOf('NOT recommended for 7.1') >= 0, 'UI must clearly warn that direct mode is NOT recommended for 7.1');
-        assert.ok(html.indexOf('value="phase2c"') >= 0 && html.indexOf('value="full"') >= 0,
-            'UI must offer Phase 2c default and Phase 2b full fallback');
+        assert.ok(html.indexOf('value="phase2c"') >= 0 && html.indexOf('value="full"') >= 0 && html.indexOf('3 MMF + 3 FFmpeg demuxer') >= 0,
+            'UI must offer Phase 2c (3 MMF + 3 FFmpeg demuxer) default and Phase 2b full fallback');
         assert.ok(html.indexOf('id="stAlsaWm"') >= 0, 'UI must render ALSA Watermark Guard status chip');
 
         // 2. helper-manager.js forwards --layout-mode, --plain71-mode and --system-wide-profile phase2c / full cleanly
@@ -909,13 +910,13 @@ chain = chain.then(function () {
                     c.indexOf('--system-wide-profile phase2c') >= 0;
             }), 'startSystemWideHelper must pass --layout-mode, --upmix, --plain71-mode, and --system-wide-profile phase2c');
             cmds = [];
-            return hm.startSystemWideHelper({ helperPort: 47623, layoutMode: 'dual-512-stereo', systemWidePatchProfile: 'full', plain71Mode: 'purist-510' });
+            return hm.startSystemWideHelper({ helperPort: 47623, layoutMode: 'dual-512-stereo', systemWidePatchProfile: 'full', plain71Mode: 'force-710-iamf' });
         }).then(function () {
             assert.ok(cmds.some(function (c) {
                 return c.indexOf('--layout-mode dual-512-stereo') >= 0 &&
-                    c.indexOf('--plain71-mode purist-510') >= 0 &&
+                    c.indexOf('--plain71-mode force-710-iamf') >= 0 &&
                     c.indexOf('--system-wide-profile full') >= 0;
-            }), 'startSystemWideHelper must support dual-512-stereo, Phase 2b full fallback profile & purist-510');
+            }), 'startSystemWideHelper must support dual-512-stereo, Phase 2b full fallback profile & force-710-iamf');
 
             // 3. FFmpeg 9.0.1 verification of C# --generate-test-710 (7.1.0) AND --generate-test-714 (full 7.1.4!)
             var dotnetBin = process.env.DOTNET_BIN || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.dotnet', 'dotnet.exe') : 'dotnet');

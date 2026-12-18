@@ -20,7 +20,7 @@ var DEFAULTS = {
 
 var VALID_LAYOUT_MODES = ['auto-714', 'dual-512-stereo'];
 var VALID_UPMIX_MODES = ['diffuse-height', 'purist-510', 'elevate-surrounds', 'rear-to-height', 'direct'];
-var VALID_PLAIN71_MODES = ['native-710-iamf', 'diffuse-height', 'purist-510'];
+var VALID_PLAIN71_MODES = ['native-710-iamf', 'force-710-iamf', 'diffuse-height', 'purist-510'];
 var VALID_PATCH_PROFILES = ['phase2c', 'full', 'mmf-only', 'ff-only', 'mmf-no-autoplug'];
 
 function clampInt(val, min, max, fallback) {

@@ -441,28 +441,21 @@ namespace SpatialBridge
             if (mmfElf.RxpVAddr != 0 || mmfElf.RxpOffset != 0)
             { plan.OtaBlocked = true; plan.Error = $"mmf-prelinked-unsupported(vaddr=0x{mmfElf.RxpVAddr:x})"; return plan; }
 
-            Elf32Mini? ffElf = null;
-            if (!is2c)
-            {
-                if (ffBytes == null || ffBytes.Length == 0) { plan.OtaBlocked = true; plan.Error = "ff-elf:missing"; return plan; }
-                ffElf = Elf32Mini.TryParse(ffBytes, out string ffErr);
-                if (ffElf == null) { plan.OtaBlocked = true; plan.Error = $"ff-elf:{ffErr}"; return plan; }
-                if (ffElf.RxpVAddr != 0 || ffElf.RxpOffset != 0)
-                { plan.OtaBlocked = true; plan.Error = $"ff-prelinked-unsupported(vaddr=0x{ffElf.RxpVAddr:x})"; return plan; }
-            }
+            if (ffBytes == null || ffBytes.Length == 0) { plan.OtaBlocked = true; plan.Error = "ff-elf:missing"; return plan; }
+            var ffElf = Elf32Mini.TryParse(ffBytes, out string ffErr);
+            if (ffElf == null) { plan.OtaBlocked = true; plan.Error = $"ff-elf:{ffErr}"; return plan; }
+            if (ffElf.RxpVAddr != 0 || ffElf.RxpOffset != 0)
+            { plan.OtaBlocked = true; plan.Error = $"ff-prelinked-unsupported(vaddr=0x{ffElf.RxpVAddr:x})"; return plan; }
 
             bool isVerifiedS95H = string.Equals(plan.MmfSha256, S95H_MMF_SHA256, StringComparison.OrdinalIgnoreCase)
-                && (is2c || string.Equals(plan.FfSha256, S95H_FF_SHA256, StringComparison.OrdinalIgnoreCase));
+                && string.Equals(plan.FfSha256, S95H_FF_SHA256, StringComparison.OrdinalIgnoreCase);
 
             plan.FirmwareId = isVerifiedS95H ? "s95h-tizen9-0090" : $"semantic-{plan.MmfSha256.Substring(0, 8)}";
             plan.DiscoveryMode = isVerifiedS95H ? "verified-baseline" : "semantic-dynamic";
 
-            // 1. Phase 2b only: discover libgstffmpeg.so 3 codec-unlock patches (Phase 2c = 0 libgstffmpeg patches!)
-            if (!is2c && ffElf != null)
-            {
-                if (!DiscoverFfmpegPatches(ffElf, plan.FfPatches, out string ffReason))
-                { plan.OtaBlocked = true; plan.Error = $"ff:{ffReason}"; return plan; }
-            }
+            // 1. Discover libgstffmpeg.so 3 demuxer/codec-unlock patches (required for BOTH Phase 2c & Phase 2b so matroskademux/ffmpeg exposes TrueHD & DTS!)
+            if (!DiscoverFfmpegPatches(ffElf, plan.FfPatches, out string ffReason))
+            { plan.OtaBlocked = true; plan.Error = $"ff:{ffReason}"; return plan; }
 
             // 2. Discover r-xp zero-cave in libmmfplayer.so.0.0.0 (>= 2048 B within single 4 KiB page)
             uint caveStart = isVerifiedS95H ? CAVE_DEFAULT_OFFSET : mmfElf.CaveStart;
@@ -476,8 +469,8 @@ namespace SpatialBridge
             plan.CaveMaxBytes = mmfElf.CaveEnd - caveStart;
 
             // 3. Discover libmmfplayer.so.0.0.0 patches:
-            //    Phase 2c (Arch C2): 3 MMF patches (truehd_pad, autoplug_es_expose, hook_spatial@0x0c5e50)
-            //    Phase 2b (fallback): 7 MMF patches (check_caps, truehd_pad, no_2ch_1/2, resamp_univ, autoplug_truehd, hook_spatial@0x0c5f34)
+            //    Phase 2c (Arch C2): 3 MMF patches (truehd_pad, autoplug_es_expose, hook_spatial@0x0c5e50) + 3 FFmpeg demuxer patches (6 total)
+            //    Phase 2b (fallback): 7 MMF patches + 3 FFmpeg patches (10 total)
             bool mmfOk = is2c
                 ? DiscoverMmfPatchesPhase2c(mmfElf, plan, out string mmfReason)
                 : DiscoverMmfPatches(mmfElf, plan, out mmfReason);
@@ -520,7 +513,7 @@ namespace SpatialBridge
         }
 
         /// <summary>
-        /// Phase 2c (Arch C2) discovery: ONLY 3 MMF patches, 0 libgstffmpeg.so patches!
+        /// Phase 2c (Arch C2) discovery: 3 MMF patches (paired with 3 libgstffmpeg.so demuxer patches = 6 total):
         ///   1. mmf_truehd_pad (2 B @ 0x0d0924): allow exposed audio/x-true-hd pad in __mmplayer_gst_decode_pad_added
         ///   2. mmf_autoplug_es_expose (84 B @ 0x0b858c): return GST_AUTOPLUG_SELECT_EXPOSE (1) for audio/x-true-hd &amp; audio/x-dts
         ///   3. mmf_hook_spatial (4 B @ 0x0c5e50): bypass FUN_00073e60 (audioconvert/audioresample) and route raw ES to sidecar!
@@ -2076,11 +2069,18 @@ namespace SpatialBridge
         public static int ExpectedPatchCountForProfile(SpatialFirmwarePlan plan, string profile)
         {
             string p = NormalizePatchProfile(profile);
-            if (p == "phase2c") return plan.MmfPatches.Count;
+            if (p == "phase2c") return plan.MmfPatches.Count + plan.FfPatches.Count;
             if (p == "ff-only") return plan.FfPatches.Count;
             if (p == "mmf-only") return plan.MmfPatches.Count;
             if (p == "mmf-no-autoplug") return plan.MmfPatches.Count(x => x.Label != "mmf_autoplug_truehd_noini") + plan.FfPatches.Count;
             return plan.MmfPatches.Count + plan.FfPatches.Count;
+        }
+
+        internal static bool IsLibraryMapped(int pid, string libPath)
+        {
+            if (pid <= 0 || string.IsNullOrWhiteSpace(libPath)) return false;
+            var maps = ParseProcMapsRxp(pid);
+            return maps.ContainsKey(Path.GetFileName(libPath));
         }
 
         public static SystemWideVerifyResult VerifyLiveStock()
@@ -2165,6 +2165,28 @@ namespace SpatialBridge
                     else if (!cur2b.AsSpan().SequenceEqual(hp2b.Expected)) { allStock = false; anyUnknown = true; }
                 }
 
+                // Also verify libgstffmpeg.so demuxer/codec-unlock sites whenever libgstffmpeg.so is mapped in muse-server
+                // so VerifyLiveStock never falsely reports "stock-clean" if FFmpeg sites remain patched or modified.
+                var ffCheckPlan = (plan2c.Ok && plan2c.FfPatches.Count > 0) ? plan2c : plan2b;
+                if (ffCheckPlan != null && ffCheckPlan.Ok && ffCheckPlan.FfPatches.Count > 0
+                    && maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
+                {
+                    bool ffPatched = false;
+                    foreach (var p in ffCheckPlan.FfPatches)
+                    {
+                        byte[] curFf = new byte[p.Expected.Length];
+                        if (!ReadMem(fd, ffMap.BaseVa + p.FileOffset, curFf))
+                        {
+                            res.Message = "pread64-failed";
+                            return res;
+                        }
+                        if (curFf.AsSpan().SequenceEqual(p.Replacement)) { anyPatched = true; allStock = false; ffPatched = true; }
+                        else if (!curFf.AsSpan().SequenceEqual(p.Expected)) { allStock = false; anyUnknown = true; }
+                    }
+                    if (ffPatched)
+                        patchedTag = string.IsNullOrEmpty(patchedTag) ? "ff" : patchedTag + "+ff";
+                }
+
                 res.IsStock = allStock && !anyPatched && !anyUnknown;
                 res.IsPatched = anyPatched && !anyUnknown;
                 res.Ok = res.IsStock || res.IsPatched;
@@ -2178,7 +2200,7 @@ namespace SpatialBridge
         {
             string normProfile = NormalizePatchProfile(patchProfile);
             string arch = ResolveArchForProfile(normProfile);
-            bool needFf = arch != ARCH_PHASE2C && normProfile != "mmf-only";
+            bool needFf = normProfile != "mmf-only";
             var res = new SystemWidePatchResult { PatchProfile = normProfile };
             if (!Compat.IsLinux()) { res.Message = "linux-only"; return res; }
             if (!File.Exists(LIB_MMF) || (needFf && !File.Exists(LIB_FF))) { res.Message = "missing-system-libs"; return res; }
@@ -2205,7 +2227,7 @@ namespace SpatialBridge
             { res.Message = "libmmfplayer-not-mapped-in-muse-server"; return res; }
 
             bool applyMmf = normProfile != "ff-only";
-            bool applyFf = arch != ARCH_PHASE2C && normProfile != "mmf-only";
+            bool applyFf = normProfile != "mmf-only";
             bool skipAutoplug = normProfile == "mmf-no-autoplug";
 
             var symVAs = ResolveRuntimeSymbols(maps, out var missingSyms, out var rejectedIfunc, out var diagNotes, out var symExpectedBytes);
@@ -2261,8 +2283,11 @@ namespace SpatialBridge
                 int applied = 0;
                 if (applyMmf && cave != null)
                 {
-                    // Step 1: Write single-page r-xp cave BEFORE installing hook branch!
-                    if (!WriteMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, cave.CaveBytes))
+                    // Step 1: Write single-page r-xp cave BEFORE installing hook branch (idempotent: skip live overwrite if already identical).
+                    byte[] existingCave = new byte[cave.CaveBytes.Length];
+                    bool caveAlreadyIdentical = ReadMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, existingCave)
+                        && existingCave.AsSpan().SequenceEqual(cave.CaveBytes);
+                    if (!caveAlreadyIdentical && !WriteMem(fd, mmfMap.BaseVa + cave.CaveFileOffset, cave.CaveBytes))
                     { res.Message = "write-cave-failed"; HelperLogger.Error("ApplyLive: " + res.Message); return res; }
 
                     // Step 2: Apply libmmfplayer.so patches (with strict expected-or-already-patched guard)
@@ -2275,7 +2300,7 @@ namespace SpatialBridge
                     }
                 }
 
-                // Step 3: Apply libgstffmpeg.so patches if already mapped (Phase 2b fallback only; 0 FFmpeg patches in Phase 2c!)
+                // Step 3: Apply libgstffmpeg.so demuxer/codec-unlock patches if already mapped (Phase 2c + Phase 2b; watcher retries on lazy dlopen)
                 if (applyFf && maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
                 {
                     foreach (var p in plan.FfPatches)
@@ -2342,10 +2367,13 @@ namespace SpatialBridge
                         }
                     }
                 }
-                if (plan2b != null && plan2b.Ok && maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
+                var ffRestorePlan = (plan2c.Ok && plan2c.FfPatches.Count > 0) ? plan2c : plan2b;
+                if (ffRestorePlan != null && ffRestorePlan.Ok && maps.TryGetValue(Path.GetFileName(LIB_FF), out var ffMap))
                 {
-                    foreach (var p in plan2b.FfPatches)
+                    var restoredFfOffsets = new HashSet<uint>();
+                    foreach (var p in ffRestorePlan.FfPatches)
                     {
+                        if (!restoredFfOffsets.Add(p.FileOffset)) continue;
                         if (WriteMem(fd, ffMap.BaseVa + p.FileOffset, p.Expected)) restored++;
                     }
                 }

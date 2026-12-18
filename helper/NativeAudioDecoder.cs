@@ -306,6 +306,7 @@ namespace SpatialBridge
     {
         private const string GstLib = "gstreamer";
         private const string GstAppLib = "gstapp";
+        private const string GlibLib = "glib";
         private const int GST_STATE_NULL = 1;
         private const int GST_STATE_PLAYING = 4;
 
@@ -353,6 +354,9 @@ namespace SpatialBridge
 
         [DllImport(GstLib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern void gst_mini_object_unref(IntPtr miniObj);
+
+        [DllImport(GlibLib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        private static extern void g_error_free(IntPtr error);
 
         [DllImport(GstLib, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         private static extern IntPtr gst_buffer_new_allocate(IntPtr allocator, UIntPtr size, IntPtr allocParams);
@@ -484,6 +488,10 @@ namespace SpatialBridge
             else if (libraryName == GstAppLib)
             {
                 candidates = new[] { "/usr/lib/libgstapp-1.0.so.0", "libgstapp-1.0.so.0", "/lib/libgstapp-1.0.so.0" };
+            }
+            else if (libraryName == GlibLib)
+            {
+                candidates = new[] { "/usr/lib/libglib-2.0.so.0", "libglib-2.0.so.0", "/lib/libglib-2.0.so.0" };
             }
             else if (libraryName == NativeLavcAudioDecoder.LavcLib)
             {
@@ -626,26 +634,42 @@ namespace SpatialBridge
                 caps += $",codec_data=(buffer){Compat.ToHexLower(codecPrivate)}";
             }
 
+            // S95H ffdec_dca sink pad template expects framed=(boolean)true,stream-format=(boolean)false;
+            // fall back cleanly to plain audio/x-dts on non-S95H GStreamer builds.
+            // An explicit capsfilter (! {c} !) between appsrc and {entry.Factory} is REQUIRED so gst_parse_launch
+            // intersects {c} against the decoder's sink pad template immediately (appsrc's own pad template is ANY).
+            string[] capsCandidates = GetCapsCandidates(canonicalCodec, caps);
+
             if (output24Bit)
             {
-                string desc32 = $"appsrc name=src format=bytes is-live=false caps=\"{caps}\" ! {entry.Factory} ! audioconvert ! audio/x-raw,format=S32LE,layout=interleaved ! appsink name=sink sync=false emit-signals=false max-buffers=32 drop=false";
-                _pipeline = gst_parse_launch(desc32, out IntPtr gErr32);
-                if (_pipeline != IntPtr.Zero && gErr32 == IntPtr.Zero)
+                foreach (string c in capsCandidates)
                 {
-                    _s32Mode = true;
-                }
-                else
-                {
+                    string desc32 = BuildPipelineDescription(entry.Factory, c, s32: true);
+                    _pipeline = gst_parse_launch(desc32, out IntPtr gErr32);
+                    if (_pipeline != IntPtr.Zero && gErr32 == IntPtr.Zero)
+                    {
+                        _s32Mode = true;
+                        break;
+                    }
+                    FreeGError(gErr32);
                     if (_pipeline != IntPtr.Zero) { gst_object_unref(_pipeline); _pipeline = IntPtr.Zero; }
                 }
             }
             if (_pipeline == IntPtr.Zero)
             {
-                string desc = $"appsrc name=src format=bytes is-live=false caps=\"{caps}\" ! {entry.Factory} ! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved ! appsink name=sink sync=false emit-signals=false max-buffers=32 drop=false";
-                _pipeline = gst_parse_launch(desc, out IntPtr gErr);
-                if (_pipeline == IntPtr.Zero || gErr != IntPtr.Zero)
+                foreach (string c in capsCandidates)
                 {
-                    if (_pipeline != IntPtr.Zero) gst_object_unref(_pipeline);
+                    string desc = BuildPipelineDescription(entry.Factory, c, s32: false);
+                    _pipeline = gst_parse_launch(desc, out IntPtr gErr);
+                    if (_pipeline != IntPtr.Zero && gErr == IntPtr.Zero)
+                    {
+                        break;
+                    }
+                    FreeGError(gErr);
+                    if (_pipeline != IntPtr.Zero) { gst_object_unref(_pipeline); _pipeline = IntPtr.Zero; }
+                }
+                if (_pipeline == IntPtr.Zero)
+                {
                     throw new InvalidOperationException($"gst_parse_launch failed for '{canonicalCodec}'.");
                 }
             }
@@ -659,6 +683,25 @@ namespace SpatialBridge
             }
 
             gst_element_set_state(_pipeline, GST_STATE_PLAYING);
+        }
+
+        internal static string[] GetCapsCandidates(string canonicalCodec, string baseCaps)
+        {
+            if (string.Equals(canonicalCodec, "dts", StringComparison.OrdinalIgnoreCase))
+                return new[] { "audio/x-dts,framed=(boolean)true,stream-format=(boolean)false", baseCaps };
+            return new[] { baseCaps };
+        }
+
+        internal static string BuildPipelineDescription(string factory, string caps, bool s32)
+        {
+            string outFmt = s32 ? "S32LE" : "S16LE";
+            return $"appsrc name=src format=bytes is-live=false caps=\"{caps}\" ! {caps} ! {factory} ! audioconvert ! audio/x-raw,format={outFmt},layout=interleaved ! appsink name=sink sync=false emit-signals=false max-buffers=32 drop=false";
+        }
+
+        private static void FreeGError(IntPtr gErr)
+        {
+            if (gErr == IntPtr.Zero) return;
+            try { g_error_free(gErr); } catch { }
         }
 
         private void PushCompressedToAppsrc(ReadOnlySpan<byte> compressedPacket)

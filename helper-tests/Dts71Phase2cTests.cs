@@ -666,25 +666,29 @@ namespace SpatialBridge.Tests
 
         // =========================================================================
         //  4. V6 Phase 2c (Arch C2) Binary Patcher + Unified System-Wide Sidecar
-        //     - Real S95H libmmfplayer.so: 3 MMF patches, 0 FFmpeg patches, hook @ 0x0c5e50, cave <= 2560 B
+        //     - Real S95H libmmfplayer.so + libgstffmpeg.so: 3 MMF + 3 FFmpeg demuxer = 6 patches, hook @ 0x0c5e50, cave <= 2650 B
         //     - TrueHD Atmos OAMD & DTS:X 7.1.4 & Plain 7.1 (0 confusion!) inside SpatialShmSidecar
         // =========================================================================
         public static void TestV6Phase2cArchC2AndSidecarUnification()
         {
             // Part A: Real S95H Phase 2c discovery, cave build, apply+restore & Capstone JSON dump
             string mmfPath = @"E:\tmp\s95h-issue1\rootfs\usr\lib\libmmfplayer.so.0.0.0";
-            if (File.Exists(mmfPath))
+            string ffPath = @"E:\tmp\s95h-issue1\rootfs\usr\lib\gstreamer-1.0\libgstffmpeg.so";
+            if (File.Exists(mmfPath) && File.Exists(ffPath))
             {
                 byte[] mmfStock = File.ReadAllBytes(mmfPath);
-                var plan2c = SystemWidePatcher.DiscoverFromBuffers(mmfStock, null, mmfPath, "", SystemWidePatcher.ARCH_PHASE2C);
+                byte[] ffStock = File.ReadAllBytes(ffPath);
+                var plan2c = SystemWidePatcher.DiscoverFromBuffers(mmfStock, ffStock, mmfPath, ffPath, SystemWidePatcher.ARCH_PHASE2C);
                 Assert(plan2c.Ok && !plan2c.OtaBlocked, $"Phase 2c DiscoverFromBuffers failed: {plan2c.Error}");
                 Assert(plan2c.Arch == SystemWidePatcher.ARCH_PHASE2C, $"Expected arch=phase2c, got {plan2c.Arch}");
+                Assert(plan2c.FirmwareId == "s95h-tizen9-0090", $"Expected FirmwareId=s95h-tizen9-0090, got {plan2c.FirmwareId}");
+                Assert(plan2c.DiscoveryMode == "verified-baseline", $"Expected verified-baseline, got {plan2c.DiscoveryMode}");
                 Assert(plan2c.MmfPatches.Count == 3, $"Phase 2c MUST have exactly 3 MMF patches, got {plan2c.MmfPatches.Count}");
-                Assert(plan2c.FfPatches.Count == 0, $"Phase 2c MUST have 0 libgstffmpeg.so patches, got {plan2c.FfPatches.Count}");
+                Assert(plan2c.FfPatches.Count == 3, $"Phase 2c MUST have exactly 3 libgstffmpeg.so demuxer patches, got {plan2c.FfPatches.Count}");
                 Assert(plan2c.HookSiteFileOffset == 0x0C5E50u, $"Phase 2c hook site must be 0x0c5e50, got 0x{plan2c.HookSiteFileOffset:x}");
                 Assert(plan2c.FallbackContFileOffset == 0x0C5E54u, $"Phase 2c fallback cont must be 0x0c5e54, got 0x{plan2c.FallbackContFileOffset:x}");
                 Assert(plan2c.HookContFileOffset == 0x0C5F6Eu, $"Phase 2c hook cont must be 0x0c5f6e, got 0x{plan2c.HookContFileOffset:x}");
-                Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan2c, "phase2c") == 3, "phase2c profile must expect 3 patches");
+                Assert(SystemWidePatcher.ExpectedPatchCountForProfile(plan2c, "phase2c") == 6, "phase2c profile must expect 6 patches (3 MMF + 3 FFmpeg)");
 
                 // Verify mmf_autoplug_es_expose calls exact strstr@plt (0x022888) TWICE (for x-true-hd & x-dts)
                 var ap2c = plan2c.MmfPatches.First(p => p.Label == "mmf_autoplug_es_expose");
@@ -699,7 +703,7 @@ namespace SpatialBridge.Tests
                 }
                 Assert(blxCount == 2, $"mmf_autoplug_es_expose must call strstr@plt twice (x-true-hd & x-dts), got {blxCount}");
 
-                // Build Phase 2c cave & verify size (~2450-2560 B << 2888 B, single 4 KiB page)
+                // Build Phase 2c cave & verify size (~2450-2650 B << 2888 B, single 4 KiB page)
                 var fakeSyms = new Dictionary<string, uint>(StringComparer.Ordinal);
                 uint symAddr = 0xB6001001u;
                 foreach (string s in SystemWidePatcher.RequiredRuntimeSymbols)
@@ -718,24 +722,42 @@ namespace SpatialBridge.Tests
                 Assert(BitConverter.ToUInt32(cave2c.CaveBytes, SystemWidePatcher.HDR_FN_STRUCT_GET_NAME) == fakeSyms["gst_structure_get_name"],
                     "HDR_FN_STRUCT_GET_NAME must hold gst_structure_get_name VA");
 
-                // In-memory apply & byte-for-byte restore on real libmmfplayer.so.0.0.0
+                // In-memory apply & byte-for-byte restore on BOTH real libmmfplayer.so.0.0.0 AND libgstffmpeg.so
                 byte[] mmfMem = (byte[])mmfStock.Clone();
+                byte[] ffMem = (byte[])ffStock.Clone();
                 Buffer.BlockCopy(cave2c.CaveBytes, 0, mmfMem, (int)cave2c.CaveFileOffset, cave2c.CaveBytes.Length);
                 foreach (var p in plan2c.MmfPatches)
                 {
                     Assert(mmfMem.AsSpan((int)p.FileOffset, p.Expected.Length).SequenceEqual(p.Expected), $"Expected mismatch at {p.Label}");
                     Buffer.BlockCopy(p.Replacement, 0, mmfMem, (int)p.FileOffset, p.Replacement.Length);
                 }
+                foreach (var p in plan2c.FfPatches)
+                {
+                    Assert(ffMem.AsSpan((int)p.FileOffset, p.Expected.Length).SequenceEqual(p.Expected), $"Expected mismatch at {p.Label}");
+                    Buffer.BlockCopy(p.Replacement, 0, ffMem, (int)p.FileOffset, p.Replacement.Length);
+                }
                 Assert(SystemWidePatcher.Sha256Hex(mmfMem) != plan2c.MmfSha256, "Patched mmf must differ from stock");
+                Assert(SystemWidePatcher.Sha256Hex(ffMem) != plan2c.FfSha256, "Patched ff must differ from stock");
                 Array.Clear(mmfMem, (int)cave2c.CaveFileOffset, cave2c.CaveBytes.Length);
                 foreach (var p in plan2c.MmfPatches)
                     Buffer.BlockCopy(p.Expected, 0, mmfMem, (int)p.FileOffset, p.Expected.Length);
+                foreach (var p in plan2c.FfPatches)
+                    Buffer.BlockCopy(p.Expected, 0, ffMem, (int)p.FileOffset, p.Expected.Length);
                 Assert(SystemWidePatcher.Sha256Hex(mmfMem) == plan2c.MmfSha256, "Restored Phase 2c mmf SHA-256 MUST equal stock");
+                Assert(SystemWidePatcher.Sha256Hex(ffMem) == plan2c.FfSha256, "Restored Phase 2c ff SHA-256 MUST equal stock");
 
-                // OTA Fail-Closed check on corrupted 0x0c5e50 anchor
+                // OTA Fail-Closed checks: missing ffBytes, corrupted ff anchor, and corrupted 0x0c5e50 MMF anchor
+                var missingFf2c = SystemWidePatcher.DiscoverFromBuffers(mmfStock, null, arch: SystemWidePatcher.ARCH_PHASE2C);
+                Assert(!missingFf2c.Ok && missingFf2c.OtaBlocked, "Phase 2c with missing ffBytes MUST fail closed with OtaBlocked=true");
+
+                byte[] badFf = (byte[])ffStock.Clone();
+                badFf[plan2c.FfPatches[0].FileOffset - 2] ^= 0xFF;
+                var badFf2c = SystemWidePatcher.DiscoverFromBuffers(mmfStock, badFf, arch: SystemWidePatcher.ARCH_PHASE2C);
+                Assert(!badFf2c.Ok && badFf2c.OtaBlocked, "Corrupted Phase 2c libgstffmpeg anchor MUST fail closed with OtaBlocked=true");
+
                 byte[] badMmf = (byte[])mmfStock.Clone();
                 badMmf[0x0C5E50] ^= 0xFF;
-                var bad2c = SystemWidePatcher.DiscoverFromBuffers(badMmf, null, arch: SystemWidePatcher.ARCH_PHASE2C);
+                var bad2c = SystemWidePatcher.DiscoverFromBuffers(badMmf, ffStock, arch: SystemWidePatcher.ARCH_PHASE2C);
                 Assert(!bad2c.Ok && bad2c.OtaBlocked, "Corrupted 0x0c5e50 MUST fail closed with OtaBlocked=true");
 
                 if (Environment.GetEnvironmentVariable("SPATIAL_DUMP_CAVE") == "1")
@@ -754,7 +776,7 @@ namespace SpatialBridge.Tests
                         caveMaxBytes = plan2c.CaveMaxBytes,
                         caveHex = Compat.ToHexLower(cave2c.CaveBytes),
                         mmfPatches = plan2c.MmfPatches.Select(p => new { label = p.Label, off = p.FileOffset, hex = Compat.ToHexLower(p.Replacement), expectedHex = Compat.ToHexLower(p.Expected) }).ToArray(),
-                        ffPatches = Array.Empty<object>(),
+                        ffPatches = plan2c.FfPatches.Select(p => new { label = p.Label, off = p.FileOffset, hex = Compat.ToHexLower(p.Replacement), expectedHex = Compat.ToHexLower(p.Expected) }).ToArray(),
                         hookSiteOff = plan2c.HookSiteFileOffset,
                         fallbackContOff = plan2c.FallbackContFileOffset,
                         hookContOff = plan2c.HookContFileOffset,
@@ -763,7 +785,7 @@ namespace SpatialBridge.Tests
                     });
                     File.WriteAllText(@"E:\tmp\s95h-phase2\verify_cave_2c.json", json2c);
                 }
-                Console.WriteLine($"       -> Phase 2c Arch C2 binary plan verified: 3 MMF / 0 FFmpeg, hook@0x0c5e50, cave={cave2c.TotalBytes}/{plan2c.CaveMaxBytes} B ({plan2c.CaveMaxBytes - cave2c.TotalBytes} B free)");
+                Console.WriteLine($"       -> Phase 2c Arch C2 binary plan verified: 3 MMF + 3 FFmpeg demuxer (6/6), hook@0x0c5e50, cave={cave2c.TotalBytes}/{plan2c.CaveMaxBytes} B ({plan2c.CaveMaxBytes - cave2c.TotalBytes} B free)");
             }
 
             // Part B: Unified Phase 2c System-Wide Sidecar ES Test (TrueHD Atmos OAMD + DTS:X 7.1.4 + Plain 7.1 w/ 0 confusion!)
@@ -1016,7 +1038,7 @@ namespace SpatialBridge.Tests
                 640,
                 "diffuse-height",
                 ownsEncoder: false,
-                plain71Mode: "native-710-iamf",
+                plain71Mode: "force-710-iamf",
                 watermarkManager: wmMgr,
                 watermarkIdleReleaseMs: 3000,
                 clockMs: () => fakeNowMs))
@@ -1218,7 +1240,7 @@ namespace SpatialBridge.Tests
                 using var faultEnc = new FaultInjectingOpus512Encoder();
                 using var faultSidecar = new SpatialShmSidecar(
                     faultEnc, 640, "diffuse-height", ownsEncoder: false,
-                    plain71Mode: "native-710-iamf", watermarkManager: wmMgr,
+                    plain71Mode: "force-710-iamf", watermarkManager: wmMgr,
                     watermarkIdleReleaseMs: 3000, clockMs: () => fakeNowMs);
                 uint fSeq = 0, fSeen = 0;
                 SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
@@ -1732,11 +1754,11 @@ namespace SpatialBridge.Tests
                     "ALSA-unavailable fallback MUST perform 0 ALSA writes");
             }
 
-            // Case 2: Phase 2c sidecar with default plain71Mode=native-710-iamf on a TV WITHOUT ALSA control -> falls back to 5.1.2 V5b (126 B desc, 0 writes)!
+            // Case 2: Phase 2b sidecar with explicit plain71Mode=force-710-iamf on a TV WITHOUT ALSA control -> falls back to 5.1.2 V5b (126 B desc, 0 writes)!
             byte[] shm = new byte[SpatialShmProtocol.TotalSize];
             SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
             byte[] pcm1000 = new byte[1000 * 8 * 2];
-            using (var scFallback = new SpatialShmSidecar(enc, 640, "diffuse-height", ownsEncoder: false, watermarkManager: deadMgr))
+            using (var scFallback = new SpatialShmSidecar(enc, 640, "diffuse-height", ownsEncoder: false, plain71Mode: "force-710-iamf", watermarkManager: deadMgr))
             {
                 WriteShmRequest(shm, 1, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
                     inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL, payload: pcm1000);
@@ -2169,6 +2191,132 @@ namespace SpatialBridge.Tests
             }
 
             public void Dispose() { }
+        }
+
+        // =========================================================================
+        //  10. v0.5.0-beta.2 Root Cause #2 Regression:
+        //      - Phase 2b CODEC_PCM_S16LE 8ch with default Smart-Auto native-710-iamf
+        //        MUST stay Layout512 (126 B desc, 0 ALSA writes, WM=1 untouched) so
+        //        TrueHD Atmos heights & "Eclipsa Audio" are never stripped in Phase 2b.
+        //      - Explicit force-710-iamf activates Layout710 (113 B desc, WM=0) on
+        //        Phase 2b 8ch PCM and restores WM=1 cleanly on EOS and 3s idle.
+        // =========================================================================
+        public static void TestSmartAutoNative710VsForce710OnPhase2bPcm()
+        {
+            Assert(RemuxOptions.NormalizePlain71Mode("force-710-iamf") == "force-710-iamf", "NormalizePlain71Mode must preserve force-710-iamf");
+            Assert(RemuxOptions.IsNative710Requested("native-710-iamf"), "IsNative710Requested(native-710-iamf) must be true");
+            Assert(RemuxOptions.IsNative710Requested("force-710-iamf"), "IsNative710Requested(force-710-iamf) must be true");
+            Assert(!RemuxOptions.IsNative710Requested("diffuse-height"), "IsNative710Requested(diffuse-height) must be false");
+
+            var mockAlsa = new MockAlsaBackend { Value = 1 };
+            var wmMgr = new AlsaWatermarkManager(mockAlsa);
+            byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+            SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+            byte[] pcm1000 = new byte[1000 * 8 * 2];
+            for (int f = 0; f < 1000; f++)
+                BinaryPrimitives.WriteInt16LittleEndian(pcm1000.AsSpan(f * 16 + 12, 2), 3500);
+
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+            long fakeNowMs = 1000;
+
+            // 1. Default Smart-Auto "native-710-iamf" on Phase 2b 8ch PCM (ALSA IS available!):
+            //    MUST stay 5.1.2 (126 B desc, 0 ALSA writes, WM=1 untouched)!
+            using (var scAuto = new SpatialShmSidecar(
+                enc, 640, "diffuse-height", ownsEncoder: false,
+                plain71Mode: "native-710-iamf", watermarkManager: wmMgr,
+                watermarkIdleReleaseMs: 3000, clockMs: () => fakeNowMs))
+            {
+                WriteShmRequest(shm, 1, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000);
+                int cnt = scAuto.ProcessSingleRequest(shm);
+                Assert(cnt == 1, $"Smart-Auto Phase 2b expected 1 TU, got {cnt}");
+                Assert(scAuto.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512,
+                    $"Smart-Auto native-710-iamf on Phase 2b 8ch PCM MUST stay Layout512, got {scAuto.ActiveIamfLayout}");
+                Assert(DetectLeadingDescriptorLen(shm) == 126,
+                    $"Smart-Auto Phase 2b MUST emit 126 B 5.1.2 descriptor OBUs, got {DetectLeadingDescriptorLen(shm)}");
+                Assert(!scAuto.HasActiveWatermarkLease && mockAlsa.Value == 1 && mockAlsa.Writes.Count == 0 && !wmMgr.IsModified,
+                    $"Smart-Auto Phase 2b MUST perform 0 ALSA writes & keep WM=1 (val={mockAlsa.Value}, writes={mockAlsa.Writes.Count})");
+            }
+
+            // 2. Explicit "force-710-iamf" on Phase 2b 8ch PCM:
+            //    MUST activate Layout710 (113 B desc, WM=0), restore WM=1 on EOS, and restore WM=1 on 3s idle!
+            mockAlsa.Writes.Clear();
+            SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, Iamf512Builder.BuildIacbPayload(312));
+            uint seq = 0, seen = 0;
+            using (var scForce = new SpatialShmSidecar(
+                enc, 640, "diffuse-height", ownsEncoder: false,
+                plain71Mode: "force-710-iamf", watermarkManager: wmMgr,
+                watermarkIdleReleaseMs: 3000, clockMs: () => fakeNowMs))
+            {
+                // Active PCM -> Layout710 + WM=0
+                seq++;
+                WriteShmRequest(shm, seq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000);
+                Assert(scForce.PollWorkerStep(shm, ref seen), "force-710-iamf req #1 processed");
+                Assert(scForce.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout710,
+                    $"force-710-iamf on Phase 2b 8ch PCM MUST activate Layout710, got {scForce.ActiveIamfLayout}");
+                Assert(DetectLeadingDescriptorLen(shm) == 113,
+                    $"force-710-iamf MUST emit 113 B 7.1.0 descriptor OBUs, got {DetectLeadingDescriptorLen(shm)}");
+                Assert(scForce.HasActiveWatermarkLease && mockAlsa.Value == 0 && wmMgr.IsModified,
+                    $"force-710-iamf MUST set ALSA WM=0 (val={mockAlsa.Value})");
+
+                // EOS -> restores WM=1
+                fakeNowMs += 20;
+                seq++;
+                WriteShmRequest(shm, seq, streamGen: 1, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_FLUSH_DRAIN, ptsNs: 20_000_000UL,
+                    payload: ReadOnlySpan<byte>.Empty);
+                Assert(scForce.PollWorkerStep(shm, ref seen), "force-710-iamf EOS processed");
+                Assert(!scForce.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                    "force-710-iamf EOS MUST restore ALSA WM=1");
+
+                // New stream without EOS -> 3000 ms idle restores WM=1
+                fakeNowMs = 10000;
+                seq++;
+                WriteShmRequest(shm, seq, streamGen: 2, flushGen: 0, inCh: 8, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm1000);
+                Assert(scForce.PollWorkerStep(shm, ref seen), "force-710-iamf streamGen 2 processed");
+                Assert(scForce.HasActiveWatermarkLease && mockAlsa.Value == 0, "force-710-iamf streamGen 2 acquired WM=0");
+
+                fakeNowMs = 13000;
+                Assert(!scForce.PollWorkerStep(shm, ref seen), "force-710-iamf idle poll @ 3000 ms");
+                Assert(!scForce.HasActiveWatermarkLease && mockAlsa.Value == 1 && !wmMgr.IsModified,
+                    "force-710-iamf 3000 ms idle MUST restore ALSA WM=1");
+                Assert(mockAlsa.Writes.SequenceEqual(new[] { 0, 1, 0, 1 }),
+                    $"Expected ALSA writes [0,1,0,1], got [{string.Join(",", mockAlsa.Writes)}]");
+
+                // 3. Explicit "force-710-iamf" on 6ch (5.1) Phase 2b PCM MUST stay Layout512 with 0 new ALSA writes!
+                mockAlsa.Writes.Clear();
+                byte[] pcm6ch = new byte[1000 * 6 * 2];
+                fakeNowMs = 20000;
+                seq++;
+                WriteShmRequest(shm, seq, streamGen: 3, flushGen: 0, inCh: 6, inRate: 48000,
+                    inCodec: SpatialShmProtocol.CODEC_PCM_S16LE, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: 0UL,
+                    payload: pcm6ch);
+                Assert(scForce.PollWorkerStep(shm, ref seen), "force-710-iamf 6ch PCM processed");
+                Assert(scForce.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout512,
+                    $"force-710-iamf on 6ch PCM MUST stay Layout512, got {scForce.ActiveIamfLayout}");
+                Assert(!scForce.HasActiveWatermarkLease && mockAlsa.Value == 1 && mockAlsa.Writes.Count == 0,
+                    $"force-710-iamf on 6ch PCM MUST perform 0 ALSA writes (writes={mockAlsa.Writes.Count})");
+            }
+
+            // 4. NativeGstAudioDecoder S95H ffdec_dca caps candidates + explicit capsfilter enforcement at gst_parse_launch time
+            string[] dtsCands = NativeGstAudioDecoder.GetCapsCandidates("dts", "audio/x-dts");
+            Assert(dtsCands.Length == 2
+                && dtsCands[0] == "audio/x-dts,framed=(boolean)true,stream-format=(boolean)false"
+                && dtsCands[1] == "audio/x-dts",
+                $"DTS caps candidates must prioritize S95H ffdec_dca template then audio/x-dts, got [{string.Join(" | ", dtsCands)}]");
+            string pipe32 = NativeGstAudioDecoder.BuildPipelineDescription("ffdec_dca", dtsCands[0], s32: true);
+            Assert(pipe32.Contains($"caps=\"{dtsCands[0]}\" ! {dtsCands[0]} ! ffdec_dca !") && pipe32.Contains("format=S32LE"),
+                $"S32LE GStreamer pipeline must enforce explicit capsfilter before ffdec_dca: {pipe32}");
+            string pipe16 = NativeGstAudioDecoder.BuildPipelineDescription("ffdec_dca", dtsCands[1], s32: false);
+            Assert(pipe16.Contains("caps=\"audio/x-dts\" ! audio/x-dts ! ffdec_dca !") && pipe16.Contains("format=S16LE"),
+                $"S16LE fallback GStreamer pipeline must enforce explicit capsfilter before ffdec_dca: {pipe16}");
+
+            Console.WriteLine("       -> Smart-Auto native-710-iamf (Phase 2b safe 5.1.2, 0 ALSA writes), force-710-iamf (8ch->7.1.0, 6ch->5.1.2) & Gst capsfilter verified");
         }
     }
 }

@@ -72,6 +72,7 @@ namespace SpatialBridge
         private readonly string _plain71Mode;
         private readonly string _effective512Upmix;
         private readonly bool _wantNative710;
+        private readonly bool _forceNative710OnAmbiguousPcm;
         private readonly bool _enableDtsXObjects;
         private readonly bool _allowFfmpegCli;
         private readonly Func<int, int, IAudioFrameDecoder>? _dtsBedDecoderFactory;
@@ -138,7 +139,8 @@ namespace SpatialBridge
             _auto714 = _layoutMode == "auto-714";
             _upmixMode = RemuxOptions.NormalizeUpmixMode(upmixMode);
             _plain71Mode = RemuxOptions.NormalizePlain71Mode(plain71Mode);
-            _wantNative710 = _plain71Mode == "native-710-iamf";
+            _wantNative710 = RemuxOptions.IsNative710Requested(_plain71Mode);
+            _forceNative710OnAmbiguousPcm = _plain71Mode == "force-710-iamf";
             _effective512Upmix = (_plain71Mode == "purist-510" && (_upmixMode == "diffuse-height" || _upmixMode == "purist-510"))
                 ? "purist-510"
                 : (_upmixMode == "native-710-iamf" ? "diffuse-height" : _upmixMode);
@@ -543,10 +545,12 @@ namespace SpatialBridge
                     }
                     else
                     {
-                        // Phase 2b fallback: S16LE interleaved PCM slices
+                        // Phase 2b fallback: S16LE interleaved PCM slices (no OAMD/XLL-X object metadata available).
+                        // Smart-Auto native-710-iamf keeps 5.1.2 (WM=1 untouched, preserving "Eclipsa Audio" & heights on Atmos);
+                        // only explicit force-710-iamf forces 7.1.0 + ALSA WM=0 on ambiguous Phase 2b 8ch PCM.
                         int frameStride = (int)inCh * 2;
                         int frames = frameStride > 0 ? safeBytes / frameStride : 0;
-                        bool canNative710 = _wantNative710 && inCh == 8 && _watermarkManager.ProbeControlAvailable();
+                        bool canNative710 = _forceNative710OnAmbiguousPcm && inCh == 8 && _watermarkManager.ProbeControlAvailable();
 
                         if (frames > 0)
                         {

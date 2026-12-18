@@ -334,7 +334,7 @@ namespace SpatialBridge
             string arch = SystemWidePatcher.NormalizeArch(GetStringArg(args, "--arch") ?? SystemWidePatcher.ARCH_PHASE2C);
             if (!string.IsNullOrWhiteSpace(mmfPath))
             {
-                bool needFf = arch != SystemWidePatcher.ARCH_PHASE2C;
+                bool needFf = true;
                 if (!File.Exists(mmfPath) || (needFf && (string.IsNullOrWhiteSpace(ffPath) || !File.Exists(ffPath))))
                 {
                     PrintJson(new { ok = false, error = "file-not-found" });

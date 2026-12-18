@@ -12,7 +12,7 @@ namespace SpatialBridge
     {
         public string LayoutMode { get; set; } = "auto-714"; // "auto-714" (default: 7.1.4 for Atmos/DTS:X 3D) | "dual-512-stereo" (5.1.2 compat)
         public string UpmixMode { get; set; } = "diffuse-height";
-        public string Plain71Mode { get; set; } = "native-710-iamf"; // "native-710-iamf" (default w/ V5b fallback) | "diffuse-height" | "purist-510"
+        public string Plain71Mode { get; set; } = "native-710-iamf"; // "native-710-iamf" (smart auto w/ V5b fallback) | "force-710-iamf" | "diffuse-height" | "purist-510"
         public double StartSec { get; set; } = 0.0;
         public int? AudioTrackNumber { get; set; }
         public bool AllowFfmpegCli { get; set; } = false;
@@ -40,7 +40,7 @@ namespace SpatialBridge
             out bool acquireWmLease)
         {
             bool wantAuto714 = NormalizeLayoutMode(LayoutMode) == "auto-714";
-            bool wantNative710 = NormalizePlain71Mode(Plain71Mode) == "native-710-iamf";
+            bool wantNative710 = IsNative710Requested(Plain71Mode);
             var wmMgr = WatermarkManager ?? AlsaWatermarkManager.Default;
 
             if (isTrue3d)
@@ -76,8 +76,14 @@ namespace SpatialBridge
         public static string NormalizePlain71Mode(string? mode)
         {
             string m = (mode ?? "native-710-iamf").Trim().ToLowerInvariant();
-            if (m == "diffuse-height" || m == "purist-510" || m == "native-710-iamf") return m;
+            if (m == "diffuse-height" || m == "purist-510" || m == "native-710-iamf" || m == "force-710-iamf") return m;
             return "native-710-iamf";
+        }
+
+        public static bool IsNative710Requested(string? mode)
+        {
+            string m = NormalizePlain71Mode(mode);
+            return m == "native-710-iamf" || m == "force-710-iamf";
         }
 
         public static string NormalizeUpmixMode(string? mode)
@@ -968,7 +974,7 @@ namespace SpatialBridge
 
                 var telemetry = opts.Telemetry ?? new SpatialTelemetryState();
                 bool wantAuto714 = RemuxOptions.NormalizeLayoutMode(opts.LayoutMode) == "auto-714";
-                bool wantNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
+                bool wantNative710 = RemuxOptions.IsNative710Requested(opts.Plain71Mode);
                 bool isTrue3dTrack = false;
                 if ((wantAuto714 || (wantNative710 && audioTrack.Channels == 8)) && (canonicalAudio == "truehd" || canonicalAudio == "mlp" || canonicalAudio == "dts") && scan.FirstClusterFileOffset >= 0 && source.SupportsRange)
                 {

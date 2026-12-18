@@ -223,6 +223,19 @@ namespace SpatialBridge
                     layoutMode: _opts.LayoutMode);
                 if (Compat.IsLinux())
                 {
+                    // Pre-warm native decoder libraries (libavcodec / GStreamer ffdec_dca) BEFORE live patching
+                    // so the first CODEC_DTS_ES packet never stalls >200 ms on cold dlopen/gst_init inside the SHM futex window.
+                    try
+                    {
+                        var pre = AudioDecoderFactory.Preflight();
+                        bool dtsOk = pre.Decoders.TryGetValue("dts", out bool d) && d;
+                        HelperLogger.Info($"System-Wide decoder pre-warm: arch={pre.RecommendedDtsBedArch} dts={dtsOk} lavc={pre.LavcLibraryPath ?? "none"} gst={pre.GStreamerVersion ?? "none"}");
+                    }
+                    catch (Exception preEx)
+                    {
+                        HelperLogger.Warn("System-Wide decoder pre-warm warning: " + preEx.Message);
+                    }
+
                     _sidecar.StartLinuxWorker(SpatialShmProtocol.DefaultShmPath);
                     string profile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
                     _lastPatchResult = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw, profile);
@@ -290,9 +303,15 @@ namespace SpatialBridge
                     string profile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
                     int expPatches = _lastPatchResult?.ExpectedPatches > 0
                         ? _lastPatchResult.ExpectedPatches
-                        : (profile == "phase2c" ? 3 : 10);
+                        : (profile == "phase2c" ? 6 : 10);
                     bool otaBlockedSamePid = _lastPatchResult != null && _lastPatchResult.OtaBlocked && _lastPatchResult.MusePid == pid;
-                    if (!otaBlockedSamePid && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < expPatches))
+                    bool waitingForLazyFf = pid == _lastPatchedMusePid
+                        && _lastPatchResult != null
+                        && _lastPatchResult.Ok
+                        && _lastPatchResult.AppliedPatches < expPatches
+                        && profile != "mmf-only"
+                        && !SystemWidePatcher.IsLibraryMapped(pid, SystemWidePatcher.LIB_FF);
+                    if (!otaBlockedSamePid && !waitingForLazyFf && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < expPatches))
                     {
                         var r = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw, profile);
                         _lastPatchResult = r;
@@ -715,7 +734,7 @@ namespace SpatialBridge
                 bool headIs3d = probe.AtmosDetected || probe.DtsXDetected;
                 bool headIs714 = headIs3d && RemuxOptions.NormalizeLayoutMode(layoutMode) == "auto-714";
                 bool headIs710 = !headIs3d
-                    && RemuxOptions.NormalizePlain71Mode(plain71) == "native-710-iamf"
+                    && RemuxOptions.IsNative710Requested(plain71)
                     && probe.SelectedAudioChannels == 8
                     && AlsaWatermarkManager.Default.ProbeControlAvailable();
                 string headLayoutHdr = headIs714 ? "dual(stereo+5.1.2+7.1.4)" : (headIs710 ? "dual(stereo+7.1.0)" : "dual(stereo+5.1.2)");

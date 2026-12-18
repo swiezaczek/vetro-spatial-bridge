@@ -179,7 +179,7 @@ namespace SpatialBridge
             double remDurSec = totalDurSec > 0.0 ? Math.Max(0.0, totalDurSec - actualStartSec) : 0.0;
 
             bool wantAuto714 = RemuxOptions.NormalizeLayoutMode(opts.LayoutMode) == "auto-714";
-            bool wantNative710 = RemuxOptions.NormalizePlain71Mode(opts.Plain71Mode) == "native-710-iamf";
+            bool wantNative710 = RemuxOptions.IsNative710Requested(opts.Plain71Mode);
             bool isTrue3dTrack = false;
             if ((wantAuto714 || (wantNative710 && aud.Channels == 8)) && (canonicalAudio == "truehd" || canonicalAudio == "mlp" || canonicalAudio == "dts") && audSamples.Count > 0)
             {

@@ -52,12 +52,13 @@ namespace SpatialBridge.Tests
             Run("V5a/V5b 7.1->5.1.2 DSP: dialogue <-50dB, rear transient <-14dB, comb <0.1dB, alloc=0 B & GC=[0,0,0]", Dts71Phase2cTests.TestV5aAndV5bPsychoacousticMetricsAndZeroGc);
             Run("V1 IAMF 7.1.0 (115B iacb, layout=5, ss=8) + FFmpeg 9.0.1 -f iamf & fMP4 validation for BOTH 5.1.2 and 7.1.0", Dts71Phase2cTests.TestV1Iamf710AndFfmpeg901Validation);
             Run("V9 ALSA Watermark Guard: 0 writes by default, reversible 1->0->1 on native-710-iamf, exception & nested lease safety", Dts71Phase2cTests.TestV9AlsaWatermarkGuardReversibility);
-            Run("V6 Phase 2c (Arch C2): 3 MMF/0 FFmpeg @0x0c5e50, slimmed cave, TrueHD Atmos OAMD & DTS:X 7.1.4 & Plain 7.1 sidecar unification", Dts71Phase2cTests.TestV6Phase2cArchC2AndSidecarUnification);
+            Run("V6 Phase 2c (Arch C2): 3 MMF + 3 FFmpeg demuxer (6/6) @0x0c5e50, slimmed cave, TrueHD Atmos OAMD & DTS:X 7.1.4 & Plain 7.1 sidecar unification", Dts71Phase2cTests.TestV6Phase2cArchC2AndSidecarUnification);
             Run("V9 Sidecar WM Lifecycle: EOS (FLAG_FLUSH_DRAIN) restore, 3s idle-after-stop restore & seamless PCM/DTS resume re-acquisition", Dts71Phase2cTests.TestSidecarWatermarkEosAndIdleLifecycle);
             Run("V5a/V5b Accumulator Safety: mixed block-DSP / native-512 transitions (F0->F1, fallback) & Atmos/DTS:X EOS Flush", Dts71Phase2cTests.TestAccumulatorMixedNative512AndBlockDspTransitions);
             Run("Full 7.1.4 IAMF Opus: 03a verbatim OBUs, FFmpeg 9.0.1 -f iamf decode, discrete 4-height TFL/TFR/TBL/TBR & 0 B GC", Dts71Phase2cTests.TestFull714IamfAndDiscreteFourHeightsZeroGc);
             Run("Default plain71Mode=native-710-iamf ALSA-unavailable fallback -> V5b diffuse-height (0 ALSA writes) & layoutMode compat", Dts71Phase2cTests.TestAlsaUnavailableFallbackAndLayoutModeCompat);
             Run("7.1.4 Hardening: >512KiB 4K IDR MKV peek, BlockGroup probe, 12-ch accumulator safety, ForceBedOnly & 896kbps scaling", Dts71Phase2cTests.Test714HardeningRegressions);
+            Run("v0.5.0-beta.2 Smart-Auto native-710-iamf vs explicit force-710-iamf on Phase 2b 8ch PCM (0 ALSA writes & 5.1.2 Eclipsa preserved)", Dts71Phase2cTests.TestSmartAutoNative710VsForce710OnPhase2bPcm);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;

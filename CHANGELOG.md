@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0-beta.2 (2026-12-18) — Fix Phase 2c `hookEntered=0` (6/6 MMF+FFmpeg Demuxer Unlock + Cold-Start Pre-Warm + S95H DTS Caps) & Smart-Auto `native-710-iamf` / Explicit `force-710-iamf`
+
+- **Root Cause #1 Fix — Phase 2c System-Wide `hookEntered=0` (Run 9 Forensics):**
+  - Run 9 showed that `phase2c` with 0 `libgstffmpeg.so` patches left Samsung's `libgstffmpeg.so` `matroskademux` / codec-registration gate blocking TrueHD and DTS before `decodebin` ever created an `audiobin` pad (`hookEntered=0`, `totalRequests=0`, `AE STOP` after ~65 ms).
+  - Restored the 3 `libgstffmpeg.so` demuxer/codec-unlock patches (`ff_truehd`, `ff_dts_1`, `ff_dts_2`) alongside the 3 `libmmfplayer.so.0.0.0` Phase 2c patches (**6/6 patches total**, zero changes to the `2,636 / 2,888 B` ARM32 `r-xp` cave), updated `ExpectedPatchCountForProfile`, `ApplyLive`, `RestoreLiveToStock`, `RunVerifySystemWide`, and `RunSystemWideWatcherAsync` (`6` expected patches).
+  - Pre-warmed `AudioDecoderFactory.Preflight()` in `StartSystemWideSidecarAndPatch` **before** `ApplyLive()` to eliminate >200 ms cold-start `dlopen`/`gst_init` stalls inside the SHM futex window on the first `CODEC_DTS_ES` packet.
+  - Updated `NativeGstAudioDecoder` (`Arch A2`) for `dts` to try S95H's `ffdec_dca` sink pad template caps (`audio/x-dts,framed=(boolean)true,stream-format=(boolean)false`) first, falling back cleanly to `audio/x-dts`.
+- **Root Cause #2 Fix — Smart-Auto `native-710-iamf` + Explicit `force-710-iamf`:**
+  - In Phase 2b fallback (`CODEC_PCM_S16LE`, decoded 8ch PCM without OAMD/XLL-X object metadata), default `plain71Mode=native-710-iamf` no longer strips height channels / `"Eclipsa Audio"` from TrueHD Atmos: it now activates `7.1.0 + ALSA WM=0` automatically **only** when bitstream metadata confirms plain 7.1 without 3D objects (Phase 2c / Phase 1.5), and safely stays on `5.1.2` (`WM=1` untouched, 0 ALSA writes) on ambiguous Phase 2b 8ch PCM.
+  - Added explicit opt-in **`force-710-iamf`** across `config.js`, `ui.js`, `SourceDemuxer.cs`, `Mp4Demuxer.cs`, `LocalHttpServer.cs`, and `SpatialShmSidecar.cs` to force `7.1.0 + ALSA WM=0` even on Phase 2b 8ch PCM when desired.
+
 ## 0.5.0-beta.1 (2026-12-17) — Full 7.1.4 IAMF Opus, Default Discrete 7.1.0 (`plain71Mode`) & Phase 2c System-Wide True 3D (Atmos OAMD + Opt-In DTS:X)
 
 - **Full 7.1.4 IAMF Opus (`layoutMode`: `auto-714` default / `dual-512-stereo`):**
