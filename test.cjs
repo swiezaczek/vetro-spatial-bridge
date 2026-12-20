@@ -145,7 +145,7 @@ chain = chain.then(function () {
     return runTest('manifest.json & index.js enforce NO Control Center card and valid API v1 contract', function () {
         var m = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
         assert.strictEqual(m.id, 'spatial-bridge');
-        assert.strictEqual(m.version, '0.5.0-beta.2');
+        assert.strictEqual(m.version, '0.5.0-beta.3');
         assert.strictEqual(m.apiVersion, 1);
         assert.ok(m.description.length <= 160, 'manifest description must be <= 160 chars (' + m.description.length + ')');
         assert.strictEqual(m.controlCenter, undefined, 'Must NOT declare Control Center card');
@@ -468,7 +468,7 @@ chain = chain.then(function () {
 });
 
 chain = chain.then(function () {
-    return runTest('pack.cjs builds valid v0.5.0-beta.2 .vplugin (9/20 files incl. LGPL-2.1 VetroDcaXll.dll) passing plugin-host.js checkBundle() well under 528 KB', function () {
+    return runTest('pack.cjs builds valid v0.5.0-beta.3 .vplugin (9/20 files incl. LGPL-2.1 VetroDcaXll.dll) passing plugin-host.js checkBundle() well under 528 KB', function () {
         var res = pack.buildBundle(__dirname, { skipBuild: true });
         assert.ok(fs.existsSync(res.outFile), 'dist .vplugin created');
         assert.strictEqual(res.fileCount, 9, 'expected 9 plugin files (incl. #9 VetroDcaXll.dll.gz.b64), got ' + res.fileCount);
@@ -874,7 +874,7 @@ chain = chain.then(function () {
 chain = chain.then(function () {
     return runTest('DTS 7.1 + Phase 2c (V5a/V5b/V1+V9/V6): plain71Mode UI/CLI forwarding, direct warning, Phase 2c/2b profiles & FFmpeg 9.0.1 7.1.0 fMP4 check', function () {
         // 1. UI exposes layoutMode (auto-714 / dual-512-stereo), plain71Mode (native-710-iamf Smart Auto / force-710-iamf / diffuse-height / purist-510), direct warning, ALSA WM chip, and Phase 2c (3 MMF + 3 FFmpeg demuxer) + Phase 2b fallback profiles
-        var html = ui.renderPage('0.5.0-beta.2');
+        var html = ui.renderPage('0.5.0-beta.3');
         assert.ok(html.indexOf('id="cfgLayoutMode"') >= 0, 'UI must render cfgLayoutMode selector');
         assert.ok(html.indexOf('value="auto-714"') >= 0 && html.indexOf('value="dual-512-stereo"') >= 0,
             'UI must expose auto-714 and dual-512-stereo layoutMode options');

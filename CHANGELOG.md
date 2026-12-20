@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.0-beta.3 (2026-12-20) — 7.1.4 Ceiling Front/Rear Isolation, Live 7.1.4 `iacb` (121 B), Post-Seek `truehd-oamd` Stabilization & Zero-GC OAMD/12ch Peak Telemetry
+
+- **Fix #1A — Exact Dolby Atmos 7.1.4 Ceiling Front/Rear Isolation (`SpatialAudioRenderer.cs`):**
+  - Updated `Spatial512PanMath.ComputeDamfTo714Gains` ceiling pan from `(yc + 1f) * 0.5f` to `Math.Clamp(yc + 0.5f, 0f, 1f)`, matching Dolby Atmos 7.1.4 Top-Front (`RawPosY = 0.25`, `DamfY = +0.50`) and Top-Rear (`RawPosY = 0.75`, `DamfY = -0.50`) coordinates with 100% isolated `TFL`/`TFR` and `TBL`/`TBR` (0 front/rear bleed), exact `-3 dB` overhead split at `Y = 0`, `+6.9 dB` stronger interior rear separation (`RawPosY = 0.67`), and exact constant power `sum(g^2) = 1.0`.
+- **Fix #1B — Live 7.1.4 `iacb` (`121 B`) for `layoutMode == "auto-714"` (`LocalHttpServer.cs`, `SpatialShmSidecar.cs`):**
+  - Passed `_sidecar.IacbBytes714` (`121 B`, byte-for-byte parity with `03a_V2_iamf_714_opus.mp4`, `<= HDR_IACB_MAX = 136 B`) to `SystemWidePatcher.ApplyLive(...)` (both initial apply and watcher re-apply) and `SpatialShmProtocol.InitializeHeader(...)` when `layoutMode == "auto-714"` (zero ARM32 cave changes; preserves per-TU raw Descriptor OBUs + `0x20 0x00` TD).
+- **Fix #2 — Stabilized Post-Seek `truehd-oamd` (`SpatialAudioRenderer.cs`, `SpatialShmSidecar.cs`):**
+  - Moved `_telemetry.RecordFrame(...)` **before** `RenderOamdFrame` / `EmitBedFallbackFrame` so the very first emitted TU always reports the true `spatialMode`.
+  - Added zero-allocation `TrueHdOamd512Pipeline.ResetForSeek()`, same-`streamGen` seek pipeline reuse in `SpatialShmSidecar.ProcessSingleRequest`, OAMD lock hold (up to 64 AUs / ~53.3 ms on Atmos streams carrying objects; instant fallback on plain non-OAMD TrueHD), and `OnDroppedPreOamdSamples` PTS advancement for 0.000 ms A/V drift across seeks.
+- **Fix #3 — Zero-GC OAMD + 12ch Output Peak Diagnostic Telemetry (`SpatialAudioRenderer.cs`, `SpatialShmSidecar.cs`, `LocalHttpServer.cs`):**
+  - Added zero-allocation scalar OAMD & 12ch peak tracking (`beds`, `dyn`, `bedMaskHex`, `heightObjs`, `heightMinY`, `heightMaxY`, `heightMaxZ`, `out12MaskHex`, `out12Peaks`), exposed via `/internal/system-wide-status` (`oamdTelemetry`) and logged once per `streamGen` on first OAMD lock.
+
 ## 0.5.0-beta.2 (2026-12-18) — Fix Phase 2c `hookEntered=0` (6/6 MMF+FFmpeg Demuxer Unlock + Cold-Start Pre-Warm + S95H DTS Caps) & Smart-Auto `native-710-iamf` / Explicit `force-710-iamf`
 
 - **Root Cause #1 Fix — Phase 2c System-Wide `hookEntered=0` (Run 9 Forensics):**

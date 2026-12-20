@@ -59,6 +59,9 @@ namespace SpatialBridge.Tests
             Run("Default plain71Mode=native-710-iamf ALSA-unavailable fallback -> V5b diffuse-height (0 ALSA writes) & layoutMode compat", Dts71Phase2cTests.TestAlsaUnavailableFallbackAndLayoutModeCompat);
             Run("7.1.4 Hardening: >512KiB 4K IDR MKV peek, BlockGroup probe, 12-ch accumulator safety, ForceBedOnly & 896kbps scaling", Dts71Phase2cTests.Test714HardeningRegressions);
             Run("v0.5.0-beta.2 Smart-Auto native-710-iamf vs explicit force-710-iamf on Phase 2b 8ch PCM (0 ALSA writes & 5.1.2 Eclipsa preserved)", Dts71Phase2cTests.TestSmartAutoNative710VsForce710OnPhase2bPcm);
+            Run("v0.5.0-beta.3 Run 10 Fix #1B: 03a 7.1.4 iacb (121 B) parity, 7 substreams ID0..ID6, auto-714 LiveIacb & BuildSpatialCave HDR_IACB_LEN=121", Dts71Phase2cTests.TestRun10Fix1B_714ParityAndLiveIacb);
+            Run("v0.5.0-beta.3 Run 10 Fix #1A/#3: Atmos ceiling TBL/TBR isolation (0 bleed TFL/TFR), unit power & zero-GC OAMD + 12ch peak telemetry", Dts71Phase2cTests.TestRun10Fix1AAnd3_CeilingIsolationAndZeroGcTelemetry);
+            Run("v0.5.0-beta.3 Run 10 Fix #2: Post-seek truehd-oamd stability (0 bed-upmix, 30-45 AU OAMD lag, 0-drift PTS) & plain TrueHD fallback", Dts71Phase2cTests.TestRun10Fix2_PostSeekTrueHdOamdStabilityAndZeroDriftPts);
 
             Console.WriteLine($"CSHARP TESTS DONE: passed={_passed} failed={_failed}");
             return _failed == 0 ? 0 : 1;
@@ -1474,6 +1477,8 @@ namespace SpatialBridge.Tests
             string swJson = await http.GetStringAsync($"http://127.0.0.1:{srv.BoundPort}/internal/system-wide-status");
             Assert(swJson.Contains("\"systemWideMode\":true"), $"Missing systemWideMode: {swJson}");
             Assert(swJson.Contains("\"encoderBackend\":\"offline-rfc6716-silence-stub\""), $"Missing sidecar telemetry: {swJson}");
+            Assert(swJson.Contains("\"oamdTelemetry\"") && swJson.Contains("\"bedMaskHex\"") && swJson.Contains("\"out12MaskHex\"") && swJson.Contains("\"out12Peaks\""),
+                $"Missing oamdTelemetry JSON fields in /internal/system-wide-status: {swJson}");
 
             // Confirm it does NOT idle-exit after IdleTimeoutSec when SystemWideMode=true!
             await Task.Delay(2300);

@@ -26,6 +26,19 @@ namespace SpatialBridge
         public long F0RecoveryGatedFrames { get; private set; }
         public string? BedDecoderArch { get; set; }
 
+        // Zero-GC OAMD + 12ch output peak diagnostic telemetry (reset on new streamGen)
+        public int OamdBedCount { get; private set; }
+        public int OamdDynCount { get; private set; }
+        public uint OamdBedMask { get; private set; }
+        public int HeightObjCount { get; private set; }
+        public float HeightObjMinY { get; private set; }
+        public float HeightObjMaxY { get; private set; }
+        public float HeightObjMaxZ { get; private set; }
+        public bool HasHeightObjSample { get; private set; }
+        public uint Out12ActiveMask { get; private set; }
+        private readonly int[] _out12Peaks = new int[12];
+        public ReadOnlySpan<int> Out12Peaks => _out12Peaks;
+
         public void RecordFrame(string mode, string? detail = null)
         {
             ActiveMode = mode;
@@ -38,6 +51,57 @@ namespace SpatialBridge
 
         public void RecordF0Gate() => F0RecoveryGatedFrames++;
 
+        public void RecordOamdSnapshot(int beds, int dyn, uint bedMask, int heightObjs, float hMinY, float hMaxY, float hMaxZ)
+        {
+            OamdBedCount = beds;
+            OamdDynCount = dyn;
+            OamdBedMask |= bedMask;
+            if (heightObjs > 0)
+            {
+                if (heightObjs > HeightObjCount) HeightObjCount = heightObjs;
+                if (!HasHeightObjSample)
+                {
+                    HasHeightObjSample = true;
+                    HeightObjMinY = hMinY;
+                    HeightObjMaxY = hMaxY;
+                    HeightObjMaxZ = hMaxZ;
+                }
+                else
+                {
+                    if (hMinY < HeightObjMinY) HeightObjMinY = hMinY;
+                    if (hMaxY > HeightObjMaxY) HeightObjMaxY = hMaxY;
+                    if (hMaxZ > HeightObjMaxZ) HeightObjMaxZ = hMaxZ;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void UpdatePeakSlot(int idx, int peak)
+        {
+            if (peak > 32767) peak = 32767;
+            if (peak > _out12Peaks[idx])
+            {
+                _out12Peaks[idx] = peak;
+                if (peak > 64) Out12ActiveMask |= (1u << idx);
+            }
+        }
+
+        public void UpdateOut12Peaks(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int p8, int p9, int p10, int p11)
+        {
+            UpdatePeakSlot(0, p0);
+            UpdatePeakSlot(1, p1);
+            UpdatePeakSlot(2, p2);
+            UpdatePeakSlot(3, p3);
+            UpdatePeakSlot(4, p4);
+            UpdatePeakSlot(5, p5);
+            UpdatePeakSlot(6, p6);
+            UpdatePeakSlot(7, p7);
+            UpdatePeakSlot(8, p8);
+            UpdatePeakSlot(9, p9);
+            UpdatePeakSlot(10, p10);
+            UpdatePeakSlot(11, p11);
+        }
+
         public void SetLayout(string layout)
         {
             if (layout == "7.1.4") ActiveLayout = "7.1.4";
@@ -45,11 +109,26 @@ namespace SpatialBridge
             else ActiveLayout = "5.1.2";
         }
 
+        public void ResetOamdTelemetry()
+        {
+            OamdBedCount = 0;
+            OamdDynCount = 0;
+            OamdBedMask = 0u;
+            HeightObjCount = 0;
+            HeightObjMinY = 0f;
+            HeightObjMaxY = 0f;
+            HeightObjMaxZ = 0f;
+            HasHeightObjSample = false;
+            Out12ActiveMask = 0u;
+            Array.Clear(_out12Peaks, 0, _out12Peaks.Length);
+        }
+
         public void Reset()
         {
             ActiveMode = SpatialModes.BedUpmix;
             ActiveLayout = "5.1.2";
             Detail = null;
+            ResetOamdTelemetry();
         }
     }
 
@@ -200,7 +279,8 @@ namespace SpatialBridge
             }
 
             // Discrete 4-height ceiling split (TFL/TFR front vs TBL/TBR rear)
-            float topPanF = (yc + 1f) * 0.5f;
+            // Dolby Atmos 7.1.4 Top-Front sits at RawPosY=0.25 (DamfY=+0.50) and Top-Rear at RawPosY=0.75 (DamfY=-0.50).
+            float topPanF = Math.Clamp(yc + 0.5f, 0f, 1f);
             float topFbRad = topPanF * (MathF.PI * 0.5f);
             float gTopF = MathF.Sin(topFbRad);
             float gTopB = MathF.Cos(topFbRad);
@@ -326,7 +406,11 @@ namespace SpatialBridge
         private readonly short[] _bedScratch = new short[TrueHdConstants.MaxSamplesPerAu * 8];
         private readonly SpatialTelemetryState _telemetry;
 
+        private const int MaxOamdLockWaitAus = 64;
+
         private bool _hasOamd;
+        private bool _majorSyncCarriesObjects;
+        private int _ausWaitingForOamd;
         private int _lastChCount;
         private int _pendingReadIdx;
         private int _pendingWriteIdx;
@@ -343,6 +427,7 @@ namespace SpatialBridge
         public bool Render714 { get; set; }
         public bool ForceBedOnly { get; set; }
         public Action<bool, int, int>? OnBeforeEmitPcm { get; set; }
+        public Action<int, int>? OnDroppedPreOamdSamples { get; set; }
 
         public TrueHdOamd512Pipeline(SpatialTelemetryState telemetry, bool render714 = false, bool forceBedOnly = false)
         {
@@ -352,6 +437,25 @@ namespace SpatialBridge
             _telemetry.BedDecoderArch = "managed-truehd";
             for (int i = 0; i < _pendingSubBlocks.Length; i++)
                 _pendingSubBlocks[i] = new PendingSubBlock();
+        }
+
+        /// <summary>
+        /// Zero-allocation reset for same-streamGen seeks (flushGen change).
+        /// Preserves _majorSyncCarriesObjects so pre-OAMD post-seek AUs wait cleanly for OAMD lock.
+        /// </summary>
+        public void ResetForSeek()
+        {
+            _extractor.Reset();
+            _parser.Reset();
+            _decoder.Reset();
+            _lastChCount = 0;
+            _hasOamd = false;
+            _ausWaitingForOamd = 0;
+            _pendingReadIdx = 0;
+            _pendingWriteIdx = 0;
+            _pendingSampleCursor = 0;
+            Array.Clear(_chState, 0, _chState.Length);
+            Array.Clear(_gainsMatrix, 0, _gainsMatrix.Length);
         }
 
         public void PushPacket(
@@ -386,51 +490,73 @@ namespace SpatialBridge
                     continue;
                 }
 
-                int nsamp = _decoded.SampleLength;
-                int chCnt = Math.Min(_decoded.ChannelCount, MaxCh);
-                if (nsamp <= 0 || chCnt <= 0) continue;
+                ProcessDecodedAccessUnit(_decoded, resampler, onFrame960);
+            }
+        }
 
-                int sr = _decoded.SamplingFrequency > 0 ? (int)_decoded.SamplingFrequency : 48000;
-                SampleRate = sr;
-                Channels = chCnt;
+        internal void ProcessDecodedAccessUnit(
+            DecodedAccessUnit decoded,
+            SourceRemuxer.PcmTo512FrameAccumulator resampler,
+            SourceRemuxer.Frame960Callback onFrame960)
+        {
+            int nsamp = decoded.SampleLength;
+            int chCnt = Math.Min(decoded.ChannelCount, MaxCh);
+            if (nsamp <= 0 || chCnt <= 0) return;
 
-                if (_decoded.OamdCount > 0)
-                {
-                    for (int k = 0; k < _decoded.OamdCount; k++)
-                        ApplyOamd(_decoded.OamdPayloads[k], chCnt);
-                    _lastChCount = chCnt;
-                }
-                else if (_hasOamd && (_decoded.SubstreamInfoChanged || (_decoded.MajorSyncPresent && !_decoded.MajorSyncCarriesObjects) || chCnt != _lastChCount))
-                {
-                    _hasOamd = false;
-                    _pendingReadIdx = 0;
-                    _pendingWriteIdx = 0;
-                    _pendingSampleCursor = 0;
-                }
+            int sr = decoded.SamplingFrequency > 0 ? (int)decoded.SamplingFrequency : 48000;
+            SampleRate = sr;
+            Channels = chCnt;
+
+            if (decoded.MajorSyncPresent)
+                _majorSyncCarriesObjects = decoded.MajorSyncCarriesObjects;
+
+            if (decoded.OamdCount > 0)
+            {
+                _majorSyncCarriesObjects = true;
+                for (int k = 0; k < decoded.OamdCount; k++)
+                    ApplyOamd(decoded.OamdPayloads[k], chCnt);
+                if (_hasOamd)
+                    _ausWaitingForOamd = 0;
                 _lastChCount = chCnt;
+            }
+            else if (_hasOamd && (decoded.SubstreamInfoChanged || (decoded.MajorSyncPresent && !decoded.MajorSyncCarriesObjects) || chCnt != _lastChCount))
+            {
+                _hasOamd = false;
+                _pendingReadIdx = 0;
+                _pendingWriteIdx = 0;
+                _pendingSampleCursor = 0;
+            }
+            _lastChCount = chCnt;
 
-                if (_cachedDetail == null || _cachedDetailOamd != _hasOamd || _cachedDetailCh != chCnt || _cachedDetailSr != sr)
-                {
-                    _cachedDetailOamd = _hasOamd;
-                    _cachedDetailCh = chCnt;
-                    _cachedDetailSr = sr;
-                    _cachedDetail = _hasOamd
-                        ? $"TrueHD 4th substream OAMD ({chCnt}ch @ {sr}Hz)"
-                        : $"TrueHD channel bed ({chCnt}ch @ {sr}Hz)";
-                }
+            // Hold pre-OAMD AUs on Atmos streams (up to MaxOamdLockWaitAus ~53 ms) so seeks never emit bed-upmix TUs!
+            if (!_hasOamd && !ForceBedOnly && _majorSyncCarriesObjects && _ausWaitingForOamd < MaxOamdLockWaitAus)
+            {
+                _ausWaitingForOamd++;
+                OnDroppedPreOamdSamples?.Invoke(nsamp, sr);
+                return;
+            }
 
-                if (_hasOamd && !ForceBedOnly)
-                {
-                    OnBeforeEmitPcm?.Invoke(true, chCnt, sr);
-                    RenderOamdFrame(nsamp, chCnt, sr, resampler, onFrame960);
-                    _telemetry.RecordFrame(SpatialModes.TrueHdOamd, _cachedDetail);
-                }
-                else
-                {
-                    OnBeforeEmitPcm?.Invoke(false, chCnt, sr);
-                    EmitBedFallbackFrame(nsamp, chCnt, sr, resampler, onFrame960);
-                    _telemetry.RecordFrame(SpatialModes.BedUpmix, _cachedDetail);
-                }
+            if (_cachedDetail == null || _cachedDetailOamd != _hasOamd || _cachedDetailCh != chCnt || _cachedDetailSr != sr)
+            {
+                _cachedDetailOamd = _hasOamd;
+                _cachedDetailCh = chCnt;
+                _cachedDetailSr = sr;
+                _cachedDetail = _hasOamd
+                    ? $"TrueHD 4th substream OAMD ({chCnt}ch @ {sr}Hz)"
+                    : $"TrueHD channel bed ({chCnt}ch @ {sr}Hz)";
+            }
+
+            if (_hasOamd && !ForceBedOnly)
+            {
+                OnBeforeEmitPcm?.Invoke(true, chCnt, sr);
+                _telemetry.RecordFrame(SpatialModes.TrueHdOamd, _cachedDetail);
+                RenderOamdFrame(decoded, nsamp, chCnt, sr, resampler, onFrame960);
+            }
+            else
+            {
+                OnBeforeEmitPcm?.Invoke(false, chCnt, sr);
+                _telemetry.RecordFrame(SpatialModes.BedUpmix, _cachedDetail);
+                EmitBedFallbackFrame(decoded, nsamp, chCnt, sr, resampler, onFrame960);
             }
         }
 
@@ -534,10 +660,10 @@ namespace SpatialBridge
 
         private void ApplyOamd(OamdPayload oamd, int decodedChannels)
         {
+            if (!oamd.HasObjectElement || oamd.NumObjInfoBlocks <= 0) return;
             bool first = !_hasOamd;
             _hasOamd = true;
             int count = Math.Min(Math.Max(oamd.ObjectCount, decodedChannels), MaxCh);
-            if (!oamd.HasObjectElement || oamd.NumObjInfoBlocks <= 0) return;
 
             _pendingReadIdx = 0;
             _pendingWriteIdx = 0;
@@ -545,11 +671,39 @@ namespace SpatialBridge
 
             int ramp0 = first ? 0 : oamd.BlockUpdateInfo[0].RampDuration;
             PendingTarget t = default;
+            int bedCnt = 0;
+            int dynCnt = 0;
+            uint bedMask = 0u;
+            int heightCnt = 0;
+            float hMinY = float.PositiveInfinity;
+            float hMaxY = float.NegativeInfinity;
+            float hMaxZ = 0f;
             for (int i = 0; i < count; i++)
             {
                 FillPendingTarget(oamd, i, 0, ref t);
                 ApplyTargetToChannel(i, in t, ramp0, first);
+                if (t.Active)
+                {
+                    if (t.IsBed)
+                    {
+                        bedCnt++;
+                        int lblIdx = (int)t.BedLabel;
+                        if ((uint)lblIdx < 32u) bedMask |= (1u << lblIdx);
+                    }
+                    else
+                    {
+                        dynCnt++;
+                        if (t.EnableElevation && t.TargetZ > 0.25f)
+                        {
+                            heightCnt++;
+                            if (t.TargetY < hMinY) hMinY = t.TargetY;
+                            if (t.TargetY > hMaxY) hMaxY = t.TargetY;
+                            if (t.TargetZ > hMaxZ) hMaxZ = t.TargetZ;
+                        }
+                    }
+                }
             }
+            _telemetry.RecordOamdSnapshot(bedCnt, dynCnt, bedMask, heightCnt, hMinY, hMaxY, hMaxZ);
             for (int i = count; i < MaxCh; i++)
             {
                 _chState[i].Active = false;
@@ -659,6 +813,7 @@ namespace SpatialBridge
         }
 
         private void RenderOamdFrame(
+            DecodedAccessUnit decoded,
             int nsamp,
             int chCnt,
             int sr,
@@ -668,9 +823,11 @@ namespace SpatialBridge
             // Advance per-AU ramp & any scheduled multi-block OAMD sub-blocks cleanly (zero GC!)
             AdvanceOamdRamp(nsamp, chCnt);
 
-            int[] pcm = _decoded.PcmData;
+            int[] pcm = decoded.PcmData;
             if (Render714)
             {
+                int p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0;
+                int p6 = 0, p7 = 0, p8 = 0, p9 = 0, p10 = 0, p11 = 0;
                 for (int s = 0; s < nsamp; s++)
                 {
                     float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f;
@@ -696,25 +853,52 @@ namespace SpatialBridge
                         o11 += v * _gainsMatrix[gBase + 11];
                     }
                     int dst = s * 12;
-                    _out714Scratch[dst + 0] = Spatial512PanMath.Clamp24ToShort(o0);
-                    _out714Scratch[dst + 1] = Spatial512PanMath.Clamp24ToShort(o1);
-                    _out714Scratch[dst + 2] = Spatial512PanMath.Clamp24ToShort(o2);
-                    _out714Scratch[dst + 3] = Spatial512PanMath.Clamp24ToShort(o3);
-                    _out714Scratch[dst + 4] = Spatial512PanMath.Clamp24ToShort(o4);
-                    _out714Scratch[dst + 5] = Spatial512PanMath.Clamp24ToShort(o5);
-                    _out714Scratch[dst + 6] = Spatial512PanMath.Clamp24ToShort(o6);
-                    _out714Scratch[dst + 7] = Spatial512PanMath.Clamp24ToShort(o7);
-                    _out714Scratch[dst + 8] = Spatial512PanMath.Clamp24ToShort(o8);
-                    _out714Scratch[dst + 9] = Spatial512PanMath.Clamp24ToShort(o9);
-                    _out714Scratch[dst + 10] = Spatial512PanMath.Clamp24ToShort(o10);
-                    _out714Scratch[dst + 11] = Spatial512PanMath.Clamp24ToShort(o11);
+                    short s0 = Spatial512PanMath.Clamp24ToShort(o0);
+                    short s1 = Spatial512PanMath.Clamp24ToShort(o1);
+                    short s2 = Spatial512PanMath.Clamp24ToShort(o2);
+                    short s3 = Spatial512PanMath.Clamp24ToShort(o3);
+                    short s4 = Spatial512PanMath.Clamp24ToShort(o4);
+                    short s5 = Spatial512PanMath.Clamp24ToShort(o5);
+                    short s6 = Spatial512PanMath.Clamp24ToShort(o6);
+                    short s7 = Spatial512PanMath.Clamp24ToShort(o7);
+                    short s8 = Spatial512PanMath.Clamp24ToShort(o8);
+                    short s9 = Spatial512PanMath.Clamp24ToShort(o9);
+                    short s10 = Spatial512PanMath.Clamp24ToShort(o10);
+                    short s11 = Spatial512PanMath.Clamp24ToShort(o11);
+                    _out714Scratch[dst + 0] = s0;
+                    _out714Scratch[dst + 1] = s1;
+                    _out714Scratch[dst + 2] = s2;
+                    _out714Scratch[dst + 3] = s3;
+                    _out714Scratch[dst + 4] = s4;
+                    _out714Scratch[dst + 5] = s5;
+                    _out714Scratch[dst + 6] = s6;
+                    _out714Scratch[dst + 7] = s7;
+                    _out714Scratch[dst + 8] = s8;
+                    _out714Scratch[dst + 9] = s9;
+                    _out714Scratch[dst + 10] = s10;
+                    _out714Scratch[dst + 11] = s11;
+                    int a;
+                    a = s0 < 0 ? -(int)s0 : (int)s0; if (a > p0) p0 = a;
+                    a = s1 < 0 ? -(int)s1 : (int)s1; if (a > p1) p1 = a;
+                    a = s2 < 0 ? -(int)s2 : (int)s2; if (a > p2) p2 = a;
+                    a = s3 < 0 ? -(int)s3 : (int)s3; if (a > p3) p3 = a;
+                    a = s4 < 0 ? -(int)s4 : (int)s4; if (a > p4) p4 = a;
+                    a = s5 < 0 ? -(int)s5 : (int)s5; if (a > p5) p5 = a;
+                    a = s6 < 0 ? -(int)s6 : (int)s6; if (a > p6) p6 = a;
+                    a = s7 < 0 ? -(int)s7 : (int)s7; if (a > p7) p7 = a;
+                    a = s8 < 0 ? -(int)s8 : (int)s8; if (a > p8) p8 = a;
+                    a = s9 < 0 ? -(int)s9 : (int)s9; if (a > p9) p9 = a;
+                    a = s10 < 0 ? -(int)s10 : (int)s10; if (a > p10) p10 = a;
+                    a = s11 < 0 ? -(int)s11 : (int)s11; if (a > p11) p11 = a;
                 }
+                _telemetry.UpdateOut12Peaks(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11);
 
                 resampler.ReconfigureIfChanged(sr, 12);
                 resampler.PushNative714Shorts(_out714Scratch.AsSpan(0, nsamp * 12), nsamp, onFrame960);
                 return;
             }
 
+            int q0 = 0, q1 = 0, q2 = 0, q3 = 0, q6 = 0, q7 = 0, q10 = 0, q11 = 0;
             for (int s = 0; s < nsamp; s++)
             {
                 float o0 = 0f, o1 = 0f, o2 = 0f, o3 = 0f, o4 = 0f, o5 = 0f, o6 = 0f, o7 = 0f;
@@ -735,21 +919,40 @@ namespace SpatialBridge
                     o7 += v * _gainsMatrix[gBase + 7];
                 }
                 int dst = s * 8;
-                _out512Scratch[dst + 0] = Spatial512PanMath.Clamp24ToShort(o0);
-                _out512Scratch[dst + 1] = Spatial512PanMath.Clamp24ToShort(o1);
-                _out512Scratch[dst + 2] = Spatial512PanMath.Clamp24ToShort(o2);
-                _out512Scratch[dst + 3] = Spatial512PanMath.Clamp24ToShort(o3);
-                _out512Scratch[dst + 4] = Spatial512PanMath.Clamp24ToShort(o4);
-                _out512Scratch[dst + 5] = Spatial512PanMath.Clamp24ToShort(o5);
-                _out512Scratch[dst + 6] = Spatial512PanMath.Clamp24ToShort(o6);
-                _out512Scratch[dst + 7] = Spatial512PanMath.Clamp24ToShort(o7);
+                short s0 = Spatial512PanMath.Clamp24ToShort(o0);
+                short s1 = Spatial512PanMath.Clamp24ToShort(o1);
+                short s2 = Spatial512PanMath.Clamp24ToShort(o2);
+                short s3 = Spatial512PanMath.Clamp24ToShort(o3);
+                short s4 = Spatial512PanMath.Clamp24ToShort(o4);
+                short s5 = Spatial512PanMath.Clamp24ToShort(o5);
+                short s6 = Spatial512PanMath.Clamp24ToShort(o6);
+                short s7 = Spatial512PanMath.Clamp24ToShort(o7);
+                _out512Scratch[dst + 0] = s0;
+                _out512Scratch[dst + 1] = s1;
+                _out512Scratch[dst + 2] = s2;
+                _out512Scratch[dst + 3] = s3;
+                _out512Scratch[dst + 4] = s4;
+                _out512Scratch[dst + 5] = s5;
+                _out512Scratch[dst + 6] = s6;
+                _out512Scratch[dst + 7] = s7;
+                int a;
+                a = s0 < 0 ? -(int)s0 : (int)s0; if (a > q0) q0 = a;
+                a = s1 < 0 ? -(int)s1 : (int)s1; if (a > q1) q1 = a;
+                a = s2 < 0 ? -(int)s2 : (int)s2; if (a > q2) q2 = a;
+                a = s3 < 0 ? -(int)s3 : (int)s3; if (a > q3) q3 = a;
+                a = s4 < 0 ? -(int)s4 : (int)s4; if (a > q6) q6 = a;
+                a = s5 < 0 ? -(int)s5 : (int)s5; if (a > q7) q7 = a;
+                a = s6 < 0 ? -(int)s6 : (int)s6; if (a > q10) q10 = a;
+                a = s7 < 0 ? -(int)s7 : (int)s7; if (a > q11) q11 = a;
             }
+            _telemetry.UpdateOut12Peaks(q0, q1, q2, q3, 0, 0, q6, q7, 0, 0, q10, q11);
 
             resampler.ReconfigureIfChanged(sr, 8);
             resampler.PushNative512Shorts(_out512Scratch.AsSpan(0, nsamp * 8), nsamp, onFrame960);
         }
 
         private void EmitBedFallbackFrame(
+            DecodedAccessUnit decoded,
             int nsamp,
             int chCnt,
             int sr,
@@ -757,8 +960,8 @@ namespace SpatialBridge
             SourceRemuxer.Frame960Callback onFrame960)
         {
             int outCh = chCnt >= 8 ? 8 : (chCnt >= 6 ? 6 : (chCnt >= 2 ? 2 : 1));
-            int[] pcm = _decoded.PcmData;
-            int lblCnt = _decoded.ChannelLabelCount;
+            int[] pcm = decoded.PcmData;
+            int lblCnt = decoded.ChannelLabelCount;
 
             // Map decoded TrueHD channel indices into SMPTE bed order (FL, FR, FC, LFE, BL, BR, SL, SR)
             Span<int> smpteMap = stackalloc int[8];
@@ -767,7 +970,7 @@ namespace SpatialBridge
             {
                 for (int c = 0; c < chCnt && c < lblCnt; c++)
                 {
-                    int slot = MapTrueHdLabelToSmpte(_decoded.ChannelLabels[c], outCh);
+                    int slot = MapTrueHdLabelToSmpte(decoded.ChannelLabels[c], outCh);
                     if (slot >= 0 && slot < outCh && smpteMap[slot] < 0)
                         smpteMap[slot] = c;
                 }

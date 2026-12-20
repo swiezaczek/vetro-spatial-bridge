@@ -25,6 +25,19 @@ namespace SpatialBridge
         public uint OmxSrcLastEvent { get; set; }
     }
 
+    public sealed class SpatialOamdTelemetry
+    {
+        public int Beds { get; set; }
+        public int Dyn { get; set; }
+        public string BedMaskHex { get; set; } = "0x0";
+        public int HeightObjs { get; set; }
+        public float HeightMinY { get; set; }
+        public float HeightMaxY { get; set; }
+        public float HeightMaxZ { get; set; }
+        public string Out12MaskHex { get; set; } = "0x000";
+        public int[] Out12Peaks { get; set; } = new int[12];
+    }
+
     public sealed class SpatialSidecarTelemetry
     {
         public bool Running { get; set; }
@@ -47,6 +60,7 @@ namespace SpatialBridge
         public ulong TotalFramesIn { get; set; }
         public ulong TotalTusOut { get; set; }
         public ulong TotalRequests { get; set; }
+        public SpatialOamdTelemetry OamdTelemetry { get; set; } = new SpatialOamdTelemetry();
         public SpatialSidecarBreadcrumbs Breadcrumbs { get; set; } = new SpatialSidecarBreadcrumbs();
         public string LastError { get; set; } = "";
     }
@@ -90,11 +104,13 @@ namespace SpatialBridge
         private readonly SpatialTelemetryState _spatialTelemetry = new SpatialTelemetryState();
         private readonly byte[] _dtsRxBuf = new byte[128 * 1024];
         private readonly Action<bool, int, int> _onEsFormatReady;
+        private readonly Action<int, int> _onDroppedPreOamdSamples;
 
         private TrueHdOamd512Pipeline? _trueHdPipeline;
         private DtsX512Pipeline? _dtsPipeline;
         private IDisposable? _wmLease;
         private bool _suppressNewWatermarkLease;
+        private bool _loggedOamdTelemetry;
         private long _lastRequestActivityMs = long.MinValue;
         private int _dtsRxLen;
         private uint _lastStreamGen;
@@ -160,11 +176,13 @@ namespace SpatialBridge
             _descriptorObus714 = Iamf512Builder.BuildDualLayout714DescriptorObus(preSkip);
             _accum = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, _effective512Upmix);
             _onEsFormatReady = HandleEsFormatReady;
+            _onDroppedPreOamdSamples = HandleDroppedPreOamdSamples;
         }
 
         public byte[] IacbBytes => (byte[])_iacbBytes.Clone();
         public byte[] IacbBytes710 => (byte[])_iacbBytes710.Clone();
         public byte[] IacbBytes714 => (byte[])_iacbBytes714.Clone();
+        public byte[] LiveIacbBytes => _auto714 ? IacbBytes714 : IacbBytes;
         public byte[] DescriptorObusBytes => (byte[])_descriptorObus512.Clone();
         public byte[] DescriptorObus710Bytes => (byte[])_descriptorObus710.Clone();
         public byte[] DescriptorObus714Bytes => (byte[])_descriptorObus714.Clone();
@@ -199,6 +217,20 @@ namespace SpatialBridge
                 }
                 catch { }
             }
+            var peaksCopy = new int[12];
+            _spatialTelemetry.Out12Peaks.CopyTo(peaksCopy);
+            var oamdTel = new SpatialOamdTelemetry
+            {
+                Beds = _spatialTelemetry.OamdBedCount,
+                Dyn = _spatialTelemetry.OamdDynCount,
+                BedMaskHex = $"0x{_spatialTelemetry.OamdBedMask:X}",
+                HeightObjs = _spatialTelemetry.HeightObjCount,
+                HeightMinY = _spatialTelemetry.HeightObjMinY,
+                HeightMaxY = _spatialTelemetry.HeightObjMaxY,
+                HeightMaxZ = _spatialTelemetry.HeightObjMaxZ,
+                Out12MaskHex = $"0x{_spatialTelemetry.Out12ActiveMask:X3}",
+                Out12Peaks = peaksCopy
+            };
             return new SpatialSidecarTelemetry
             {
                 Running = _running,
@@ -221,6 +253,7 @@ namespace SpatialBridge
                 TotalFramesIn = (ulong)Volatile.Read(ref _totalFramesIn),
                 TotalTusOut = (ulong)Volatile.Read(ref _totalTusOut),
                 TotalRequests = (ulong)Volatile.Read(ref _totalRequests),
+                OamdTelemetry = oamdTel,
                 Breadcrumbs = bc,
                 LastError = _lastError
             };
@@ -234,8 +267,15 @@ namespace SpatialBridge
             _dtsPipeline = null;
             _dtsRxLen = 0;
             _esDetectedTrue3d = false;
+            _loggedOamdTelemetry = false;
             _activeLayout = Iamf512Builder.IamfLayoutKind.Layout512;
             _spatialTelemetry.Reset();
+        }
+
+        private void HandleDroppedPreOamdSamples(int nsamp, int sr)
+        {
+            if (_hasBasePts && nsamp > 0 && sr > 0)
+                _nextOutPtsNs += (ulong)nsamp * 1_000_000_000UL / (ulong)sr;
         }
 
         private void ReleaseWatermarkLease()
@@ -350,19 +390,36 @@ namespace SpatialBridge
             if (inRate < 8000 || inRate > 384000) inRate = 48000;
             if (inCh < 1 || inCh > 8) inCh = 8;
 
-            if (streamGen != _lastStreamGen || flushGen != _lastFlushGen || inCodec != _curCodec)
+            bool isNewStream = streamGen != _lastStreamGen || inCodec != _curCodec;
+            bool isSameStreamSeek = !isNewStream && flushGen != _lastFlushGen;
+            if (isNewStream || isSameStreamSeek)
             {
                 _accum.Reset();
-                ResetEsPipelines();
-                if (streamGen != _lastStreamGen || inCodec != _curCodec)
+                bool reusedTrueHd = false;
+                if (isNewStream)
+                {
+                    ResetEsPipelines();
                     ReleaseWatermarkLease();
+                }
+                else if (inCodec == SpatialShmProtocol.CODEC_TRUEHD_ES && _trueHdPipeline != null)
+                {
+                    _trueHdPipeline.ResetForSeek();
+                    _accum.SetOutput714(_activeLayout == Iamf512Builder.IamfLayoutKind.Layout714);
+                    if (!_esDetectedTrue3d)
+                        _spatialTelemetry.Reset();
+                    reusedTrueHd = true;
+                }
+                else
+                {
+                    ResetEsPipelines();
+                }
                 _hasBasePts = false;
                 _logFirstTu = true;
                 _nextOutPtsNs = 0;
                 _lastStreamGen = streamGen;
                 _lastFlushGen = flushGen;
                 _curCodec = inCodec;
-                HelperLogger.Info($"sidecar stream/flush transition streamGen={streamGen} flushGen={flushGen} codec={SpatialShmProtocol.CodecCodeToName(inCodec)} in={inCh}ch@{inRate}Hz");
+                HelperLogger.Info($"sidecar stream/flush transition streamGen={streamGen} flushGen={flushGen} codec={SpatialShmProtocol.CodecCodeToName(inCodec)} in={inCh}ch@{inRate}Hz seekReuse={reusedTrueHd}");
             }
 
             if (inCodec == SpatialShmProtocol.CODEC_PCM_S16LE && (inRate != _curRate || inCh != _curChannels))
@@ -457,11 +514,25 @@ namespace SpatialBridge
                             {
                                 _trueHdPipeline = new TrueHdOamd512Pipeline(_spatialTelemetry, render714: _auto714)
                                 {
-                                    OnBeforeEmitPcm = _onEsFormatReady
+                                    OnBeforeEmitPcm = _onEsFormatReady,
+                                    OnDroppedPreOamdSamples = _onDroppedPreOamdSamples
                                 };
                             }
 
+                            if (!_trueHdPipeline.HasDecodedHeader && hasValidPts)
+                            {
+                                // Anchor PTS to the first packet that locks onto a Major Sync (prevents stale pre-Major-Sync PTS drift after mid-GOP seeks)
+                                _nextOutPtsNs = reqPtsNs;
+                                _hasBasePts = true;
+                            }
+
                             _trueHdPipeline.PushPacket(es, _accum, EmitEncodedFrame);
+                            if (!_loggedOamdTelemetry && _spatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd)
+                            {
+                                _loggedOamdTelemetry = true;
+                                var t = _spatialTelemetry;
+                                HelperLogger.Info(FormattableString.Invariant($"sidecar OAMD lock streamGen={_lastStreamGen} beds={t.OamdBedCount} dyn={t.OamdDynCount} bedMask=0x{t.OamdBedMask:X} heightObjs={t.HeightObjCount} hY=[{t.HeightObjMinY:F2},{t.HeightObjMaxY:F2}] hZ={t.HeightObjMaxZ:F2} out12Mask=0x{t.Out12ActiveMask:X3}"));
+                            }
                             if (_trueHdPipeline.HasDecodedHeader)
                             {
                                 _curRate = (uint)_trueHdPipeline.SampleRate;
@@ -594,13 +665,14 @@ namespace SpatialBridge
             _stopRequested = false;
             _lastError = "";
             _shmRegion = SpatialShmProtocol.MappedShmRegion.CreateOrOpenLinux(shmPath, SpatialShmProtocol.TotalSize, unlinkOnDispose: true);
+            byte[] liveIacb = _auto714 ? _iacbBytes714 : _iacbBytes;
             SpatialShmProtocol.InitializeHeader(
                 _shmRegion.AsSpan(),
                 Process.GetCurrentProcess().Id,
                 _bitrateKbps,
                 _upmixMode,
                 _encoder.PreSkipSamples,
-                _iacbBytes);
+                liveIacb);
             Thread.MemoryBarrier();
 
             _running = true;
@@ -611,7 +683,7 @@ namespace SpatialBridge
                 Priority = ThreadPriority.AboveNormal
             };
             _workerThread.Start();
-            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps layout={_layoutMode} upmix={_upmixMode} plain71={_plain71Mode} iacb512={_iacbBytes.Length}B iacb710={_iacbBytes710.Length}B iacb714={_iacbBytes714.Length}B");
+            HelperLogger.Info($"sidecar worker started shm={shmPath} backend={_encoder.BackendName} bitrate={_bitrateKbps}kbps layout={_layoutMode} upmix={_upmixMode} plain71={_plain71Mode} liveIacb={liveIacb.Length}B iacb512={_iacbBytes.Length}B iacb710={_iacbBytes710.Length}B iacb714={_iacbBytes714.Length}B");
         }
 
         internal bool PollWorkerStep(Span<byte> shm, ref uint lastSeenSeq)

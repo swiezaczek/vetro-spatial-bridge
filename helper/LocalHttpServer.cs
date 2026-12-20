@@ -206,6 +206,11 @@ namespace SpatialBridge
             }
         }
 
+        internal static byte[] SelectLiveIacb(SpatialShmSidecar sidecar, string? layoutMode) =>
+            string.Equals(RemuxOptions.NormalizeLayoutMode(layoutMode), "auto-714", StringComparison.OrdinalIgnoreCase)
+                ? sidecar.IacbBytes714
+                : sidecar.IacbBytes;
+
         private void StartSystemWideSidecarAndPatch()
         {
             try
@@ -238,7 +243,8 @@ namespace SpatialBridge
 
                     _sidecar.StartLinuxWorker(SpatialShmProtocol.DefaultShmPath);
                     string profile = SystemWidePatcher.NormalizePatchProfile(_opts.SystemWidePatchProfile);
-                    _lastPatchResult = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw, profile);
+                    byte[] liveIacb = SelectLiveIacb(_sidecar, _opts.LayoutMode);
+                    _lastPatchResult = SystemWidePatcher.ApplyLive(liveIacb, _opts.SystemWideAllSw, profile);
                     if (_lastPatchResult.Ok)
                     {
                         _lastPatchedMusePid = _lastPatchResult.MusePid;
@@ -313,7 +319,8 @@ namespace SpatialBridge
                         && !SystemWidePatcher.IsLibraryMapped(pid, SystemWidePatcher.LIB_FF);
                     if (!otaBlockedSamePid && !waitingForLazyFf && (pid != _lastPatchedMusePid || _lastPatchResult == null || !_lastPatchResult.Ok || _lastPatchResult.AppliedPatches < expPatches))
                     {
-                        var r = SystemWidePatcher.ApplyLive(_sidecar.IacbBytes, _opts.SystemWideAllSw, profile);
+                        byte[] liveIacb = SelectLiveIacb(_sidecar, _opts.LayoutMode);
+                        var r = SystemWidePatcher.ApplyLive(liveIacb, _opts.SystemWideAllSw, profile);
                         _lastPatchResult = r;
                         if (r.Ok)
                         {
@@ -441,6 +448,7 @@ namespace SpatialBridge
                 if (req.Path == "/internal/system-wide-status")
                 {
                     TouchActivity();
+                    var sidecarTel = _sidecar?.GetTelemetry();
                     await WriteJsonResponseAsync(stream, 200, "OK", new
                     {
                         ok = true,
@@ -451,7 +459,8 @@ namespace SpatialBridge
                         plain71Mode = _opts.Plain71Mode,
                         alsaWatermark = AlsaWatermarkManager.Default.GetStatus(),
                         patch = _lastPatchResult,
-                        sidecar = _sidecar?.GetTelemetry(),
+                        sidecar = sidecarTel,
+                        oamdTelemetry = sidecarTel?.OamdTelemetry,
                         circuitBreaker = new
                         {
                             tripped = _circuitBreaker.Tripped,

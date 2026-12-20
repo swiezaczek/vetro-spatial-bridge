@@ -2318,5 +2318,674 @@ namespace SpatialBridge.Tests
 
             Console.WriteLine("       -> Smart-Auto native-710-iamf (Phase 2b safe 5.1.2, 0 ALSA writes), force-710-iamf (8ch->7.1.0, 6ch->5.1.2) & Gst capsfilter verified");
         }
+
+        // =========================================================================
+        //  11. v0.5.0-beta.3 Run 10 Fix #1B Regression:
+        //      - Bit-exact 7.1.4 iacb (121 B) & descriptor OBUs (119 B) vs 03a_V2_iamf_714_opus.mp4
+        //      - PackTemporalUnitForElementaryStream 7 substreams ID0..ID6 (0x30..0x60),
+        //        exact channel->substream mapping (ID3=TFL/TFR, ID4=TBL/TBR, ID5=FC, ID6=LFE)
+        //      - layoutMode="auto-714" selects 121 B IacbBytes714 (both sidecar & LocalHttpServer.SelectLiveIacb),
+        //        dual-512-stereo selects 128 B IacbBytes, and BuildSpatialCave accepts 121 B (HDR_IACB_LEN=121)
+        // =========================================================================
+        public static void TestRun10Fix1B_714ParityAndLiveIacb()
+        {
+            const string expected03aIacbHex =
+                "0177f80669616d6600000014004f707573c007fffc010201380000bb80000000" +
+                "081c010000070001020304050601010080f70200c007c007000020700705" +
+                "10390201656e2d7573004d61696e00010101372e312e340000006580f7028000" +
+                "006480f70280000003800000000000880000000000a40000000000";
+
+            byte[] iacb714 = Iamf512Builder.BuildIacbPayload714(312);
+            byte[] desc714 = Iamf512Builder.BuildDualLayout714DescriptorObus(312);
+            Assert(iacb714.Length == 121, $"Expected 121 B iacb714, got {iacb714.Length}");
+            Assert(desc714.Length == 119, $"Expected 119 B desc714, got {desc714.Length}");
+            Assert(iacb714[0] == 0x01 && iacb714[1] == 0x77, "iacb714 header must be [0x01, 0x77]");
+            Assert(iacb714.AsSpan(2).SequenceEqual(desc714), "iacb714[2..] must equal desc714 verbatim");
+            Assert(Compat.ToHexLower(iacb714) == expected03aIacbHex, "iacb714 must match 03a_V2_iamf_714_opus.mp4 hex verbatim");
+
+            string kit03aPath = @"E:\tmp\dts71_spatial_rd\clips\s95h_60s_test_kit\03a_V2_iamf_714_opus.mp4";
+            if (File.Exists(kit03aPath))
+            {
+                byte[] kit03a = File.ReadAllBytes(kit03aPath);
+                int idx = kit03a.AsSpan().IndexOf(Encoding.ASCII.GetBytes("iacb"));
+                Assert(idx >= 4, "03a kit mp4 must contain iacb box");
+                int boxSz = (int)BinaryPrimitives.ReadUInt32BigEndian(kit03a.AsSpan(idx - 4, 4));
+                ReadOnlySpan<byte> diskIacb = kit03a.AsSpan(idx + 4, boxSz - 8);
+                Assert(iacb714.AsSpan().SequenceEqual(diskIacb), "iacb714 must equal 03a_V2_iamf_714_opus.mp4 on disk byte-for-byte");
+                Assert(desc714.AsSpan().SequenceEqual(diskIacb.Slice(2)), "desc714 must equal 03a iacb[2..] byte-for-byte");
+            }
+
+            // Pack ES TU with 7 distinct tagged substreams (ID0..ID6 -> 0x30..0x60) & verify OBU parsing + substream map
+            byte[][] taggedSubs = new byte[7][];
+            for (int sid = 0; sid < 7; sid++)
+                taggedSubs[sid] = new byte[] { 0xFC, (byte)(0xA0 + sid), (byte)(0xB0 + sid) };
+
+            byte[] tu = Iamf512Builder.PackTemporalUnitForElementaryStream(taggedSubs, desc714, includeTemporalDelimiter: true);
+            Assert(tu.Length > 121 && tu.AsSpan(0, 119).SequenceEqual(desc714), "ES TU must start with exact 119 B 7.1.4 descriptor OBUs");
+            Assert(tu[119] == 0x20 && tu[120] == 0x00, "ES TU must include OBU_IA_TEMPORAL_DELIMITER (0x20 0x00) at offset 119");
+
+            int pos = 121;
+            for (int sid = 0; sid < 7; sid++)
+            {
+                byte expectedHdr = (byte)((Iamf512Builder.ObuAudioFrameBase + sid) << 3); // 0x30, 0x38, 0x40, 0x48, 0x50, 0x58, 0x60
+                Assert(pos < tu.Length && tu[pos] == expectedHdr,
+                    $"Substream ID{sid} expected OBU header 0x{expectedHdr:X2}, got 0x{(pos < tu.Length ? tu[pos] : 0):X2}");
+                pos++;
+                Assert(Iamf512Builder.TryDecodeLeb128(tu, ref pos, out uint sz) && sz == 3u,
+                    $"Substream ID{sid} expected size 3, got {sz}");
+                Assert(tu[pos + 1] == (byte)(0xA0 + sid) && tu[pos + 2] == (byte)(0xB0 + sid),
+                    $"Substream ID{sid} payload tag mismatch");
+                pos += (int)sz;
+            }
+            Assert(pos == tu.Length, $"ES TU trailing garbage: parsed={pos} total={tu.Length}");
+
+            // Verify IAMF 7.1.4 channel->substream slot mapping:
+            // ID0=FL/FR[0,1], ID1=SL/SR[2,3], ID2=BL/BR[4,5], ID3=TFL/TFR[6,7], ID4=TBL/TBR[8,9], ID5=FC[10], ID6=LFE[11]
+            var slots714 = ChannelId512Generator.Slots714;
+            Assert(slots714.First(s => s.Code == "TFL").IamfChannelIndex == 6 && slots714.First(s => s.Code == "TFR").IamfChannelIndex == 7, "ID3 must map TFL[6]/TFR[7]");
+            Assert(slots714.First(s => s.Code == "TBL").IamfChannelIndex == 8 && slots714.First(s => s.Code == "TBR").IamfChannelIndex == 9, "ID4 must map TBL[8]/TBR[9]");
+            Assert(slots714.First(s => s.Code == "FC").IamfChannelIndex == 10 && slots714.First(s => s.Code == "LFE").IamfChannelIndex == 11, "ID5=FC[10], ID6=LFE[11]");
+
+            // Verify layoutMode="auto-714" selects 121 B IacbBytes714 vs "dual-512-stereo" selects 128 B IacbBytes
+            using var enc = new OfflineSilenceOpus512Encoder(640_000);
+            using var scAuto = new SpatialShmSidecar(enc, 640, "diffuse-height", ownsEncoder: false, layoutMode: "auto-714");
+            using var sc512 = new SpatialShmSidecar(enc, 640, "diffuse-height", ownsEncoder: false, layoutMode: "dual-512-stereo");
+            Assert(scAuto.LiveIacbBytes.Length == 121 && scAuto.LiveIacbBytes.SequenceEqual(iacb714), "auto-714 sidecar LiveIacbBytes must be 121 B iacb714");
+            Assert(sc512.LiveIacbBytes.Length == 128 && sc512.LiveIacbBytes.SequenceEqual(sc512.IacbBytes), "dual-512-stereo sidecar LiveIacbBytes must be 128 B iacb512");
+            Assert(LocalHttpServer.SelectLiveIacb(scAuto, "auto-714").SequenceEqual(iacb714), "LocalHttpServer.SelectLiveIacb(auto-714) must return 121 B iacb714");
+            Assert(LocalHttpServer.SelectLiveIacb(scAuto, "dual-512-stereo").SequenceEqual(scAuto.IacbBytes), "LocalHttpServer.SelectLiveIacb(dual-512-stereo) must return 128 B iacb512");
+
+            // Verify SHM header accepts 121 B iacb714 cleanly
+            byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+            SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, scAuto.LiveIacbBytes);
+            uint shmIacbLen = BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_IACB_LEN, 4));
+            Assert(shmIacbLen == 121u && shm.AsSpan(SpatialShmProtocol.OFF_IACB_BYTES, 121).SequenceEqual(iacb714),
+                $"SHM header must store exact 121 B iacb714, got len={shmIacbLen}");
+
+            // Verify SystemWidePatcher.BuildSpatialCave accepts 121 B iacb714 cleanly with HDR_IACB_LEN == 121
+            string mmfPath = @"E:\tmp\s95h-issue1\rootfs\usr\lib\libmmfplayer.so.0.0.0";
+            string ffPath = @"E:\tmp\s95h-issue1\rootfs\usr\lib\gstreamer-1.0\libgstffmpeg.so";
+            if (File.Exists(mmfPath) && File.Exists(ffPath))
+            {
+                var plan2c = SystemWidePatcher.DiscoverFromBuffers(File.ReadAllBytes(mmfPath), File.ReadAllBytes(ffPath), mmfPath, ffPath, SystemWidePatcher.ARCH_PHASE2C);
+                Assert(plan2c.Ok, $"DiscoverFromBuffers(phase2c) failed: {plan2c.Error}");
+                var fakeSyms = new Dictionary<string, uint>(StringComparer.Ordinal);
+                uint symAddr = 0xB6001001u;
+                foreach (string s in SystemWidePatcher.RequiredRuntimeSymbols)
+                {
+                    fakeSyms[s] = symAddr;
+                    symAddr += 0x100u;
+                }
+                var cave = SystemWidePatcher.BuildSpatialCave(plan2c, 0xA0000000u, fakeSyms, iacb714, enabled: true, interceptAllSw: false);
+                uint hdrIacbLen = BinaryPrimitives.ReadUInt32LittleEndian(cave.CaveBytes.AsSpan(SystemWidePatcher.HDR_IACB_LEN, 4));
+                Assert(hdrIacbLen == 121u, $"BuildSpatialCave HDR_IACB_LEN must be 121, got {hdrIacbLen}");
+                Assert(cave.CaveBytes.AsSpan(SystemWidePatcher.HDR_IACB_BYTES, 121).SequenceEqual(iacb714),
+                    "BuildSpatialCave HDR_IACB_BYTES must contain exact 121 B iacb714");
+                Assert(cave.TotalBytes <= (int)plan2c.CaveMaxBytes, $"Cave size overflow: {cave.TotalBytes} > {plan2c.CaveMaxBytes}");
+            }
+
+            Console.WriteLine("       -> Run 10 Fix #1B PASS: 03a 121 B iacb verbatim, 7 substreams ID0..ID6 (0x30..0x60), auto-714 LiveIacb & BuildSpatialCave HDR_IACB_LEN=121");
+        }
+
+        // =========================================================================
+        //  12. v0.5.0-beta.3 Run 10 Fix #1A & Fix #3 Regression:
+        //      - ComputeDamfTo714Gains exact Atmos ceiling isolation (RawPosY=0.25/0.50/0.67/0.75/1.0)
+        //        & unit-power conservation across full (x,y,z) grid
+        //      - End-to-end TrueHdOamd512Pipeline(render714: true) dynamic rear-ceiling (RawPosY=0.75, Z=1.0)
+        //        AND bed Lrh/Rrh -> strong TBL/TBR [8]/[9], ZERO bleed on TFL/TFR [6]/[7]
+        //      - Zero-GC OAMD + 12ch peak telemetry populated cleanly with 0 B steady-state allocation
+        // =========================================================================
+        public static void TestRun10Fix1AAnd3_CeilingIsolationAndZeroGcTelemetry()
+        {
+            Span<float> g = stackalloc float[12];
+
+            // 1. Atmos Top-Rear (RawPosY=0.75 -> DamfY=-0.50, DamfZ=+1.0): 100% isolated TBL/TBR, 0 bleed in TFL/TFR
+            Spatial512PanMath.ComputeDamfTo714Gains(-1f, -0.50f, 1f, true, g);
+            Assert(g[8] > 0.999f && g[6] < 1e-5f, $"Atmos TBL (-1,-0.50,1) must isolate TBL[8]: TBL={g[8]:F5}, TFL={g[6]:F5}");
+            for (int k = 0; k < 12; k++)
+                if (k != 8) Assert(g[k] < 1e-5f, $"Atmos TBL leaked into [{k}]={g[k]:F6}");
+
+            Spatial512PanMath.ComputeDamfTo714Gains(1f, -0.50f, 1f, true, g);
+            Assert(g[9] > 0.999f && g[7] < 1e-5f, $"Atmos TBR (+1,-0.50,1) must isolate TBR[9]: TBR={g[9]:F5}, TFR={g[7]:F5}");
+            for (int k = 0; k < 12; k++)
+                if (k != 9) Assert(g[k] < 1e-5f, $"Atmos TBR leaked into [{k}]={g[k]:F6}");
+
+            // 2. Back-wall Top-Rear (RawPosY=1.0 -> DamfY=-1.0, DamfZ=+1.0)
+            Spatial512PanMath.ComputeDamfTo714Gains(-1f, -1.0f, 1f, true, g);
+            Assert(g[8] > 0.999f && g[6] < 1e-5f, $"Back-wall TBL (-1,-1,1): TBL={g[8]:F5}, TFL={g[6]:F5}");
+            Spatial512PanMath.ComputeDamfTo714Gains(1f, -1.0f, 1f, true, g);
+            Assert(g[9] > 0.999f && g[7] < 1e-5f, $"Back-wall TBR (+1,-1,1): TBR={g[9]:F5}, TFR={g[7]:F5}");
+
+            // 3. Atmos Top-Front (RawPosY=0.25 -> DamfY=+0.50, DamfZ=+1.0): 100% isolated TFL/TFR, 0 bleed in TBL/TBR
+            Spatial512PanMath.ComputeDamfTo714Gains(-1f, 0.50f, 1f, true, g);
+            Assert(g[6] > 0.999f && g[8] < 1e-5f, $"Atmos TFL (-1,+0.50,1): TFL={g[6]:F5}, TBL={g[8]:F5}");
+            for (int k = 0; k < 12; k++)
+                if (k != 6) Assert(g[k] < 1e-5f, $"Atmos TFL leaked into [{k}]={g[k]:F6}");
+
+            Spatial512PanMath.ComputeDamfTo714Gains(1f, 0.50f, 1f, true, g);
+            Assert(g[7] > 0.999f && g[9] < 1e-5f, $"Atmos TFR (+1,+0.50,1): TFR={g[7]:F5}, TBR={g[9]:F5}");
+            for (int k = 0; k < 12; k++)
+                if (k != 7) Assert(g[k] < 1e-5f, $"Atmos TFR leaked into [{k}]={g[k]:F6}");
+
+            // 4. Overhead center (RawPosY=0.50 -> DamfY=0.0): equal-power -3 dB split
+            Spatial512PanMath.ComputeDamfTo714Gains(-1f, 0.0f, 1f, true, g);
+            Assert(MathF.Abs(g[6] - 0.70710678f) < 1e-4f && MathF.Abs(g[8] - 0.70710678f) < 1e-4f,
+                $"Overhead center (-1,0,1) must split -3 dB: TFL={g[6]:F5}, TBL={g[8]:F5}");
+
+            // 5. Interior RawPosY=0.67 (DamfY=-0.34): TBL/TFL >= 3.8x (>= +11.5 dB separation)
+            Spatial512PanMath.ComputeDamfTo714Gains(-1f, -0.34f, 1f, true, g);
+            float ratio = g[8] / Math.Max(g[6], 1e-9f);
+            Assert(ratio >= 3.8f, $"Interior RawPosY=0.67 (DamfY=-0.34) expected TBL/TFL >= 3.8x, got {ratio:F3}x (TBL={g[8]:F4}, TFL={g[6]:F4})");
+
+            // 6. Exact unit-power conservation (sum(g^2) == 1.0 ± 1e-5) across full (x, y, z) grid
+            for (int ix = -10; ix <= 10; ix++)
+                for (int iy = -10; iy <= 10; iy++)
+                    for (int iz = 0; iz <= 10; iz++)
+                    {
+                        float x = ix * 0.1f, y = iy * 0.1f, z = iz * 0.1f;
+                        Spatial512PanMath.ComputeDamfTo714Gains(x, y, z, true, g);
+                        float pwr = 0f;
+                        for (int k = 0; k < 12; k++) pwr += g[k] * g[k];
+                        Assert(MathF.Abs(pwr - 1.0f) < 1e-5f, $"Unit power violated at ({x:F1},{y:F1},{z:F1}): pwr={pwr:F7}");
+                    }
+
+            // 7. End-to-end TrueHdOamd512Pipeline(render714: true) routing:
+            //    - ch[0]=Bed Lrh, ch[1]=Bed Rrh (InBedOrIsf=true)
+            //    - ch[2]=Dynamic object at RawPosX=0.0, RawPosY=0.75 (DamfY=-0.50), Z=1.0 -> TBL[8]
+            //    - ch[3]=Dynamic object at RawPosX=1.0, RawPosY=0.75 (DamfY=-0.50), Z=1.0 -> TBR[9]
+            var tel = new SpatialTelemetryState();
+            using var pipe = new TrueHdOamd512Pipeline(tel, render714: true);
+            var acc = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 12, 0, "diffuse-height");
+            acc.SetOutput714(true);
+
+            var decoded = new DecodedAccessUnit
+            {
+                SamplingFrequency = 48000,
+                SampleLength = 40,
+                ChannelCount = 4,
+                MajorSyncPresent = true,
+                MajorSyncCarriesObjects = true,
+                OamdCount = 1
+            };
+            var oamd = decoded.OamdPayloads[0];
+            oamd.Clear();
+            oamd.ObjectCount = 4;
+            oamd.NumBedObjects = 2;
+            oamd.NumDynamicObjects = 2;
+            oamd.TotalBedSpeakerIndices = 2;
+            oamd.BedSpeakerIndices[0] = (byte)OamdSpeakerLabel.Lrh;
+            oamd.BedSpeakerIndices[1] = (byte)OamdSpeakerLabel.Rrh;
+            oamd.HasObjectElement = true;
+            oamd.NumObjInfoBlocks = 1;
+            oamd.BlockUpdateInfo[0] = new OamdBlockUpdateInfo { RampDuration = 0 };
+
+            // Bed Lrh [0] & Rrh [1]
+            oamd.Objects[0 * OamdTables.MaxObjInfoBlocks + 0] = new OamdObjectBlock { NotActive = false, InBedOrIsf = true, GainDb = 0, EnableElevation = true };
+            oamd.Objects[1 * OamdTables.MaxObjInfoBlocks + 0] = new OamdObjectBlock { NotActive = false, InBedOrIsf = true, GainDb = 0, EnableElevation = true };
+            // Dynamic TBL [2] & TBR [3] at RawPosY=0.75 (DamfY=-0.50), Z=1.0
+            var dynL = new OamdObjectBlock { NotActive = false, InBedOrIsf = false, GainDb = 0, EnableElevation = true, RawPosX = 0.0, RawPosY = 0.75, RawPosZ = 1.0 };
+            dynL.ComputeDamfPos();
+            var dynR = new OamdObjectBlock { NotActive = false, InBedOrIsf = false, GainDb = 0, EnableElevation = true, RawPosX = 1.0, RawPosY = 0.75, RawPosZ = 1.0 };
+            dynR.ComputeDamfPos();
+            oamd.Objects[2 * OamdTables.MaxObjInfoBlocks + 0] = dynL;
+            oamd.Objects[3 * OamdTables.MaxObjInfoBlocks + 0] = dynR;
+
+            // Fill 24-bit PCM (+4000 * 256 on bed Lrh/Rrh and +6000 * 256 on dyn TBL/TBR -> +10000 in 16-bit on TBL/TBR!)
+            for (int s = 0; s < 40; s++)
+            {
+                int b = s << 4;
+                decoded.PcmData[b + 0] = 4000 << 8;
+                decoded.PcmData[b + 1] = -4000 << 8;
+                decoded.PcmData[b + 2] = 6000 << 8;
+                decoded.PcmData[b + 3] = -6000 << 8;
+            }
+
+            double[] chSq = new double[12];
+            int emitted = 0;
+            SourceRemuxer.Frame960Callback onFr = fr =>
+            {
+                emitted++;
+                for (int s = 0; s < 960; s++)
+                {
+                    int b = s * 12;
+                    for (int c = 0; c < 12; c++) { double v = fr[b + c]; chSq[c] += v * v; }
+                }
+            };
+
+            // Warmup 24 AUs (1 TU = 960 samples)
+            for (int i = 0; i < 24; i++)
+                pipe.ProcessDecodedAccessUnit(decoded, acc, onFr);
+
+            Assert(emitted == 1, $"Expected 1 emitted 7.1.4 TU, got {emitted}");
+            Assert(chSq[8] > 1e10 && chSq[9] > 1e10, $"Expected strong TBL[8]/TBR[9] energy, got TBL={chSq[8]:F0} TBR={chSq[9]:F0}");
+            Assert(chSq[6] == 0.0 && chSq[7] == 0.0, $"TFL[6]/TFR[7] MUST have 0 bleed from rear-ceiling objects & Lrh/Rrh beds, got TFL={chSq[6]:F2} TFR={chSq[7]:F2}");
+            for (int c = 0; c < 12; c++)
+                if (c != 8 && c != 9) Assert(chSq[c] == 0.0, $"Unexpected bleed on ch[{c}]={chSq[c]:F2}");
+
+            // Verify Fix #3 OAMD + 12ch peak telemetry populated cleanly
+            uint expectedBedMask = (1u << (int)OamdSpeakerLabel.Lrh) | (1u << (int)OamdSpeakerLabel.Rrh);
+            Assert(tel.OamdBedCount == 2 && tel.OamdDynCount == 2 && tel.OamdBedMask == expectedBedMask,
+                $"OAMD bed/dyn telemetry mismatch: beds={tel.OamdBedCount} dyn={tel.OamdDynCount} mask=0x{tel.OamdBedMask:X}");
+            Assert(tel.HeightObjCount == 2 && MathF.Abs(tel.HeightObjMinY - (-0.5f)) < 1e-4f && MathF.Abs(tel.HeightObjMaxY - (-0.5f)) < 1e-4f && MathF.Abs(tel.HeightObjMaxZ - 1.0f) < 1e-4f,
+                $"Height telemetry mismatch: cnt={tel.HeightObjCount} minY={tel.HeightObjMinY} maxY={tel.HeightObjMaxY} maxZ={tel.HeightObjMaxZ}");
+            Assert(tel.Out12ActiveMask == ((1u << 8) | (1u << 9)),
+                $"Out12ActiveMask expected 0x300 (TBL+TBR only), got 0x{tel.Out12ActiveMask:X3}");
+            Assert(tel.Out12Peaks[8] >= 9990 && tel.Out12Peaks[9] >= 9990 && tel.Out12Peaks[6] == 0 && tel.Out12Peaks[7] == 0,
+                $"Out12Peaks mismatch: TFL={tel.Out12Peaks[6]} TFR={tel.Out12Peaks[7]} TBL={tel.Out12Peaks[8]} TBR={tel.Out12Peaks[9]}");
+
+            // Steady-state 0 B GC verification across 240 AUs (10 TUs) with telemetry active!
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            int g0b = GC.CollectionCount(0), g1b = GC.CollectionCount(1), g2b = GC.CollectionCount(2);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 240; i++)
+                pipe.ProcessDecodedAccessUnit(decoded, acc, onFr);
+            long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            int g0 = GC.CollectionCount(0) - g0b, g1 = GC.CollectionCount(1) - g1b, g2 = GC.CollectionCount(2) - g2b;
+            Assert(allocDelta == 0 && g0 == 0 && g1 == 0 && g2 == 0,
+                $"OAMD + 12ch peak telemetry steady-state MUST allocate 0 B with GC=[0,0,0], got alloc={allocDelta} B, GC=[{g0},{g1},{g2}]");
+
+            Console.WriteLine($"       -> Run 10 Fix #1A/#3 PASS: Atmos TBL/TBR 100% isolated (0 bleed TFL/TFR), RawPosY=0.67 ratio={ratio:F2}x, Out12Mask=0x{tel.Out12ActiveMask:X3}, alloc={allocDelta}B, GC=[{g0},{g1},{g2}]");
+        }
+
+        // =========================================================================
+        //  13. v0.5.0-beta.3 Run 10 Fix #2 Regression:
+        //      - Post-seek truehd-oamd stability across same-streamGen seeks (flushGen=0,2,4,6)
+        //        with 0 bed-upmix frames & ActiveMode==truehd-oamd + Layout==7.1.4 on VERY FIRST TU!
+        //      - Explicit 30/40/45 AU (> 24 AUs/TU) post-Major-Sync OAMD lag lock-hold + 0-drift PTS
+        //      - Plain non-OAMD TrueHD falls back immediately to bed-upmix (0 dropped AUs, no stall)
+        //      - Safety cap (64 AUs) prevents infinite stall if Atmos header lacks OAMD forever
+        // =========================================================================
+        public static void TestRun10Fix2_PostSeekTrueHdOamdStabilityAndZeroDriftPts()
+        {
+            // Part A: Explicit 30 / 40 / 45 AU (> 24 AUs/TU) post-Major-Sync OAMD lag + telemetry ordering + ResetForSeek + 0-drift PTS
+            {
+                var tel = new SpatialTelemetryState();
+                using var pipe = new TrueHdOamd512Pipeline(tel, render714: true);
+                var acc = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 12, 0, "diffuse-height");
+                acc.SetOutput714(true);
+
+                ulong simPtsNs = 0UL;
+                pipe.OnDroppedPreOamdSamples = (nsamp, sr) =>
+                {
+                    simPtsNs += (ulong)nsamp * 1_000_000_000UL / (ulong)sr;
+                };
+                pipe.OnBeforeEmitPcm = (is3d, ch, sr) =>
+                {
+                    tel.SetLayout(is3d ? "7.1.4" : "5.1.2");
+                    acc.SetOutput714(is3d);
+                };
+
+                var preOamdAu = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 12,
+                    MajorSyncPresent = false,
+                    MajorSyncCarriesObjects = false,
+                    OamdCount = 0
+                };
+                var majorSyncNoOamdAu = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 12,
+                    MajorSyncPresent = true,
+                    MajorSyncCarriesObjects = true,
+                    OamdCount = 0
+                };
+                var oamdAu = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 12,
+                    MajorSyncPresent = false,
+                    MajorSyncCarriesObjects = false,
+                    OamdCount = 1
+                };
+                var o = oamdAu.OamdPayloads[0];
+                o.Clear();
+                o.ObjectCount = 2;
+                o.NumBedObjects = 1;
+                o.NumDynamicObjects = 1;
+                o.TotalBedSpeakerIndices = 1;
+                o.BedSpeakerIndices[0] = (byte)OamdSpeakerLabel.L;
+                o.HasObjectElement = true;
+                o.NumObjInfoBlocks = 1;
+                o.Objects[0 * OamdTables.MaxObjInfoBlocks + 0] = new OamdObjectBlock { NotActive = false, InBedOrIsf = true, GainDb = 0, EnableElevation = true };
+                var hObj = new OamdObjectBlock { NotActive = false, InBedOrIsf = false, GainDb = 0, EnableElevation = true, RawPosX = 0.0, RawPosY = 0.75, RawPosZ = 1.0 };
+                hObj.ComputeDamfPos();
+                o.Objects[1 * OamdTables.MaxObjInfoBlocks + 0] = hObj;
+                for (int s = 0; s < 40; s++)
+                {
+                    oamdAu.PcmData[(s << 4) + 0] = 5000 << 8;
+                    oamdAu.PcmData[(s << 4) + 1] = 5000 << 8;
+                }
+
+                int[] seekLags = { 30, 40, 45 };
+                ulong[] seekTargetsNs = { 10_000_000_000UL, 25_000_000_000UL, 40_000_000_000UL };
+                for (int si = 0; si < seekLags.Length; si++)
+                {
+                    if (si > 0)
+                    {
+                        pipe.ResetForSeek();
+                        acc.Reset();
+                    }
+                    simPtsNs = seekTargetsNs[si];
+                    int lag = seekLags[si];
+                    int tusThisSeek = 0;
+                    ulong firstTuPtsNs = 0UL;
+                    string? modeOnFirstTu = null;
+                    string? layoutOnFirstTu = null;
+
+                    SourceRemuxer.Frame960Callback onTu = _ =>
+                    {
+                        if (tusThisSeek == 0)
+                        {
+                            firstTuPtsNs = simPtsNs;
+                            modeOnFirstTu = tel.ActiveMode;
+                            layoutOnFirstTu = tel.ActiveLayout;
+                        }
+                        tusThisSeek++;
+                        simPtsNs += SpatialShmProtocol.IAMF_FRAME_DUR_NS;
+                    };
+
+                    // First AU is Major Sync (no OAMD), followed by (lag - 1) non-OAMD AUs (> 24 AUs/TU!)
+                    pipe.ProcessDecodedAccessUnit(majorSyncNoOamdAu, acc, onTu);
+                    for (int k = 1; k < lag; k++)
+                        pipe.ProcessDecodedAccessUnit(preOamdAu, acc, onTu);
+
+                    Assert(tusThisSeek == 0 && tel.BedUpmixFrames == 0,
+                        $"Seek #{si} (lag={lag} AUs) MUST NOT emit bed-upmix before OAMD lock! tus={tusThisSeek} bed={tel.BedUpmixFrames}");
+
+                    // Now feed 48 AUs with OAMD (2 full 960-sample TUs)
+                    for (int k = 0; k < 48; k++)
+                        pipe.ProcessDecodedAccessUnit(oamdAu, acc, onTu);
+
+                    Assert(tusThisSeek == 2, $"Seek #{si} expected 2 OAMD TUs, got {tusThisSeek}");
+                    Assert(tel.BedUpmixFrames == 0, $"Seek #{si} MUST have 0 BedUpmixFrames, got {tel.BedUpmixFrames}");
+                    Assert(modeOnFirstTu == SpatialModes.TrueHdOamd && layoutOnFirstTu == "7.1.4",
+                        $"Seek #{si} VERY FIRST TU must report truehd-oamd + 7.1.4 (telemetry ordering!), got mode={modeOnFirstTu} layout={layoutOnFirstTu}");
+
+                    ulong expectedFirstPts = seekTargetsNs[si] + (ulong)lag * (40UL * 1_000_000_000UL / 48000UL);
+                    Assert(firstTuPtsNs == expectedFirstPts,
+                        $"Seek #{si} PTS drift mismatch: got={firstTuPtsNs} expected={expectedFirstPts}");
+                }
+            }
+
+            // Part B: Real TrueHD Atmos bitstream through SpatialShmSidecar.ProcessSingleRequest with 4 same-streamGen seeks (flushGen=0,2,4,6)
+            string thdPath = @"E:\tmp\phase0_probe\truehd_atmos.thd";
+            if (File.Exists(thdPath))
+            {
+                byte[] thd = File.ReadAllBytes(thdPath);
+                // Locate real Major Sync (0xF8 0x72 0x6F 0xBA) frame starts across the file for realistic mid-stream seeks
+                var majorSyncStarts = new List<int>();
+                for (int i = 4; i + 8 < thd.Length; i++)
+                {
+                    if (thd[i] == 0xF8 && thd[i + 1] == 0x72 && thd[i + 2] == 0x6F && thd[i + 3] == 0xBA)
+                    {
+                        majorSyncStarts.Add(i - 4);
+                        i += 16;
+                    }
+                }
+                Assert(majorSyncStarts.Count >= 8, $"Expected >= 8 Major Syncs in truehd_atmos.thd, got {majorSyncStarts.Count}");
+
+                int[] seekOffsets =
+                {
+                    majorSyncStarts[0],
+                    majorSyncStarts[majorSyncStarts.Count / 4],
+                    majorSyncStarts[majorSyncStarts.Count / 2],
+                    majorSyncStarts[(majorSyncStarts.Count * 3) / 4]
+                };
+                uint[] flushGens = { 0u, 2u, 4u, 6u };
+                ulong[] seekBasePtsNs = { 0UL, 15_000_000_000UL, 30_000_000_000UL, 45_000_000_000UL };
+
+                var mockAlsa = new MockAlsaBackend { Value = 1 };
+                var wmMgr = new AlsaWatermarkManager(mockAlsa);
+                using var enc = new OfflineSilenceOpus512Encoder(640_000);
+                using var sc = new SpatialShmSidecar(
+                    enc, 640, "diffuse-height", ownsEncoder: false,
+                    plain71Mode: "native-710-iamf", watermarkManager: wmMgr, layoutMode: "auto-714");
+
+                byte[] shm = new byte[SpatialShmProtocol.TotalSize];
+                SpatialShmProtocol.InitializeHeader(shm, 1234, 640, "diffuse-height", 312, sc.LiveIacbBytes);
+                uint seq = 0;
+
+                for (int sIdx = 0; sIdx < seekOffsets.Length; sIdx++)
+                {
+                    int startOff = seekOffsets[sIdx];
+                    int endOff = Math.Min(thd.Length, startOff + 96 * 1024);
+                    ulong lastTuPts = 0UL;
+                    int tusInSeek = 0;
+                    ulong reqPts = seekBasePtsNs[sIdx];
+
+                    for (int off = startOff; off < endOff; off += 4096)
+                    {
+                        seq++;
+                        int chunk = Math.Min(4096, endOff - off);
+                        WriteShmRequest(shm, seq, streamGen: 1u, flushGen: flushGens[sIdx], inCh: 8, inRate: 48000,
+                            inCodec: SpatialShmProtocol.CODEC_TRUEHD_ES,
+                            flags: SpatialShmProtocol.FLAG_HAS_PTS,
+                            ptsNs: reqPts,
+                            payload: thd.AsSpan(off, chunk));
+                        int cnt = sc.ProcessSingleRequest(shm);
+                        if (cnt > 0)
+                        {
+                            if (tusInSeek == 0)
+                            {
+                                Assert(sc.SpatialTelemetry.ActiveMode == SpatialModes.TrueHdOamd,
+                                    $"Real Atmos seek flushGen={flushGens[sIdx]} first TU MUST be truehd-oamd, got {sc.SpatialTelemetry.ActiveMode}");
+                                Assert(sc.ActiveIamfLayout == Iamf512Builder.IamfLayoutKind.Layout714 && sc.SpatialTelemetry.ActiveLayout == "7.1.4",
+                                    $"Real Atmos seek flushGen={flushGens[sIdx]} first TU MUST be 7.1.4, got {sc.ActiveIamfLayout}/{sc.SpatialTelemetry.ActiveLayout}");
+                                Assert(DetectLeadingDescriptorLen(shm) == 119,
+                                    $"Real Atmos seek flushGen={flushGens[sIdx]} first TU MUST carry 119 B 7.1.4 descriptor OBUs");
+                            }
+                            int recOff = SpatialShmProtocol.OFF_RESP_BUF;
+                            for (int r = 0; r < cnt; r++)
+                            {
+                                ulong pts = BinaryPrimitives.ReadUInt64LittleEndian(shm.AsSpan(recOff + SpatialShmProtocol.REC_OFF_PTS_NS, 8));
+                                uint len = BinaryPrimitives.ReadUInt32LittleEndian(shm.AsSpan(recOff + SpatialShmProtocol.REC_OFF_LEN, 4));
+                                if (tusInSeek == 0)
+                                    Assert(pts >= seekBasePtsNs[sIdx] && pts <= seekBasePtsNs[sIdx] + 60_000_000UL,
+                                        $"Seek flushGen={flushGens[sIdx]} first TU PTS out of range: pts={pts} target={seekBasePtsNs[sIdx]}");
+                                else
+                                    Assert(pts == lastTuPts + SpatialShmProtocol.IAMF_FRAME_DUR_NS,
+                                        $"Seek flushGen={flushGens[sIdx]} non-monotonic PTS: prev={lastTuPts} cur={pts}");
+                                lastTuPts = pts;
+                                tusInSeek++;
+                                recOff += SpatialShmProtocol.REC_HDR_SIZE + SpatialShmProtocol.Align4((int)len);
+                            }
+                        }
+                        reqPts += 8_000_000UL;
+                    }
+                    Assert(tusInSeek >= 3, $"Real Atmos seek flushGen={flushGens[sIdx]} emitted too few TUs: {tusInSeek}");
+                }
+
+                Assert(sc.SpatialTelemetry.BedUpmixFrames == 0,
+                    $"Real Atmos across 4 same-streamGen seeks MUST emit 0 bed-upmix frames, got {sc.SpatialTelemetry.BedUpmixFrames}");
+
+                // Part B2: Mid-GOP seek landing BEFORE a Major Sync (non-Major-Sync packets at T0, T0+15ms -> Major Sync at T0+35ms)
+                // MUST re-anchor PTS to T0+35ms (NOT stale T0!) and emit 0 bed-upmix frames!
+                int msPrev = majorSyncStarts[1];
+                int msNext = majorSyncStarts[2];
+                int gapBytes = msNext - (msPrev + 32);
+                if (gapBytes >= 1024)
+                {
+                    int halfGap = Math.Min(gapBytes / 2, 2048);
+                    ulong midGopT0 = 60_000_000_000UL;
+                    ulong msPts = 60_035_000_000UL;
+                    seq++;
+                    WriteShmRequest(shm, seq, streamGen: 1u, flushGen: 8u, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_TRUEHD_ES, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: midGopT0,
+                        payload: thd.AsSpan(msPrev + 32, halfGap));
+                    Assert(sc.ProcessSingleRequest(shm) == 0, "Pre-Major-Sync chunk #1 must emit 0 TUs");
+
+                    seq++;
+                    WriteShmRequest(shm, seq, streamGen: 1u, flushGen: 8u, inCh: 8, inRate: 48000,
+                        inCodec: SpatialShmProtocol.CODEC_TRUEHD_ES, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: midGopT0 + 15_000_000UL,
+                        payload: thd.AsSpan(msPrev + 32 + halfGap, Math.Min(gapBytes - halfGap, 2048)));
+                    Assert(sc.ProcessSingleRequest(shm) == 0, "Pre-Major-Sync chunk #2 must emit 0 TUs");
+
+                    ulong midGopFirstPts = 0UL;
+                    ulong curPts = msPts;
+                    int midEnd = Math.Min(thd.Length, msNext + 64 * 1024);
+                    for (int off = msNext; off < midEnd && midGopFirstPts == 0UL; off += 4096)
+                    {
+                        seq++;
+                        WriteShmRequest(shm, seq, streamGen: 1u, flushGen: 8u, inCh: 8, inRate: 48000,
+                            inCodec: SpatialShmProtocol.CODEC_TRUEHD_ES, flags: SpatialShmProtocol.FLAG_HAS_PTS, ptsNs: curPts,
+                            payload: thd.AsSpan(off, Math.Min(4096, midEnd - off)));
+                        int cnt = sc.ProcessSingleRequest(shm);
+                        if (cnt > 0)
+                            midGopFirstPts = BinaryPrimitives.ReadUInt64LittleEndian(shm.AsSpan(SpatialShmProtocol.OFF_RESP_BUF + SpatialShmProtocol.REC_OFF_PTS_NS, 8));
+                        curPts += 8_000_000UL;
+                    }
+                    Assert(midGopFirstPts >= msPts && midGopFirstPts <= msPts + 60_000_000UL,
+                        $"Mid-GOP seek MUST re-anchor PTS to Major Sync packet ({msPts}), not stale pre-MS ({midGopT0}): got {midGopFirstPts}");
+                    Assert(sc.SpatialTelemetry.BedUpmixFrames == 0,
+                        $"Mid-GOP seek MUST emit 0 bed-upmix frames, got {sc.SpatialTelemetry.BedUpmixFrames}");
+                }
+
+                var scTel = sc.GetTelemetry();
+                Assert(scTel.OamdTelemetry.Beds > 0 && scTel.OamdTelemetry.Dyn > 0 && scTel.OamdTelemetry.HeightObjs > 0
+                    && scTel.OamdTelemetry.Out12MaskHex != "0x000",
+                    $"Sidecar OamdTelemetry not populated: beds={scTel.OamdTelemetry.Beds} dyn={scTel.OamdTelemetry.Dyn} h={scTel.OamdTelemetry.HeightObjs} out12={scTel.OamdTelemetry.Out12MaskHex}");
+                Assert(mockAlsa.Writes.Count == 0 && mockAlsa.Value == 1, "Atmos seeks must keep WM=1 with 0 ALSA writes");
+            }
+
+            // Part C: Plain non-OAMD TrueHD MUST fall back cleanly to bed-upmix with 0 dropped AUs (no stall!)
+            {
+                var telPlain = new SpatialTelemetryState();
+                using var pipePlain = new TrueHdOamd512Pipeline(telPlain, render714: true);
+                var accPlain = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, "diffuse-height");
+                int droppedPlain = 0;
+                pipePlain.OnDroppedPreOamdSamples = (_, _) => droppedPlain++;
+
+                var plainAu = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 8,
+                    MajorSyncPresent = true,
+                    MajorSyncCarriesObjects = false,
+                    OamdCount = 0
+                };
+                int plainTus = 0;
+                string? plainModeFirstTu = null;
+                for (int i = 0; i < 24; i++)
+                {
+                    pipePlain.ProcessDecodedAccessUnit(plainAu, accPlain, _ =>
+                    {
+                        if (plainTus == 0) plainModeFirstTu = telPlain.ActiveMode;
+                        plainTus++;
+                    });
+                }
+                Assert(droppedPlain == 0, $"Plain non-OAMD TrueHD MUST drop 0 pre-OAMD AUs, got {droppedPlain}");
+                Assert(plainTus == 1 && plainModeFirstTu == SpatialModes.BedUpmix && telPlain.BedUpmixFrames == 24,
+                    $"Plain non-OAMD TrueHD must emit bed-upmix immediately: tus={plainTus} mode={plainModeFirstTu} bed={telPlain.BedUpmixFrames}");
+            }
+
+            // Part D: Safety cap — corrupt Atmos stream claiming MajorSyncCarriesObjects=true with 0 OAMD forever falls back after 64 AUs
+            {
+                var telCap = new SpatialTelemetryState();
+                using var pipeCap = new TrueHdOamd512Pipeline(telCap, render714: true);
+                var accCap = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, "diffuse-height");
+                int droppedCap = 0;
+                pipeCap.OnDroppedPreOamdSamples = (_, _) => droppedCap++;
+                var fakeAtmosNoOamd = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 8,
+                    MajorSyncPresent = true,
+                    MajorSyncCarriesObjects = true,
+                    OamdCount = 0
+                };
+                int capTus = 0;
+                for (int i = 0; i < 90; i++)
+                    pipeCap.ProcessDecodedAccessUnit(fakeAtmosNoOamd, accCap, _ => capTus++);
+                Assert(droppedCap == 64 && capTus == 1 && telCap.BedUpmixFrames == 26,
+                    $"Safety cap expected 64 dropped + 1 fallback TU (26 bed AUs), got dropped={droppedCap} tus={capTus} bed={telCap.BedUpmixFrames}");
+            }
+
+            // Part E: Zero-allocation ResetForSeek() (including TrueHdParser.Reset) + non-ObjectElement OAMD guard
+            //         (metadata-only OAMD payload with HasObjectElement=false MUST NOT lock _hasOamd=true with zero gains!)
+            {
+                var telMeta = new SpatialTelemetryState();
+                using var pipeMeta = new TrueHdOamd512Pipeline(telMeta, render714: true);
+                var accMeta = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 12, 0, "diffuse-height");
+                accMeta.SetOutput714(true);
+
+                // Warm up & verify ResetForSeek() allocates 0 B
+                pipeMeta.ResetForSeek();
+                long allocB = GC.GetAllocatedBytesForCurrentThread();
+                pipeMeta.ResetForSeek();
+                long allocReset = GC.GetAllocatedBytesForCurrentThread() - allocB;
+                Assert(allocReset == 0, $"TrueHdOamd512Pipeline.ResetForSeek() MUST allocate 0 B, got {allocReset} B");
+
+                var metaOnlyAu = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 4,
+                    MajorSyncPresent = true,
+                    MajorSyncCarriesObjects = true,
+                    OamdCount = 1
+                };
+                metaOnlyAu.OamdPayloads[0].Clear();
+                metaOnlyAu.OamdPayloads[0].HasObjectElement = false;
+                metaOnlyAu.OamdPayloads[0].NumObjInfoBlocks = 0;
+
+                int droppedMeta = 0;
+                int emittedMeta = 0;
+                pipeMeta.OnDroppedPreOamdSamples = (_, _) => droppedMeta++;
+                for (int i = 0; i < 30; i++)
+                    pipeMeta.ProcessDecodedAccessUnit(metaOnlyAu, accMeta, _ => emittedMeta++);
+                Assert(droppedMeta == 30 && emittedMeta == 0 && telMeta.TrueHdOamdFrames == 0 && telMeta.BedUpmixFrames == 0,
+                    $"Metadata-only OAMD (HasObjectElement=false) MUST NOT lock silent truehd-oamd: dropped={droppedMeta} emitted={emittedMeta} oamd={telMeta.TrueHdOamdFrames}");
+
+                // Once real ObjectElement OAMD arrives, locks cleanly with non-zero audio!
+                var realObjAu = new DecodedAccessUnit
+                {
+                    SamplingFrequency = 48000,
+                    SampleLength = 40,
+                    ChannelCount = 2,
+                    MajorSyncPresent = false,
+                    MajorSyncCarriesObjects = false,
+                    OamdCount = 1
+                };
+                var ro = realObjAu.OamdPayloads[0];
+                ro.Clear();
+                ro.ObjectCount = 2;
+                ro.NumBedObjects = 2;
+                ro.TotalBedSpeakerIndices = 2;
+                ro.BedSpeakerIndices[0] = (byte)OamdSpeakerLabel.L;
+                ro.BedSpeakerIndices[1] = (byte)OamdSpeakerLabel.R;
+                ro.HasObjectElement = true;
+                ro.NumObjInfoBlocks = 1;
+                ro.Objects[0 * OamdTables.MaxObjInfoBlocks + 0] = new OamdObjectBlock { NotActive = false, InBedOrIsf = true, GainDb = 0, EnableElevation = true };
+                ro.Objects[1 * OamdTables.MaxObjInfoBlocks + 0] = new OamdObjectBlock { NotActive = false, InBedOrIsf = true, GainDb = 0, EnableElevation = true };
+                for (int s = 0; s < 40; s++)
+                {
+                    realObjAu.PcmData[(s << 4) + 0] = 5000 << 8;
+                    realObjAu.PcmData[(s << 4) + 1] = -5000 << 8;
+                }
+                long energyAfterObj = 0;
+                for (int i = 0; i < 24; i++)
+                {
+                    pipeMeta.ProcessDecodedAccessUnit(realObjAu, accMeta, fr =>
+                    {
+                        emittedMeta++;
+                        for (int s = 0; s < 960; s++)
+                            energyAfterObj += Math.Abs((int)fr[s * 12 + 0]) + Math.Abs((int)fr[s * 12 + 1]);
+                    });
+                }
+                Assert(emittedMeta == 1 && energyAfterObj > 1_000_000 && telMeta.ActiveMode == SpatialModes.TrueHdOamd && telMeta.BedUpmixFrames == 0,
+                    $"After valid ObjectElement OAMD must emit non-zero truehd-oamd TU: emitted={emittedMeta} energy={energyAfterObj} mode={telMeta.ActiveMode}");
+            }
+
+            Console.WriteLine("       -> Run 10 Fix #2 PASS: 0 bed-upmix across seeks (30/40/45 AU lag, mid-GOP PTS re-anchor, real Atmos flushGen=0,2,4,6,8), non-ObjectElement OAMD guard, 0 B ResetForSeek, plain TrueHD & 64-AU cap");
+        }
     }
 }

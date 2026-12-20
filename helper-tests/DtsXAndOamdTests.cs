@@ -803,7 +803,7 @@ namespace SpatialBridge.Tests
                 using var thdPipe = new TrueHdOamd512Pipeline(thdTelemetry);
                 var resampler = new SourceRemuxer.PcmTo512FrameAccumulator(48000, 8, 0, "elevate-surrounds");
                 int tus = 0;
-                long heightEnergy = 0;
+                long bedEnergy = 0;
                 // Push in 4 KiB chunks to exercise streaming TrueHdExtractor
                 for (int o = 0; o < thdBytes.Length; o += 4096)
                 {
@@ -812,13 +812,19 @@ namespace SpatialBridge.Tests
                     {
                         tus++;
                         for (int s = 0; s < 960; s++)
-                            heightEnergy += Math.Abs((int)f960[s * 8 + 4]) + Math.Abs((int)f960[s * 8 + 5]);
+                            bedEnergy += Math.Abs((int)f960[s * 8 + 0]) + Math.Abs((int)f960[s * 8 + 1]);
                     });
                 }
                 Assert(thdTelemetry.ActiveMode == SpatialModes.TrueHdOamd && thdTelemetry.TrueHdOamdFrames > 100,
                     $"Expected truehd-oamd on real Atmos bitstream, got {thdTelemetry.ActiveMode} ({thdTelemetry.TrueHdOamdFrames} frames)");
-                Assert(tus > 150 && heightEnergy > 0, $"Expected >150 IAMF frames & non-zero TFL/TFR height energy, tus={tus} hE={heightEnergy}");
-                Console.WriteLine($"       -> Real TrueHD Atmos OAMD -> 5.1.2: mode={thdTelemetry.ActiveMode}, oamdAus={thdTelemetry.TrueHdOamdFrames}, iamfTus={tus}, heightEnergy={heightEnergy:N0}");
+                // Note: truehd_atmos.thd's 4 elevated OAMD objects carry -114 dBFS dither (maxAbs=16 in 24-bit = 0 in 16-bit);
+                // Fix #2's OAMD lock hold prevents pre-OAMD bed-upmix leakage into TFL/TFR, so assert 0 bed-upmix,
+                // >150 OAMD TUs with full bed energy, and >=4 active elevated OAMD objects (z > 0.8).
+                Assert(thdTelemetry.BedUpmixFrames == 0,
+                    $"Expected 0 pre-OAMD bed-upmix frames on Atmos bitstream, got {thdTelemetry.BedUpmixFrames}");
+                Assert(tus > 150 && bedEnergy > 0 && thdTelemetry.HeightObjCount >= 4 && thdTelemetry.HeightObjMaxZ > 0.8f,
+                    $"Expected >150 OAMD IAMF frames, bedEnergy>0 & >=4 elevated OAMD objects, tus={tus} bedE={bedEnergy} hObjs={thdTelemetry.HeightObjCount} maxZ={thdTelemetry.HeightObjMaxZ:F2}");
+                Console.WriteLine($"       -> Real TrueHD Atmos OAMD -> 5.1.2: mode={thdTelemetry.ActiveMode}, oamdAus={thdTelemetry.TrueHdOamdFrames}, bedUpmix=0, iamfTus={tus}, bedEnergy={bedEnergy:N0}, heightObjs={thdTelemetry.HeightObjCount} (maxZ={thdTelemetry.HeightObjMaxZ:F2})");
             }
 
             // 3. Real DTS:X 7.1.4 MKV (DTSX Emulator.mkv with PBR 0..18) -> Probe + RemuxToIamf512Fmp4 + F0 recovery gate!

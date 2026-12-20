@@ -129,7 +129,7 @@ function delayMs(ms) {
 function createHelperManager(opts) {
     opts = opts || {};
     var pluginDir = opts.pluginDir || __dirname;
-    var expectedVersion = String(opts.version || '0.5.0-beta.2');
+    var expectedVersion = String(opts.version || '0.5.0-beta.3');
     var execFn = opts.execute;
     var healthFn = typeof opts.probeHealth === 'function' ? opts.probeHealth : probeHelperHealth;
     var log = typeof opts.log === 'function' ? opts.log : function () {};

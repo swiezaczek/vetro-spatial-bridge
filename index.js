@@ -7,7 +7,7 @@ var helperLib = require('./helper-manager.js');
 var diagnostics = require('./diagnostics.js');
 var ui = require('./ui.js');
 
-var VERSION = '0.5.0-beta.2';
+var VERSION = '0.5.0-beta.3';
 var MAX_BODY = 16384;
 var MAX_SOURCE_URL = 2048;
 

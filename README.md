@@ -2,7 +2,7 @@
 
 Standalone, RAM-only **7.1.4 / 7.1.0 / 5.1.2 `IAMF_OPUS`** Eclipsa Audio Vetro Shard for **Samsung Tizen 9+ / 2025–2026 TVs** (live-verified on Samsung S95H `T-RSMFDEUC-0090` + HW-Q995GH soundbar over eARC — lights up **"Eclipsa Audio"** with real height-channel separation, clean seek/pause-resume, and 0 crashes).
 
-## Highlights (`v0.5.0-beta.2` — Phase 2c 6/6 Demuxer Unlock + Smart-Auto 7.1.0 + Full 7.1.4 IAMF)
+## Highlights (`v0.5.0-beta.3` — 7.1.4 Ceiling Isolation, Live 7.1.4 `iacb`, Post-Seek OAMD Lock & Zero-GC Telemetry)
 
 - **Full 7.1.4 IAMF Opus (`layoutMode`: `auto-714` default / `dual-512-stereo`):**
   - Renders true 3D object tracks (**Dolby TrueHD Atmos OAMD** + opt-in **DTS:X XLL-X / D0–D4** via standalone LGPL-2.1 `VetroDcaXll.dll`) to **7.1.4 IAMF** (4 discrete heights: `TFL`, `TFR`, `TBL`, `TBR`; 12 channels / 7 Opus substreams with automatic bitrate scaling), or `dual-512-stereo` when preferred.
